@@ -6,6 +6,7 @@
 [![Latest release](https://img.shields.io/github/v/release/dass-blood/serotype?display_name=tag)](https://github.com/dass-blood/serotype/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![Blood 0.0.26](https://img.shields.io/badge/blood-0.0.26-b3202a)](https://github.com/anomalyco/blood/releases/tag/v0.0.26)
+[![BloodPkg](https://bloodpkg.org/badge/dass-blood/serotype.svg)](https://bloodpkg.org/pkg/dass-blood/serotype/)
 
 # <img src="assets/icon.png" width="36" height="36" align="absmiddle" alt=""> serotype
 
