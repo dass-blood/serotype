@@ -111,8 +111,9 @@ In the plan, enter the discovery URL, `https://op.example/op/.well-known/openid-
 | | Client 1 | Client 2 |
 |---|---|---|
 | `client_id` | `conformance-1` | `conformance-2` |
-| `client_secret` | `conformance-secret-1` | `conformance-secret-2` |
+| `client_secret` | `conformance-secret-1-000000000000` | `conformance-secret-2-000000000000` |
 
+- The secrets are 33 bytes long because the suite signs an ID Token with them, and `HS256` needs a key of at least 32.
 - Both authenticate with `client_secret_basic`. For a test that uses another method, let the suite register its own clients: add `--allow-registration` and choose dynamic registration in the plan.
 - For the Session Management plan add `--session-management`.
 - For FAPI 2.0 add `--fapi2`, and `--client1-jwks` and `--client2-jwks` with the public half of the keys you give the suite. The clients then use `private_key_jwt` and DPoP.
@@ -122,7 +123,7 @@ In the plan, enter the discovery URL, `https://op.example/op/.well-known/openid-
 Everything about this provider is public: its passwords, its clients' secrets and its source. Take it down when you are done, and trust none of its tokens.
 :::
 
-The suite has not been run against this version. If it finds something, please [open an issue](https://github.com/dass-blood/serotype/issues).
+The suite has been run against a deployment of the provider with these two clients, for seven plans, some of them in part. [Conformance](../../reference/conformance/#the-foundations-suite) has the results. serotype is not certified, and nothing has been submitted for certification. If the suite finds something for you, please [open an issue](https://github.com/dass-blood/serotype/issues).
 
 ## Routes
 

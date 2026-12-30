@@ -4,7 +4,7 @@
 // through the ports in `ports.blood`. `serotype.rp` is the other end of the wire in the tests.
 Package {
     name: "serotype.op"
-    version: "0.2.0"
+    version: "0.2.1"
     caps: [.Fs, .Random]
     deps: [
         Dep { name: "serotype.jose", caps: [.Fs, .Random] }

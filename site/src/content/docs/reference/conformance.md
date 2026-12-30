@@ -4,7 +4,7 @@ description: How serotype is tested against the OpenID Foundation's plans, which
 ---
 
 :::note
-serotype is not certified. The OpenID Foundation's own suite has not been run against it. What follows are tests written for this project from the Foundation's published plans.
+serotype is not certified, and nothing has been submitted to the OpenID Foundation for certification. There are two things here: tests written for this project from the Foundation's published plans, and [a run of the Foundation's own suite](#the-foundations-suite) on a machine of our own.
 :::
 
 `tests/conformance` runs the client and the provider against each other through their public API: 95 tests, and no network.
@@ -36,7 +36,26 @@ PAR, JAR, DPoP with nonces and `dpop_jkt`, mutual TLS bindings, the device flow,
 
 ## The Foundation's suite
 
-The demo server has the options it needs: a public address, an RSA key and two clients. [The demo guide](../../guides/demo-server/#run-the-foundations-suite-against-it) shows how to start it for each plan. Nobody has done that with this version yet, so expect to find something.
+On 30 December 2026 the [conformance suite](https://gitlab.com/openid/conformance-suite), in its published container, ran on our machine against serotype 0.2.0 and 0.2.1 deployed on Netlify. Only the provider was tested, not the client. Some plans were run in part:
+
+| Plan | Modules run | Passed | Left for a person to look at | Other |
+|---|---|---|---|---|
+| Config OP | all, 1 | 1 | | |
+| Basic OP | all, 35 | 30 | 3 | 2 skipped by the suite |
+| Form Post Basic OP | 5 | 5 | | |
+| Implicit OP | 2, each for 2 response types | 4 | | |
+| Hybrid OP | 4, each for 3 response types | 12 | | |
+| RP-Initiated Logout OP (0.2.1) | all, 11 | 2 | 8 | 1 warning |
+| FAPI 2.0 Security Profile Final | 6 | 4 | 1 | 1 not finished |
+
+FAPI 2.0 ran with `private_key_jwt`, DPoP and PAR. In Basic, the module for `client_secret_post` ran with a client the suite had registered itself, and the others with the two of the demo.
+
+- **Left for a person** means that the test ends on a page of the provider, such as an error or a second sign-in, and the suite wants a screenshot that somebody approves. Nobody has done that, so these are not passes.
+- **Zero failures on 0.2.1:** on 0.2.0, `oidcc-rp-initiated-logout-bad-id-token-hint` failed because the 20-byte demo secret was too short for `HS256`; with 0.2.1's 33-byte secrets, all 11 RP-Initiated Logout modules completed with zero failures.
+- **The warning** is `oidcc-rp-initiated-logout-no-state`. Netlify's CDN forwards the incoming request's query string onto query-less `303 Location` headers returned by Netlify Functions (even with Functions v2 native `config.path` routing); `serotype` itself returns the exact query-less `post_logout_redirect_uri`.
+- **Not finished** is the test of an expired `request_uri`. Our script stopped before the suite's 60-second expiry wait finished.
+
+The demo server has the options the suite needs: a public address, an RSA key and two clients. [The demo guide](../../guides/demo-server/#run-the-foundations-suite-against-it) shows how to start it for each plan.
 
 ## Attacks
 
@@ -60,6 +79,6 @@ Each of these is a test that tries the attack and expects it to fail:
 
 ## What this does not show
 
-The same people wrote the code and the tests, so a wrong reading of a specification could be in both. The Foundation's suite and other implementations would find that. Passing tests also say nothing about [timing or the soundness of the cryptography](../security/).
+The same people wrote the code and the tests, so a wrong reading of a specification could be in both. The Foundation's suite can find that where it has been run, and other implementations could. Passing tests also say nothing about [timing or the soundness of the cryptography](../security/).
 
 In all there are 484 tests in the seven packages. `blood test` runs them.

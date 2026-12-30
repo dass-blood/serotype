@@ -93,4 +93,4 @@ Keep a pull request to one change. Write the commit subject as an instruction ("
 
 ## Releases
 
-For maintainers. Set `version` in the seven `package.blood` files, update the tag in the manifests the README, the site and the skill show, merge, then push a matching tag such as `v0.2.0`. The release workflow runs CI, builds the demo server for the four systems, and publishes the archives with `SHA256SUMS.txt`. Starting it by hand on a branch builds the archives without publishing.
+For maintainers. Set `version` in the seven `package.blood` files, update the tag in the manifests the README, the site and the skill show, merge, then push a matching tag such as `v0.2.1`. The release workflow runs CI, builds the demo server for the four systems, and publishes the archives with `SHA256SUMS.txt`. Starting it by hand on a branch builds the archives without publishing.

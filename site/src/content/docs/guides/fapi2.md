@@ -76,4 +76,4 @@ With `require_dpop_nonce`, the first proof of a client is refused with a nonce t
 ## Where it differs from the profile
 
 - **Mutual TLS needs [a proxy](../../reference/security/#client-certificates-from-a-proxy)** in front of the provider, and a client with an HTTP client of its own. DPoP needs neither.
-- **It has not been certified.** The [conformance tests](../../reference/conformance/) for FAPI 2.0 are this project's own.
+- **It has not been certified.** The [conformance tests](../../reference/conformance/) for FAPI 2.0 are this project's own. Six modules of the Foundation's suite [have been run as well](../../reference/conformance/#the-foundations-suite).

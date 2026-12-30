@@ -13,8 +13,9 @@ pub struct TestClient {
 
 pub fn TestClient.id(c: TestClient) -> str { "conformance-${c.number}" }
 
-/// As public as the passwords of the two users.
-pub fn TestClient.password(c: TestClient) -> str { "conformance-secret-${c.number}" }
+/// As public as the passwords of the two users. The suite signs an ID Token with it, and `HS256` needs a
+/// key of at least 32 bytes.
+pub fn TestClient.password(c: TestClient) -> str { "conformance-secret-${c.number}-000000000000" }
 
 /// The suite comes back to its address twice: as it is, and with a query of its own, to see that both are
 /// compared exactly.

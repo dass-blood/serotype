@@ -41,10 +41,10 @@ Package {
     name: "signin"
     entry: "signin.main"
     deps: [
-        Dep { name: "serotype.jose", source: .Git { url: "https://github.com/dass-blood/serotype.git", tag: "v0.2.0", path: "pkg/jose" }, caps: [.Fs, .Random] }
-        Dep { name: "serotype.core", source: .Git { url: "https://github.com/dass-blood/serotype.git", tag: "v0.2.0", path: "pkg/core" }, caps: [.Fs, .Random] }
-        Dep { name: "serotype.rp", source: .Git { url: "https://github.com/dass-blood/serotype.git", tag: "v0.2.0", path: "pkg/rp" }, caps: [.Fs, .Random] }
-        Dep { name: "serotype.op", source: .Git { url: "https://github.com/dass-blood/serotype.git", tag: "v0.2.0", path: "pkg/op" }, caps: [.Fs, .Random] }
+        Dep { name: "serotype.jose", source: .Git { url: "https://github.com/dass-blood/serotype.git", tag: "v0.2.1", path: "pkg/jose" }, caps: [.Fs, .Random] }
+        Dep { name: "serotype.core", source: .Git { url: "https://github.com/dass-blood/serotype.git", tag: "v0.2.1", path: "pkg/core" }, caps: [.Fs, .Random] }
+        Dep { name: "serotype.rp", source: .Git { url: "https://github.com/dass-blood/serotype.git", tag: "v0.2.1", path: "pkg/rp" }, caps: [.Fs, .Random] }
+        Dep { name: "serotype.op", source: .Git { url: "https://github.com/dass-blood/serotype.git", tag: "v0.2.1", path: "pkg/op" }, caps: [.Fs, .Random] }
     ]
     grants: [
         Grant { via: ["serotype.jose", "tls"], caps: [.Fs] }
@@ -175,7 +175,7 @@ v0.2, built against Blood 0.0.26. Expect to need a matching version of serotype 
 What to know before you rely on it:
 
 - **Nobody has audited it.** Blood says of `std.crypto` and `tls` that they are early, unaudited and not for production. `serotype.jose` adds code of its own where Blood has none: RSA with a private key, AES-CBC, AES key wrap and reading PEM. RSA is blinded, but nobody has measured what it leaks.
-- **It is not certified.** `tests/conformance` follows the OpenID Foundation's plans for Basic, Implicit, Hybrid, Form Post, Config, Dynamic, logout and FAPI 2.0. They were written here from the published plans. The Foundation's own suite has not been run.
+- **It is not certified.** `tests/conformance` follows the OpenID Foundation's plans for Basic, Implicit, Hybrid, Form Post, Config, Dynamic, logout and FAPI 2.0. They were written here from the published plans. The Foundation's own suite has been run too, on a machine of our own against 0.2.0: Config, Basic and RP-Initiated Logout in full, and parts of Form Post Basic, Implicit, Hybrid and FAPI 2.0 Security Profile Final (`private_key_jwt`, DPoP and PAR). [What came out](https://dass-blood.github.io/serotype/reference/conformance/#the-foundations-suite) is not a certification, and nothing has been submitted for one.
 - **No RSA key generation.** `Jwk.generate` makes P-256, P-384, Ed25519, X25519 and symmetric keys. Make RSA keys elsewhere and load them with `Jwk.from_pem`.
 - **Mutual TLS needs help on both sides.** Blood's `http.Client` cannot present a client certificate, so a client has to bring its own HTTP client. Blood's TLS server does not ask for one, so the provider has to be behind a proxy that ends TLS and passes the certificate on in a header. That proxy must [remove the header from what clients send](docs/security.md#client-certificates-from-a-proxy).
 - **The provider connects to addresses its clients choose**, for back-channel logout and CIBA. Give it an `http.Client` that [refuses private addresses](docs/security.md#requests-the-provider-makes).

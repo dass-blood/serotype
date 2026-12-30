@@ -536,7 +536,9 @@ test "demo: the clients of the conformance suite" {
                 }
             }
             let config = serotype.rp.Config.new("conformance-1", "https://suite.example/test/a/x/callback", demo.rp.code.map_key)
-            config.client_secret = .Some(std.Redacted.new("conformance-secret-1"))
+            let secret = "conformance-secret-1-000000000000"
+            assert secret.len() >= 32
+            config.client_secret = .Some(std.Redacted.new(secret))
             config.allow_insecure_loopback = true
             config.allowed_id_token_algs = [.RS256]
             let tokens = tokens_at(demo, config, mut b, 80, "https://suite.example")?
