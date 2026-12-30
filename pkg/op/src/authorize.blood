@@ -43,13 +43,13 @@ priv struct Arrival { pushed: bool = false, signed: bool = false }
 /// Handles GET and POST. Failures up to the check of the redirect URI answer the browser directly: a
 /// redirect to an unchecked address is an open redirector (RFC 9700 §4.11). Later ones go to the
 /// client.
-priv fn authorize(server: Server, req: serotype.core.HttpRequest, session_id: Option<str>, now: i64, mut rng: serotype.core.Entropy) -> Outcome needs { Ports } fails { StoreError, serotype.core.OAuthError, serotype.core.OidcError } {
+priv fn authorize(server: Server, req: serotype.core.HttpRequest, browser: BrowserState, now: i64, mut rng: serotype.core.Entropy) -> Outcome needs { Ports } fails { StoreError, serotype.core.OAuthError, serotype.core.OidcError } {
     let outer = if req.method is .Post { req.form()? } else { req.query()? }
     let .Some(client) = ClientStore.find_client(outer.require("client_id")?)? else { fail bad_request("unknown client") }
     let (params, arrival) = resolve_params(server, client, outer, now)?
     let back = return_path(server, client, params)?
     let pending = check_request(server, client, params, back, arrival, now) catch { e => return .Respond(error_response(server, back, e, now, mut rng)?) }
-    advance(server, client, pending, session_id, true, now, mut rng)?
+    advance(server, client, pending, browser, true, now, mut rng)?
 }
 
 /// The parameters to act on: those of the query or form, those of a pushed request, or those of a
@@ -82,6 +82,7 @@ priv fn open_request(server: Server, client: RegisteredClient, outer: serotype.c
     }
     if !algs.is_empty() && algs[0].is_symmetric() {
         let .Some(secret) = client.client_secret else { fail refuse(.InvalidRequestObject, "the client has no secret") }
+        if secret_expired(client, now) { fail refuse(.InvalidRequestObject, "the client secret has expired") }
         keys = serotype.jose.Jwks.of(serotype.core.client_secret_key(secret) catch { e => fail e.to_oauth(.InvalidRequestObject) })
     }
     let policy = serotype.core.RequestObjectPolicy { client_id: client.client_id.clone(), issuer: c.issuer.clone(), allowed_algs: algs, now_epoch: now, clock_skew_secs: CLOCK_SKEW_SECS, require_nbf: c.security_profile is .Fapi2 }
@@ -127,18 +128,19 @@ priv fn check_request(server: Server, client: RegisteredClient, params: serotype
     let scopes = client_scopes(client, c, params.get("scope") ?? "")?
     if !scopes.contains("openid") { fail refuse(.InvalidScope, "the openid scope is required") }
     let nonce = params.get("nonce")
-    if kind.is_front_channel() && nonce.is_none() { fail bad_request("nonce is required for response_type ${kind.name()}") }
+    // Mandatory for an ID Token in the front channel (OpenID Connect Core §3.2.2.1, §3.3.2.11).
+    if kind.has_id_token() && nonce.is_none() { fail bad_request("nonce is required for response_type ${kind.name()}") }
     if kind.has_token() && is_sender_constrained(client, profile) { fail bad_request("tokens of this client cannot be sent through the browser") }
     let out = PendingAuthz {
         client_id: client.client_id.clone(), redirect_uri: back.redirect_uri.clone(), response_type: kind, response_mode: back.mode, scopes, state: back.state.clone(), nonce,
         code_challenge: pkce_challenge(client, params, kind, profile)?, dpop_jkt: params.get("dpop_jkt"), prompt: serotype.core.Prompt.parse_list(params.get("prompt") ?? "")?,
-        max_age: m.default_max_age, acr_values: words(params.get("acr_values")), ui_locales: words(params.get("ui_locales")), login_hint: params.get("login_hint"), requested_at: now,
+        max_age: m.default_max_age, acr_values: if params.has("acr_values") { words(params.get("acr_values")) } else { m.default_acr_values.clone() }, ui_locales: words(params.get("ui_locales")), login_hint: params.get("login_hint"), requested_at: now,
     }
     if out.dpop_jkt is .Some(jkt) && jkt.len() != 43 { fail bad_request("malformed dpop_jkt") }
     if params.get("max_age") is .Some(text) { out.max_age = .Some(std.num.parse_u64(text) catch { _ => fail bad_request("max_age must be a number") }) }
     if params.get("display") is .Some(text) { out.display = .Some(serotype.core.Display.parse(text)?) }
     if params.get("claims") is .Some(text) { out.claims = serotype.core.ClaimsRequest.parse(text)? }
-    expectations(server, client, params, mut out)?
+    expectations(server, client, params, mut out, now)?
     out
 }
 
@@ -174,8 +176,8 @@ priv fn words(text: Option<str>) -> Vec<str> {
 }
 
 /// Reads who the client expects and how they must have authenticated.
-priv fn expectations(server: Server, client: RegisteredClient, params: serotype.core.Params, mut out: PendingAuthz) fails { serotype.core.OAuthError } {
-    if params.get("id_token_hint") is .Some(hint) { out.expected_sub = check_hint(server, client, hint)?.sub }
+priv fn expectations(server: Server, client: RegisteredClient, params: serotype.core.Params, mut out: PendingAuthz, now: i64) fails { serotype.core.OAuthError } {
+    if params.get("id_token_hint") is .Some(hint) { out.expected_sub = check_hint(server, client, hint, now)?.sub }
     for e in out.claims.id_token {
         if e.name == "acr" && e.spec.essential {
             if e.spec.value is .Some(one) { out.essential_acrs.push(one.clone()) }
@@ -193,9 +195,10 @@ priv fn expectations(server: Server, client: RegisteredClient, params: serotype.
 
 /// Verifies an `id_token_hint` of this client. Encrypted ones are not accepted: clients are to send
 /// the signed token inside.
-priv fn check_hint(server: Server, client: RegisteredClient, hint: str) -> serotype.jose.JwtClaims fails { serotype.core.OAuthError } {
+priv fn check_hint(server: Server, client: RegisteredClient, hint: str, now: i64) -> serotype.jose.JwtClaims fails { serotype.core.OAuthError } {
     let keys = verification_keys(server.keys)
     if client.id_token_alg.is_symmetric() && client.client_secret is .Some(secret) {
+        if secret_expired(client, now) { fail bad_request("the client secret has expired") }
         keys = serotype.jose.Jwks.of(serotype.core.client_secret_key(secret) catch { e => fail e.to_oauth(.InvalidRequest) })
     }
     serotype.core.verify_id_token_hint(hint, keys, server.config.issuer, .Some(client.client_id.clone()), [client.id_token_alg])?
@@ -205,10 +208,10 @@ priv fn check_hint(server: Server, client: RegisteredClient, hint: str) -> serot
 
 /// Takes the request as far as it gets: to the login page, the consent page, or the response. `first`
 /// is the request itself; later calls follow a page that did something about it.
-priv fn advance(server: Server, client: RegisteredClient, pending: PendingAuthz, session_id: Option<str>, first: bool, now: i64, mut rng: serotype.core.Entropy) -> Outcome needs { Ports } fails { StoreError, serotype.core.OAuthError, serotype.core.OidcError } {
+priv fn advance(server: Server, client: RegisteredClient, pending: PendingAuthz, browser: BrowserState, first: bool, now: i64, mut rng: serotype.core.Entropy) -> Outcome needs { Ports } fails { StoreError, serotype.core.OAuthError, serotype.core.OidcError } {
     let back = ReturnPath { client: client.clone(), redirect_uri: pending.redirect_uri.clone(), mode: pending.response_mode, state: pending.state.clone() }
     let silent = pending.prompt.contains(.None)
-    let session = live_session(session_id, now)?
+    let session = live_session(browser.session_id, now)?
     let .Some(s) = session else {
         if silent { return .Respond(error_response(server, back, refuse(.LoginRequired, "the user is not signed in"), now, mut rng)?) }
         return .NeedsLogin(pending.clone())
@@ -223,7 +226,7 @@ priv fn advance(server: Server, client: RegisteredClient, pending: PendingAuthz,
         if silent { return .Respond(error_response(server, back, refuse(.ConsentRequired, "the user has not consented"), now, mut rng)?) }
         return .NeedsConsent(pending.clone())
     }
-    .Respond(success_response(server, client, pending, back, s, now, mut rng)?)
+    .Respond(success_response(server, client, pending, back, s, browser.opbs, now, mut rng)?)
 }
 
 priv fn live_session(session_id: Option<str>, now: i64) -> Option<Session> needs { SessionStore } fails { StoreError } {
@@ -272,22 +275,40 @@ priv fn needs_consent(client: RegisteredClient, p: PendingAuthz, sub: str, first
 /// Continues a request after the user signed in or decided. The session is looked at afresh, so the
 /// answer may again be a page to show.
 pub fn complete_authorization(server: Server, pending: PendingAuthz, session_id: Option<str>, now: i64, entropy: [u8]) -> Outcome needs { Ports } {
-    settle(server, .Continue(pending.clone()), session_id, now, entropy)
+    complete_authorization_with(server, pending, BrowserState { session_id: session_id.clone() }, now, entropy)
 }
 
-priv fn continue_authorization(server: Server, pending: PendingAuthz, session_id: Option<str>, now: i64, mut rng: serotype.core.Entropy) -> Outcome needs { Ports } fails { StoreError, serotype.core.OAuthError, serotype.core.OidcError } {
+/// `complete_authorization` for a provider with session management. `browser` is the state after the
+/// login: what the cookies will say once this response arrives.
+pub fn complete_authorization_with(server: Server, pending: PendingAuthz, browser: BrowserState, now: i64, entropy: [u8]) -> Outcome needs { Ports } {
+    settle(server, .Continue(pending.clone()), browser, now, entropy)
+}
+
+priv fn continue_authorization(server: Server, pending: PendingAuthz, browser: BrowserState, now: i64, mut rng: serotype.core.Entropy) -> Outcome needs { Ports } fails { StoreError, serotype.core.OAuthError, serotype.core.OidcError } {
     let .Some(client) = ClientStore.find_client(pending.client_id)? else { fail bad_request("unknown client") }
-    advance(server, client, pending, session_id, false, now, mut rng)?
+    still_registered(client, pending)?
+    advance(server, client, pending, browser, false, now, mut rng)?
+}
+
+/// The registration may have changed while the user looked at a page. A redirect URI that is gone gets no
+/// answer any more, not even an error.
+priv fn still_registered(client: RegisteredClient, pending: PendingAuthz) fails { serotype.core.OAuthError } {
+    if !client.metadata.allows_redirect(pending.redirect_uri) { fail bad_request("redirect_uri is no longer registered for this client") }
 }
 
 /// Records that the signed-in user allows what `pending` asks for, on top of what they allowed this
 /// client before, and continues the request. `withheld` are scopes the user struck out; the client gets
 /// the rest. `openid` cannot be withheld.
 pub fn grant_consent(server: Server, pending: PendingAuthz, withheld: Vec<str>, session_id: Option<str>, now: i64, entropy: [u8]) -> Outcome needs { Ports } {
+    grant_consent_with(server, pending, withheld, BrowserState { session_id: session_id.clone() }, now, entropy)
+}
+
+/// `grant_consent` for a provider with session management.
+pub fn grant_consent_with(server: Server, pending: PendingAuthz, withheld: Vec<str>, browser: BrowserState, now: i64, entropy: [u8]) -> Outcome needs { Ports } {
     let kept = pending.clone()
     kept.scopes.retain { s => s == "openid" || !withheld.contains(s) }
     let saved = try {
-        if live_session(session_id, now)? is .Some(s) {
+        if live_session(browser.session_id, now)? is .Some(s) {
             let consent = Consent { sub: s.sub.clone(), client_id: pending.client_id.clone(), scopes: kept.scopes.clone(), claims: requested_claims(pending), granted_at: now }
             if SessionStore.find_consent(s.sub, pending.client_id)? is .Some(before) {
                 for x in before.scopes {
@@ -301,14 +322,15 @@ pub fn grant_consent(server: Server, pending: PendingAuthz, withheld: Vec<str>, 
         }
     }
     if saved is .Err(e) { return .Failed { response: unavailable().to_response(), why: "$e" } }
-    complete_authorization(server, kept, session_id, now, entropy)
+    complete_authorization_with(server, kept, browser, now, entropy)
 }
 
 /// Tells the client that the user refused.
-pub fn deny_authorization(server: Server, pending: PendingAuthz, now: i64, entropy: [u8]) -> Outcome needs { Ports } { settle(server, .Deny(pending.clone()), .None, now, entropy) }
+pub fn deny_authorization(server: Server, pending: PendingAuthz, now: i64, entropy: [u8]) -> Outcome needs { Ports } { settle(server, .Deny(pending.clone()), BrowserState {}, now, entropy) }
 
 priv fn denied(server: Server, pending: PendingAuthz, now: i64, mut rng: serotype.core.Entropy) -> Outcome needs { ClientStore } fails { StoreError, serotype.core.OAuthError, serotype.core.OidcError } {
     let .Some(client) = ClientStore.find_client(pending.client_id)? else { fail bad_request("unknown client") }
+    still_registered(client, pending)?
     let back = ReturnPath { client, redirect_uri: pending.redirect_uri.clone(), mode: pending.response_mode, state: pending.state.clone() }
     .Respond(error_response(server, back, refuse(.AccessDenied, "the user denied the request"), now, mut rng)?)
 }
@@ -325,18 +347,15 @@ priv fn send_response(server: Server, back: ReturnPath, params: serotype.core.Pa
     let m = back.client.metadata
     let alg = back.client.id_token_alg
     if m.authorization_signed_response_alg is .Some(name) { alg = serotype.jose.JwsAlg.parse(name) catch { e => fail jose_failure(e) } }
-    let key = if alg.is_symmetric() { serotype.core.client_secret_key(client_secret(back.client)?)? } else { server.keys.signing_key(alg)? }
+    let key = response_key(server, back.client, alg)?
     let jwt = serotype.core.JarmResponse { issuer: server.config.issuer.clone(), client_id: back.client.client_id.clone(), params: params.clone(), now_epoch: now }.sign(alg, key)?
-    if response_encryption(m.authorization_encrypted_response_alg, m.authorization_encrypted_response_enc)? is .Some(e) {
-        let recipient = recipient_key(back.client, e)?
-        jwt = serotype.jose.jwt_encrypt(serotype.jose.JweHeader { alg: e.alg, enc: e.enc, kid: recipient.kid.clone() }, jwt, recipient, rng.bytes()) catch { x => fail jose_failure(x) }
-    }
+    jwt = nested(back.client, jwt, response_encryption(m.authorization_encrypted_response_alg, m.authorization_encrypted_response_enc)?, mut rng)?
     let wrapped = serotype.core.Params.new()
     wrapped.add("response", jwt)
     serotype.core.authorization_response(back.redirect_uri, back.mode, wrapped)?
 }
 
-priv fn success_response(server: Server, client: RegisteredClient, p: PendingAuthz, back: ReturnPath, s: Session, now: i64, mut rng: serotype.core.Entropy) -> serotype.core.HttpResponse needs { Ports } fails { StoreError, serotype.core.OAuthError, serotype.core.OidcError } {
+priv fn success_response(server: Server, client: RegisteredClient, p: PendingAuthz, back: ReturnPath, s: Session, opbs: Option<str>, now: i64, mut rng: serotype.core.Entropy) -> serotype.core.HttpResponse needs { Ports } fails { StoreError, serotype.core.OAuthError, serotype.core.OidcError } {
     let c = server.config
     // From here on the client has to hear of the session's end.
     if !SessionStore.join_session(s.session_id, client.client_id)? { return error_response(server, back, refuse(.LoginRequired, "the session has ended"), now, mut rng)? }
@@ -356,7 +375,7 @@ priv fn success_response(server: Server, client: RegisteredClient, p: PendingAut
         parts.code = .Some(code)
     }
     if p.response_type.has_token() {
-        let token = issue_access_token(c, grant, TokenBinding {}, now, mut rng)?
+        let token = issue_access_token(server, client, grant, TokenBinding {}, now, mut rng)?
         out.add("access_token", token)
         out.add("token_type", "Bearer")
         out.add("expires_in", "${c.access_token_ttl_secs}")
@@ -366,5 +385,6 @@ priv fn success_response(server: Server, client: RegisteredClient, p: PendingAut
     if p.response_type.has_id_token() { out.add("id_token", issue_id_token(server, client, grant, parts, now, mut rng)?) }
     out.add_opt("state", p.state)
     out.add("iss", c.issuer)
+    if c.enable_session_management && opbs is .Some(state) { out.add_opt("session_state", session_state_for(client, p.redirect_uri, state, mut rng)) }
     send_response(server, back, out, now, mut rng)?
 }

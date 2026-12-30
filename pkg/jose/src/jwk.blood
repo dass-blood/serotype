@@ -85,7 +85,7 @@ pub fn Jwk.from_rsa_public(move key: RsaPublicKey) -> Jwk { Jwk { material: .Rsa
 pub fn Jwk.from_rsa_private(move key: RsaPrivateKey) -> Jwk { Jwk { material: .RsaPrivate(key) } }
 
 /// A public EC key from its affine coordinates, each exactly as wide as the field.
-pub fn Jwk.from_ec_public(crv: tls.Curve, x: [u8], y: [u8]) -> Jwk fails { JoseError } {
+pub fn Jwk.from_ec_public(crv: tls.Curve, x: [u8], y: [u8]) -> Jwk fails { Error } {
     if x.len() != crv.len() || y.len() != crv.len() { fail .InvalidKey("EC coordinates have the wrong length") }
     let point: Vec<u8> = [0x04]
     point.push_bytes(x)
@@ -95,18 +95,18 @@ pub fn Jwk.from_ec_public(crv: tls.Curve, x: [u8], y: [u8]) -> Jwk fails { JoseE
 }
 
 /// A private EC key from its scalar; the public point is computed.
-pub fn Jwk.from_ec_private(crv: tls.Curve, d: [u8]) -> Jwk fails { JoseError } {
+pub fn Jwk.from_ec_private(crv: tls.Curve, d: [u8]) -> Jwk fails { Error } {
     if !ec_scalar_valid(crv, d) { fail .InvalidKey("EC private scalar out of range") }
     Jwk { material: .Ec(EcKey { crv, point: ec_public_point(crv, d), d: .Some(std.Redacted.new(d.to_vec())) }) }
 }
 
-pub fn Jwk.from_okp_public(crv: OkpCurve, x: [u8]) -> Jwk fails { JoseError } {
+pub fn Jwk.from_okp_public(crv: OkpCurve, x: [u8]) -> Jwk fails { Error } {
     if x.len() != 32 { fail .InvalidKey("OKP public keys are 32 bytes") }
     Jwk { material: .Okp(OkpKey { crv, x: x.to_vec(), d: .None }) }
 }
 
 /// A private OKP key from its 32-byte seed (Ed25519) or scalar (X25519).
-pub fn Jwk.from_okp_private(crv: OkpCurve, d: [u8]) -> Jwk fails { JoseError } {
+pub fn Jwk.from_okp_private(crv: OkpCurve, d: [u8]) -> Jwk fails { Error } {
     if d.len() != 32 { fail .InvalidKey("OKP private keys are 32 bytes") }
     let x = match crv {
         .Ed25519 => std.crypto.ed25519_public_slice(d)
@@ -116,7 +116,7 @@ pub fn Jwk.from_okp_private(crv: OkpCurve, d: [u8]) -> Jwk fails { JoseError } {
 }
 
 /// A symmetric key. Strength is checked where it is used, because each algorithm has its own floor.
-pub fn Jwk.from_oct(k: [u8]) -> Jwk fails { JoseError } {
+pub fn Jwk.from_oct(k: [u8]) -> Jwk fails { Error } {
     if k.len() == 0 { fail .InvalidKey("empty symmetric key") }
     Jwk { material: .Oct(std.Redacted.new(k.to_vec())) }
 }
@@ -127,7 +127,7 @@ pub enum KeyGen { Ed25519, X25519, P256, P384, Oct { len: u64 } }
 
 /// Generates a key from at least 32 bytes of caller entropy. The same entropy always gives the same
 /// key, which tests rely on; production callers pass `random_entropy()`.
-pub fn Jwk.generate(kind: KeyGen, entropy: [u8]) -> Jwk fails { JoseError } {
+pub fn Jwk.generate(kind: KeyGen, entropy: [u8]) -> Jwk fails { Error } {
     match kind {
         .Ed25519 => Jwk.from_okp_private(.Ed25519, derive_bytes(entropy, "keygen Ed25519", 32)?)?
         .X25519 => Jwk.from_okp_private(.X25519, derive_bytes(entropy, "keygen X25519", 32)?)?
@@ -141,7 +141,7 @@ pub fn Jwk.generate(kind: KeyGen, entropy: [u8]) -> Jwk fails { JoseError } {
 }
 
 /// Rejection sampling over independent expansions: the first scalar in [1, n - 1] wins.
-priv fn generate_ec(crv: tls.Curve, entropy: [u8]) -> Jwk fails { JoseError } {
+priv fn generate_ec(crv: tls.Curve, entropy: [u8]) -> Jwk fails { Error } {
     for i in 0u64..64 {
         let d = derive_bytes(entropy, "keygen ${ec_curve_name(crv)} $i", crv.len())?
         if ec_scalar_valid(crv, d) { return Jwk.from_ec_private(crv, d)? }
@@ -262,7 +262,7 @@ pub fn Jwk.can_decrypt(k: Jwk, alg: JweAlg, enc: JweEnc) -> bool {
 
 /// The public half: every private member is gone, and private operations in `key_ops` become their
 /// public counterparts. A symmetric key has no public half and is refused.
-pub fn Jwk.to_public(k: Jwk) -> Jwk fails { JoseError } {
+pub fn Jwk.to_public(k: Jwk) -> Jwk fails { Error } {
     let material: KeyMaterial = match k.material {
         .RsaPublic(key) => .RsaPublic(key.clone())
         .RsaPrivate(key) => .RsaPublic(key.public())
@@ -284,7 +284,7 @@ pub fn Jwk.to_public(k: Jwk) -> Jwk fails { JoseError } {
 // Key operations for the JWS and JWE layers.
 
 /// Signs `msg`. The key must fit `alg` and hold its private part.
-priv fn jwk_sign(k: Jwk, alg: JwsAlg, msg: [u8]) -> Vec<u8> fails { JoseError } {
+priv fn jwk_sign(k: Jwk, alg: JwsAlg, msg: [u8]) -> Vec<u8> fails { Error } {
     if !k.fits_jws(alg) { fail .KeyMismatch(alg.name()) }
     let hash = alg.hash()?
     match k.material {
@@ -303,7 +303,7 @@ priv fn jwk_sign(k: Jwk, alg: JwsAlg, msg: [u8]) -> Vec<u8> fails { JoseError } 
 }
 
 /// Verifies `sig` over `msg`. The key must fit `alg`: an RSA, EC or OKP key never reaches HMAC.
-priv fn jwk_verify(k: Jwk, alg: JwsAlg, msg: [u8], sig: [u8]) fails { JoseError } {
+priv fn jwk_verify(k: Jwk, alg: JwsAlg, msg: [u8], sig: [u8]) fails { Error } {
     if !k.fits_jws(alg) { fail .KeyMismatch(alg.name()) }
     let hash = alg.hash()?
     match k.material {
@@ -315,18 +315,18 @@ priv fn jwk_verify(k: Jwk, alg: JwsAlg, msg: [u8], sig: [u8]) fails { JoseError 
     }
 }
 
-priv fn rsa_verify_as(key: RsaPublicKey, alg: JwsAlg, hash: tls.HashAlg, msg: [u8], sig: [u8]) fails { JoseError } {
+priv fn rsa_verify_as(key: RsaPublicKey, alg: JwsAlg, hash: tls.HashAlg, msg: [u8], sig: [u8]) fails { Error } {
     if alg is .RS256 | .RS384 | .RS512 { rsa_pkcs1_verify(key, hash, msg, sig)? } else { rsa_pss_verify(key, hash, msg, sig)? }
 }
 
-priv fn jwk_oct_bytes(k: Jwk) -> Vec<u8> fails { JoseError } {
+priv fn jwk_oct_bytes(k: Jwk) -> Vec<u8> fails { Error } {
     match k.material {
         .Oct(secret) => secret.expose().to_owned()
         _ => fail .KeyMismatch("a symmetric algorithm")
     }
 }
 
-priv fn jwk_rsa_public(k: Jwk) -> RsaPublicKey fails { JoseError } {
+priv fn jwk_rsa_public(k: Jwk) -> RsaPublicKey fails { Error } {
     match k.material {
         .RsaPublic(key) => key.clone()
         .RsaPrivate(key) => key.public()
@@ -334,7 +334,7 @@ priv fn jwk_rsa_public(k: Jwk) -> RsaPublicKey fails { JoseError } {
     }
 }
 
-priv fn jwk_rsa_private(k: Jwk) -> RsaPrivateKey fails { JoseError } {
+priv fn jwk_rsa_private(k: Jwk) -> RsaPrivateKey fails { Error } {
     match k.material {
         .RsaPrivate(key) => key.clone()
         .RsaPublic(_) => fail .PrivateKeyRequired
@@ -342,7 +342,7 @@ priv fn jwk_rsa_private(k: Jwk) -> RsaPrivateKey fails { JoseError } {
     }
 }
 
-priv fn jwk_ecdh_curve(k: Jwk) -> EcdhCurve fails { JoseError } {
+priv fn jwk_ecdh_curve(k: Jwk) -> EcdhCurve fails { Error } {
     match k.material {
         .Ec(key) => match key.crv {
             .P256 => .P256
@@ -354,7 +354,7 @@ priv fn jwk_ecdh_curve(k: Jwk) -> EcdhCurve fails { JoseError } {
 }
 
 /// Z between the private half of `mine` and the public half of `peer`, which must share a curve.
-priv fn jwk_agree(mine: Jwk, peer: Jwk) -> Vec<u8> fails { JoseError } {
+priv fn jwk_agree(mine: Jwk, peer: Jwk) -> Vec<u8> fails { Error } {
     let curve = jwk_ecdh_curve(mine)?
     if jwk_ecdh_curve(peer)? != curve { fail .InvalidKey("ECDH keys are on different curves") }
     let public: Vec<u8> = match peer.material {
@@ -396,7 +396,7 @@ priv fn thumbprint_input(k: Jwk) -> str {
             w.str("x", base64url_encode(key.x))
         }
         .Oct(secret) => {
-            w.str("k", base64url_encode(secret.expose().view_of()))
+            write_secret(mut w, "k", secret)
             w.str("kty", "oct")
         }
     }
@@ -414,20 +414,33 @@ priv fn ec_x(key: EcKey) -> [u8] { key.point.view_of()[1..1 + key.crv.len()] }
 priv fn ec_y(key: EcKey) -> [u8] { key.point.view_of()[1 + key.crv.len()..] }
 
 /// The RFC 7638 thumbprint, base64url without padding. DPoP calls it `jkt`.
-pub fn Jwk.thumbprint_sha256(k: Jwk) -> str { base64url_encode(std.crypto.sha256(thumbprint_input(k))) }
+pub fn Jwk.thumbprint_sha256(k: Jwk) -> str {
+    let input = std.text.into_bytes(thumbprint_input(k))
+    let digest = std.crypto.sha256(input)
+    input.zeroize()
+    base64url_encode(digest)
+}
 
-pub fn Jwk.thumbprint_sha384(k: Jwk) -> str { base64url_encode(std.crypto.sha384(thumbprint_input(k))) }
+pub fn Jwk.thumbprint_sha384(k: Jwk) -> str {
+    let input = std.text.into_bytes(thumbprint_input(k))
+    let digest = std.crypto.sha384(input)
+    input.zeroize()
+    base64url_encode(digest)
+}
 
 // JSON.
 
 /// The public JWK. Refuses a symmetric key.
-pub fn Jwk.to_public_json(k: Jwk) -> str fails { JoseError } { jwk_json(k.to_public()?) }
+pub fn Jwk.to_public_json(k: Jwk) -> str fails { Error } { jwk_json(k.to_public()?) }
 
 /// The whole JWK, private members included. Never send this anywhere.
 pub fn Jwk.to_private_json(k: Jwk) -> str { jwk_json(k) }
 
 priv fn write_secret(mut w: JsonWriter, name: str, value: std.Redacted<Vec<u8>>) {
-    w.str(name, base64url_encode(value.expose().view_of()))
+    let text = base64url_encode(value.expose().view_of())
+    w.str(name, text)
+    let spent = std.text.into_bytes(move text)
+    spent.zeroize()
 }
 
 priv fn jwk_json(k: Jwk) -> str {
@@ -473,9 +486,9 @@ priv fn jwk_json(k: Jwk) -> str {
     w.finish()
 }
 
-pub fn Jwk.parse(json: [u8]) -> Jwk fails { JoseError } { Jwk.from_value(json_object(json)?)? }
+pub fn Jwk.parse(json: [u8]) -> Jwk fails { Error } { Jwk.from_value(json_object(json)?)? }
 
-pub fn Jwk.from_value(v: std.json.Value) -> Jwk fails { JoseError } {
+pub fn Jwk.from_value(v: std.json.Value) -> Jwk fails { Error } {
     try { jwk_from_value(v)? } catch {
         BadMember { name } => fail .InvalidKey("member $name has the wrong type")
         e => fail e
@@ -493,13 +506,13 @@ pub fn jwk_value_is_private(v: std.json.Value) -> bool {
     false
 }
 
-priv fn b64_member(v: std.json.Value, name: str) -> Vec<u8> fails { JoseError, BadMember } {
-    let .Some(text) = member_str(v, name)? else { fail JoseError.InvalidKey("member $name is missing") }
+priv fn b64_member(v: std.json.Value, name: str) -> Vec<u8> fails { Error, BadMember } {
+    let .Some(text) = member_str(v, name)? else { fail Error.InvalidKey("member $name is missing") }
     base64url_decode(text)?
 }
 
-priv fn jwk_from_value(v: std.json.Value) -> Jwk fails { JoseError, BadMember } {
-    if !v.is_object() { fail JoseError.InvalidKey("not a JSON object") }
+priv fn jwk_from_value(v: std.json.Value) -> Jwk fails { Error, BadMember } {
+    if !v.is_object() { fail Error.InvalidKey("not a JSON object") }
     let kty = member_str(v, "kty")? ?? ""
     let has_d = v.get_view("d") is .Some(_)
     let key: Jwk = if kty == "RSA" {
@@ -508,7 +521,7 @@ priv fn jwk_from_value(v: std.json.Value) -> Jwk fails { JoseError, BadMember } 
         let crv: tls.Curve = match (member_str(v, "crv")? ?? "") {
             "P-256" => .P256
             "P-384" => .P384
-            _ => fail JoseError.InvalidKey("unsupported EC curve")
+            _ => fail Error.InvalidKey("unsupported EC curve")
         }
         let public = Jwk.from_ec_public(crv, b64_member(v, "x")?, b64_member(v, "y")?)?
         if has_d { matching_private(public, Jwk.from_ec_private(crv, b64_member(v, "d")?)?)? } else { public }
@@ -516,24 +529,24 @@ priv fn jwk_from_value(v: std.json.Value) -> Jwk fails { JoseError, BadMember } 
         let crv: OkpCurve = match (member_str(v, "crv")? ?? "") {
             "Ed25519" => .Ed25519
             "X25519" => .X25519
-            _ => fail JoseError.InvalidKey("unsupported OKP curve")
+            _ => fail Error.InvalidKey("unsupported OKP curve")
         }
         let public = Jwk.from_okp_public(crv, b64_member(v, "x")?)?
         if has_d { matching_private(public, Jwk.from_okp_private(crv, b64_member(v, "d")?)?)? } else { public }
     } else if kty == "oct" {
         Jwk.from_oct(b64_member(v, "k")?)?
     } else {
-        fail JoseError.InvalidKey("unsupported kty")
+        fail Error.InvalidKey("unsupported kty")
     }
     // An unknown `use` value restricts the key to a purpose this package does not have.
     key.key_use = match member_str(v, "use")? {
         .None => .None
-        .Some(u) => if u == "sig" { .Some(KeyUse.Sig) } else if u == "enc" { .Some(KeyUse.Enc) } else { fail JoseError.InvalidKey("unsupported use") }
+        .Some(u) => if u == "sig" { .Some(KeyUse.Sig) } else if u == "enc" { .Some(KeyUse.Enc) } else { fail Error.InvalidKey("unsupported use") }
     }
     key.key_ops = member_strs(v, "key_ops")? ?? []
     for i in 0..key.key_ops.len() {
         for j in 0..i {
-            if key.key_ops[i] == key.key_ops[j] { fail JoseError.InvalidKey("duplicate key_ops") }
+            if key.key_ops[i] == key.key_ops[j] { fail Error.InvalidKey("duplicate key_ops") }
         }
     }
     key.alg = member_str(v, "alg")?
@@ -545,27 +558,27 @@ priv fn jwk_from_value(v: std.json.Value) -> Jwk fails { JoseError, BadMember } 
 }
 
 /// `private`, once its computed public half equals the one the JWK states.
-priv fn matching_private(public: Jwk, move private: Jwk) -> Jwk fails { JoseError } {
+priv fn matching_private(public: Jwk, move private: Jwk) -> Jwk fails { Error } {
     if public.thumbprint_sha256() != private.thumbprint_sha256() { fail .InvalidKey("private and public parts do not match") }
     private
 }
 
-priv fn jwk_rsa_from_value(v: std.json.Value, has_d: bool) -> Jwk fails { JoseError, BadMember } {
+priv fn jwk_rsa_from_value(v: std.json.Value, has_d: bool) -> Jwk fails { Error, BadMember } {
     let n = b64_member(v, "n")?
     let e = b64_member(v, "e")?
-    if v.get_view("oth") is .Some(_) { fail JoseError.InvalidKey("multi-prime RSA is not supported") }
+    if v.get_view("oth") is .Some(_) { fail Error.InvalidKey("multi-prime RSA is not supported") }
     let crt: u64 = 0
     for name in ["p", "q", "dp", "dq", "qi"] {
         if v.get_view(name) is .Some(_) { crt += 1 }
     }
     if !has_d {
-        if crt != 0 { fail JoseError.InvalidKey("RSA CRT members without d") }
+        if crt != 0 { fail Error.InvalidKey("RSA CRT members without d") }
         return Jwk.from_rsa_public(RsaPublicKey.new(n, e)?)
     }
     let d = b64_member(v, "d")?
     // RFC 7518 §6.3.2: all of the CRT members or none.
     if crt == 0 { return Jwk.from_rsa_private(RsaPrivateKey.without_crt(n, e, d)?) }
-    if crt != 5 { fail JoseError.InvalidKey("incomplete RSA CRT members") }
+    if crt != 5 { fail Error.InvalidKey("incomplete RSA CRT members") }
     let key = RsaPrivateKey.new(
         n, e, d, b64_member(v, "p")?, b64_member(v, "q")?, b64_member(v, "dp")?, b64_member(v, "dq")?, b64_member(v, "qi")?,
     )?
@@ -575,7 +588,7 @@ priv fn jwk_rsa_from_value(v: std.json.Value, has_d: bool) -> Jwk fails { JoseEr
 /// Checks the certificate members against the key: the first `x5c` certificate must hold this public
 /// key (RFC 7517 §4.7), and `x5t#S256` and `x5t` must be its digests. No chain or trust is checked, so
 /// the certificate's own signature may be of any kind.
-pub fn Jwk.verify_x5c(k: Jwk) fails { JoseError } {
+pub fn Jwk.verify_x5c(k: Jwk) fails { Error } {
     if k.x5c.is_empty() { return }
     let der = try { std.enc.base64_decode_vec(k.x5c[0], .Standard)? } catch { std.Malformed { .. } => fail .InvalidKey("x5c is not base64") }
     let cert = try { tls.Cert.parse_anchor(der)? } catch { tls.CertRejected { .. } => fail .InvalidKey("x5c is not a usable certificate") }
@@ -615,13 +628,18 @@ pub fn Jwks.of(move key: Jwk) -> Jwks {
     Jwks { keys }
 }
 
-/// Parses a key set. Keys that are unsupported, malformed or too weak are left out, as RFC 7517 §5
-/// asks, so one new key type at an issuer does not take every other key down with it.
-pub fn Jwks.parse(json: [u8]) -> Jwks fails { JoseError } { Jwks.from_value(json_object(json)?)? }
+/// The most entries a key set may list. A token without `kid` is tried against every compatible key,
+/// so the size of a fetched set is work its publisher makes us do.
+pub const MAX_JWKS_KEYS: u64 = 256
 
-pub fn Jwks.from_value(v: std.json.Value) -> Jwks fails { JoseError } {
+/// Parses a key set of at most `MAX_JWKS_KEYS` entries. Keys that are unsupported, malformed or too weak are left out, as RFC 7517 §5
+/// asks, so one new key type at an issuer does not take every other key down with it.
+pub fn Jwks.parse(json: [u8]) -> Jwks fails { Error } { Jwks.from_value(json_object(json)?)? }
+
+pub fn Jwks.from_value(v: std.json.Value) -> Jwks fails { Error } {
     let .Some(list) = v.get_view("keys") else { fail .InvalidKey("JWKS has no keys member") }
     if !list.is_array() { fail .InvalidKey("JWKS keys is not an array") }
+    if list.len() > MAX_JWKS_KEYS { fail .InvalidKey("JWKS has too many keys") }
     let keys: Vec<Jwk> = []
     for i in 0..list.len() {
         if list.at_view(i) is .Some(item) && (try { Jwk.from_value(item)? }) is .Ok(key) { keys.push(key.clone()) }
@@ -631,14 +649,14 @@ pub fn Jwks.from_value(v: std.json.Value) -> Jwks fails { JoseError } {
 
 /// The set of public halves. Fails if any key is symmetric: a shared secret in a published set is a
 /// configuration error worth hearing about, not one to paper over.
-pub fn Jwks.to_public_jwks(s: Jwks) -> Jwks fails { JoseError } {
+pub fn Jwks.to_public_jwks(s: Jwks) -> Jwks fails { Error } {
     let keys: Vec<Jwk> = []
     for k in s.keys { keys.push(k.to_public()?) }
     Jwks { keys }
 }
 
 /// The public key set document, `{"keys":[...]}`. Fails like `to_public_jwks`.
-pub fn Jwks.to_public_json(s: Jwks) -> str fails { JoseError } { jwks_json(s.to_public_jwks()?) }
+pub fn Jwks.to_public_json(s: Jwks) -> str fails { Error } { jwks_json(s.to_public_jwks()?) }
 
 /// The key set with private members included, for storage only.
 pub fn Jwks.to_private_json(s: Jwks) -> str { jwks_json(s) }
@@ -666,7 +684,7 @@ pub fn Jwks.find_verification_keys(s: Jwks, kid: Option<str>, alg: JwsAlg) -> Ve
 }
 
 /// The first private key usable to sign with `alg`.
-pub fn Jwks.find_signing_key(s: Jwks, alg: JwsAlg) -> Jwk fails { JoseError } {
+pub fn Jwks.find_signing_key(s: Jwks, alg: JwsAlg) -> Jwk fails { Error } {
     for k in s.keys {
         if k.can_sign(alg) { return k.clone() }
     }
@@ -674,7 +692,7 @@ pub fn Jwks.find_signing_key(s: Jwks, alg: JwsAlg) -> Jwk fails { JoseError } {
 }
 
 /// The first key usable to encrypt with `alg` and `enc`.
-pub fn Jwks.find_encryption_key(s: Jwks, alg: JweAlg, enc: JweEnc) -> Jwk fails { JoseError } {
+pub fn Jwks.find_encryption_key(s: Jwks, alg: JweAlg, enc: JweEnc) -> Jwk fails { Error } {
     for k in s.keys {
         if k.can_encrypt(alg, enc) { return k.clone() }
     }

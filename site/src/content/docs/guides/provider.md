@@ -11,11 +11,11 @@ With the [manifest for `serotype.web`](../../installation/#with-serotypeweb) and
 /// A provider on http://127.0.0.1:9000, with its state in memory.
 namespace login
 
-pub fn main() fails { std.sys.IoError, std.os.Errno, http.RouteConflict, serotype.jose.JoseError, serotype.core.OidcError, serotype.core.OAuthError, serotype.op.StoreError } {
+pub fn main() fails { std.sys.IoError, std.os.Errno, http.RouteConflict, serotype.jose.Error, serotype.core.OidcError, serotype.core.OAuthError, serotype.op.StoreError } {
     provide { http.Client.Host, std.Log.Null } { run()? }
 }
 
-priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.Log, http.Client } fails { std.sys.IoError, std.os.Errno, http.RouteConflict, serotype.jose.JoseError, serotype.core.OidcError, serotype.core.OAuthError, serotype.op.StoreError } {
+priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.Log, http.Client } fails { std.sys.IoError, std.os.Errno, http.RouteConflict, serotype.jose.Error, serotype.core.OidcError, serotype.core.OAuthError, serotype.op.StoreError } {
     let map_key = std.crypto.SipKey.random()?
     let config = serotype.op.Config.new("http://127.0.0.1:9000", std.Redacted.new(std.sys.Random.bytes(32)?), map_key)
     config.allow_insecure_loopback = true
@@ -58,14 +58,41 @@ The program above forgets everything when it stops. For anything longer-lived:
 3. **Use a database.** Replace the memory ports, one service at a time if you like. See [Storage ports](../../development/architecture/#storage-ports).
 4. **Read secrets from outside.** Client secrets and keys do not belong in the source.
 5. **Log.** `std.Log.Null` throws away the reason when a store fails. Provide a real logger.
-6. **Deliver messages.** Run this in a task of its own if clients use back-channel logout or CIBA:
-
-```blood
-/// Notifications and logout tokens, delivered while the server runs.
-priv fn deliver(app: serotype.web.OpApp) needs { http.Client, std.Log } { app.run_outbox() }
-```
+6. **Use threads, and deliver messages.** The program above answers one request after the other, and never sends the logout tokens and CIBA notifications it queues. The next section does both.
 
 Remember that [the cryptography is unaudited](../../reference/security/).
+
+## Serve with worker threads
+
+In `run`, put `serve(app)?` in place of the three lines after `defer app.release()`, and add:
+
+```blood
+/// Serves on port 9000 with eight worker threads, and one more task for the messages to clients.
+priv fn serve(app: serotype.web.OpApp) needs { serotype.op.Ports, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log, http.Client } fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
+    let pool = http.WorkerPool.new(http.WorkerConfig { workers: 8 })?
+    defer pool.release()
+    let (srv, handle) = http.BoundServer.bind(http.ServerConfig { port: 9000 })?
+    defer handle.release()
+    scope {
+        let workers = fork { provide { serotype.web.OpWorker(app), http.SseHub.None } { pool.run() } }
+        defer std.tasks.Task.join_ok(move workers)
+        let post = fork { app.run_outbox() }
+        defer std.tasks.Task.join_ok(move post)
+        // These run first. Without them the two tasks would never end.
+        defer pool.close()
+        defer app.close()
+        provide { serotype.web.OpExchange(app), http.Ticker.None, http.SseHub.None, http.PipeLane.None, http.WorkerLane.FromPool(pool) } { (move srv).run()? }
+    }
+}
+```
+
+`run` then needs `std.tasks.Tasks` as well, both `run` and `main` can fail with `http.WorkerLimitExceeded`, and `main` provides `std.tasks.PoolTasks`. That is also the place to choose an `http.Client` that keeps the provider out of your own network, because [clients choose where its messages go](../../reference/security/#requests-the-provider-makes):
+
+```blood
+provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, serotype.web.GuardedLookup(false), http.ClientFetch(serotype.web.guarded_policy(false)) } { run()? }
+```
+
+With `true` in both places it may also connect to your own machine, for clients you run there while developing. Nothing else that is private is let through.
 
 ## Register clients
 
@@ -128,7 +155,9 @@ priv fn respond(server: serotype.op.Server, req: serotype.core.HttpRequest, sess
 
 When a user has signed in, save a `serotype.op.Session` and call `complete_authorization` with the pending request. It may answer with `NeedsConsent`, so treat its result like that of `handle`. [Architecture](../../development/architecture/#the-provider-as-a-state-machine) has the whole table.
 
-Three things the pages of `serotype.web` do, and yours should:
+Name the session after a hash of the cookie, `serotype.web.hash_session_cookie(cookie)` or a SHA-256 of your own, not after the cookie itself. When a user signs in again, call `SessionStore.update_session_auth` instead of saving the session anew, so that a client that joins it at that moment is not lost.
+
+Three more things the pages of `serotype.web` do, and yours should:
 
 - keep `pending` on the server, and only a random name for it in the browser
 - put a CSRF token in every form, bound to the browser and the action

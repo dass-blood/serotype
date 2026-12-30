@@ -32,7 +32,7 @@ priv fn unavailable() -> serotype.core.OAuthError { refuse(.TemporarilyUnavailab
 priv fn internal() -> serotype.core.OAuthError { refuse(.ServerError, "internal error") }
 
 /// A failure of the provider's own keys or configuration.
-priv fn jose_failure(e: serotype.jose.JoseError) -> serotype.core.OidcError { .Jose(e.clone()) }
+priv fn jose_failure(e: serotype.jose.Error) -> serotype.core.OidcError { .Jose(e.clone()) }
 
 priv fn text_eq(a: str, b: str) -> bool { std.crypto.ct_eq(std.bytes.of_str(a), std.bytes.of_str(b)) }
 

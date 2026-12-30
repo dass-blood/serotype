@@ -4,10 +4,10 @@ priv const NOW: i64 = 1_800_000_000
 
 priv fn jwt_policy() -> JwtValidationPolicy { JwtValidationPolicy { allowed_algs: [.ES256], now_epoch: NOW } }
 
-priv fn jwt_key() -> Jwk fails { JoseError } { Jwk.generate(.P256, ENTROPY)? }
+priv fn jwt_key() -> Jwk fails { Error } { Jwk.generate(.P256, ENTROPY)? }
 
 /// Verifies `claims`, freshly signed, under `policy`.
-priv fn check_claims(claims: str, policy: JwtValidationPolicy) -> VerifiedJwt fails { JoseError } {
+priv fn check_claims(claims: str, policy: JwtValidationPolicy) -> VerifiedJwt fails { Error } {
     jwt_verify(jwt_sign(JwsHeader { alg: .ES256, typ: .Some("JWT") }, claims, jwt_key()?)?, jwt_key()?.to_public()?, policy)?
 }
 
@@ -109,6 +109,9 @@ test "JWT: nested encryption" {
     let open = jwt_policy()
     open.allow_unsigned = true
     assert (try { jwt_decrypt_verify(none, reader, jwe_allow_all(), jwt_key()?, open)? }) is .Err(.UnsignedToken)
+    // Refused before its claims are read, not after they passed.
+    let junk = jwt_encrypt(h, jws_unsigned_compact(JwsHeader { alg: .None }, "not json")?, reader, ENTROPY)?
+    assert (try { jwt_decrypt_verify(junk, reader, jwe_allow_all(), jwt_key()?, open)? }) is .Err(.UnsignedToken)
     // An encrypted token is not a signed one, and a signed one is not encrypted.
     assert (try { jwt_verify(token, jwt_key()?, jwt_policy())? }) is .Err(.MalformedToken(_))
     assert (try { jwt_decrypt_verify(signed, reader, jwe_allow_all(), jwt_key()?, jwt_policy())? }) is .Err(.MalformedToken(_))

@@ -1,11 +1,11 @@
 /// The authorization request and its response.
 namespace serotype.rp
 
-priv fn planned(c: Config, m: serotype.core.ProviderMetadata, options: AuthStartOptions) -> Result<(AuthRequestPlan, AuthTransaction), RpError> { try { build_authorization_request(c, m, options, NOW, seed(50))? } }
+priv fn planned(c: Config, m: serotype.core.ProviderMetadata, options: AuthStartOptions) -> Result<(AuthRequestPlan, AuthTransaction), Error> { try { build_authorization_request(c, m, options, NOW, seed(50))? } }
 
 /// The query of a plan that redirects.
-priv fn query_of(plan: AuthRequestPlan) -> serotype.core.Params fails { serotype.core.OAuthError, RpError } {
-    let .Redirect(url) = plan else { fail RpError.NotAllowed("a push") }
+priv fn query_of(plan: AuthRequestPlan) -> serotype.core.Params fails { serotype.core.OAuthError, Error } {
+    let .Redirect(url) = plan else { fail Error.NotAllowed("a push") }
     serotype.core.HttpRequest.get(url).query()?
 }
 
@@ -15,7 +15,7 @@ priv fn received(pairs: Vec<(str, str)>) -> AuthCallback {
     .Received(p)
 }
 
-priv fn called(tx: AuthTransaction, callback: AuthCallback) -> Result<CallbackResult, RpError> fails { serotype.jose.JoseError } {
+priv fn called(tx: AuthTransaction, callback: AuthCallback) -> Result<CallbackResult, Error> fails { serotype.jose.Error } {
     let keys = op_jwks()?
     try { verify_authorization_callback(client(), provider(), keys, tx, callback, NOW)? }
 }
@@ -136,4 +136,18 @@ test "JARM: only a signed response counts" {
     assert called(tx, received([("response", serotype.jose.jwt_sign(serotype.jose.JwsHeader { alg: .ES256 }, claims, ec_key(9)?)?)]))? is .Err(_)
     // The parameters in the open are ignored.
     assert called(tx, received([("code", "c-1"), ("state", state), ("iss", ISSUER.clone())]))? is .Err(.Core(.Missing(_)))
+}
+
+test "a front-channel access token cannot be bound to a key" {
+    let c = client()
+    c.dpop_key = .Some(ec_key(4)?)
+    for kind in serotype.core.RESPONSE_TYPES {
+        let r = planned(c, provider(), AuthStartOptions { response_type: kind })
+        assert if kind.has_token() { r is .Err(.NotAllowed(_)) } else { r is .Ok(_) }
+    }
+    let keys = op_jwks()?
+    let tx = started_tx(AuthStartOptions { response_type: .CodeToken })?
+    let sent = received([("code", "c-1"), ("access_token", ACCESS.clone()), ("token_type", "Bearer"), ("state", tx.state.clone() ?? ""), ("iss", ISSUER.clone())])
+    assert (try { verify_authorization_callback(client(), provider(), keys, tx, sent, NOW)? }) is .Ok(_)
+    assert (try { verify_authorization_callback(c, provider(), keys, tx, sent, NOW)? }) is .Err(.KeyBindingMismatch)
 }

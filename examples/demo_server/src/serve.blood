@@ -29,8 +29,7 @@ priv fn Demo.answer(d: Demo, req: http.Request, body: http.CompletedBody) -> htt
     if d.op.serves(req.path()) { d.op.handle(req, body) } else { d.rp.handle(req, body) }
 }
 
-/// The routes of both. The provider answers on the serving thread, the application on workers: it asks
-/// the provider while it answers.
+/// The routes of both. Nearly all of them are for the workers.
 priv layer DemoExchange(demo: Demo): http.Exchange needs { serotype.op.Ports, std.sys.Clock, std.sys.Random, std.Log, http.Client } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add_with_plan(.Get, DISCOVERY, 1, .Discard)?
@@ -50,13 +49,17 @@ priv layer DemoWorker(demo: Demo): http.WorkerHandler needs { serotype.op.Ports,
 /// An `id_token_hint` travels in a URL, so request heads may be longer than usual.
 pub fn server_config(addr: u32, port: u16) -> http.ServerConfig { http.ServerConfig { addr, port, drain_ms: 2_000, config: http.Config { max_head: 32_768, max_body: 262_144 } } }
 
+/// Both halves share these threads, and the application holds one of them while it waits for the provider
+/// to answer on another. So there are more of them than `MAX_WAITING` lets the application have.
+priv const WORKERS: u64 = 16
+
 /// Serves until a signal arrives or the server's handle shuts it down, then lets everything under way
 /// finish.
-pub fn serve(move srv: http.BoundServer, demo: Demo, signals: std.sys.SignalWatcher) needs { serotype.op.Ports, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks, std.Log, http.Client } fails { std.sys.IoError, http.RouteConflict } {
-    let made: Option<http.WorkerPool> = try { http.WorkerPool.new(http.WorkerConfig { workers: 4 })? }
+pub fn serve(move srv: http.BoundServer, demo: Demo, signals: std.sys.SignalWatcher) needs { serotype.op.Ports, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks, std.Log, http.Client } fails { std.sys.IoError, http.RouteConflict, StartError } {
+    let made: Option<http.WorkerPool> = try { http.WorkerPool.new(http.WorkerConfig { workers: WORKERS })? }
     let .Some(pool) = move made else {
         (move srv).close()
-        return
+        fail StartError { why: "this machine does not allow $WORKERS worker threads" }
     }
     defer pool.release()
     scope {
@@ -98,14 +101,23 @@ pub fn prepare(setup: Setup) -> Demo needs { serotype.op.ClientStore, std.sys.Ra
         std.os.Errno { .. } => fail StartError { why: "the system gives no random bytes" }
         serotype.op.StoreError { why } => fail StartError { why }
         serotype.core.OAuthError { code, description, .. } => fail StartError { why: "${code.name()}: ${description ?? ""}" }
-        serotype.rp.RpError.Core { error } => fail StartError { why: error.message() }
-        serotype.rp.RpError.NotAllowed { why } => fail StartError { why }
+        serotype.rp.Error.Core { error } => fail StartError { why: error.message() }
+        serotype.rp.Error.NotAllowed { why } => fail StartError { why }
         _ => fail StartError { why: "the issuer ${setup.issuer} cannot be used: it must be https, or http on loopback" }
     }
 }
 
 /// What to print when the server is up.
 pub fn banner(setup: Setup) -> str {
+    let more = ""
+    if setup.fapi2 { more.push("  Profile       FAPI 2.0: pushed requests, private_key_jwt and DPoP only\n") }
+    if setup.registration { more.push("  Registration  ${setup.issuer}/register, open to everybody\n") }
+    if setup.session_management { more.push("  Sessions      ${setup.issuer}/check_session\n") }
+    for c in setup.test_clients { more.push("  Client        ${c.id()}${if setup.fapi2 { "" } else { " / ${c.password()}" }} at ${c.redirect_uri}\n") }
+    match setup.rsa_key {
+        .None => more.push("  RSA key       none, so neither RS256 nor PS256: see --rsa-key\n")
+        .Some(key) => if is_demo_key(key) { more.push("  RSA key       published in RFC 7515: anybody can sign as this provider${if setup.loopback { "" } else { ". DO NOT TRUST ITS TOKENS" }}\n") }
+    }
     """
     serotype demo
 
@@ -117,6 +129,7 @@ pub fn banner(setup: Setup) -> str {
       Sign in as    alice / alice-pass
                     bob / bob-pass
 
+    $more
     Everything is kept in memory. Press Ctrl-C to stop.
 
     """

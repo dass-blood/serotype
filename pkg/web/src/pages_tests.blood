@@ -8,7 +8,7 @@ priv fn markup(r: http.Response) -> str { if r.body is .Bytes(b) { std.text.from
 priv fn inert(r: http.Response) -> bool {
     let text = markup(r)
     let calm = !text.contains("<script") && !text.contains("<img") && text.contains("&lt;script&gt;")
-    calm && r.headers.contains("Content-Security-Policy: default-src 'none'; style-src 'self'") && r.headers.contains("X-Frame-Options: DENY") && r.headers.contains("no-store")
+    calm && r.headers.contains("Content-Security-Policy: default-src 'none'; style-src 'self'") && r.headers.contains("X-Frame-Options: DENY") && r.headers.contains("Referrer-Policy: no-referrer") && r.headers.contains("no-store")
 }
 
 test "pages: text of clients and users never becomes markup" {
@@ -32,6 +32,8 @@ test "pages: a form may end at the client, and only there" {
     assert form_source(.Some("http://127.0.0.1:9/cb")) == .Some("http://127.0.0.1:9")
     assert form_source(.Some("com.example.app:/cb")) == .Some("com.example.app:")
     assert form_source(.Some("http://[::1]:9/cb")) == .Some("http://*")
+    // A bracket behind the host is not an address, and must not open the form to every host.
+    for (url, source) in [("https://rp.example/cb?ids[]=1", "https://rp.example"), ("https://rp.example?a=[", "https://rp.example"), ("https://rp.example/[x]", "https://rp.example"), ("https://[2001:db8::1]/cb?x=[", "https://*")] { assert form_source(.Some(url.clone())) == .Some(source.clone()) }
     // Nothing that could end the directive or widen it.
     for bad in ["https://rp.example;script-src *", "https://*/cb", "https://a b/", "https://user@rp.example/", "no scheme"] { assert form_source(.Some(bad.clone())).is_none() }
 }

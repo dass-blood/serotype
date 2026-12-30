@@ -107,6 +107,19 @@ test "CIBA: signed request" {
     assert (try { sign_backchannel_request(r, .ES256, key)? }) is .Err(.Missing(_))
     let no_jti = forged("{\"iss\":\"c1\",\"aud\":\"$OP\",\"iat\":$NOW,\"nbf\":$NOW,\"exp\":${NOW + 60},\"scope\":\"openid\",\"login_hint\":\"joe\"}", "JWT", key)?
     assert (try { verify_signed_backchannel_request(outer([param("request", no_jti)]), key, request_policy())? }) is .Err(_)
+    let rest = "\"iss\":\"c1\",\"aud\":\"$OP\",\"iat\":$NOW,\"scope\":\"openid\",\"login_hint\":\"joe\""
+    let fapi = request_policy()
+    fapi.require_nbf = true
+    for (claims, plain_ok, fapi_ok) in [
+        ("{$rest,\"jti\":\"j\",\"nbf\":$NOW,\"exp\":${NOW + 60}}", true, true),
+        ("{$rest,\"jti\":\"\",\"nbf\":$NOW,\"exp\":${NOW + 60}}", false, false),
+        ("{$rest,\"jti\":\"j\",\"nbf\":$NOW,\"exp\":${NOW + 86400}}", false, false),
+        ("{$rest,\"jti\":\"j\",\"nbf\":${NOW - 3700},\"exp\":${NOW + 60}}", true, false),
+    ] {
+        let one = outer([param("request", forged(claims, "JWT", key)?)])
+        assert (try { verify_signed_backchannel_request(one, key, request_policy())? }) is .Ok(_) == plain_ok
+        assert (try { verify_signed_backchannel_request(one, key, fapi)? }) is .Ok(_) == fapi_ok
+    }
 }
 
 test "CIBA: acknowledgement and token request" {
@@ -129,9 +142,22 @@ test "CIBA: notifications" {
         if !header.is_empty() { r.headers.push(Header { name: "Authorization", value: header.clone() }) }
         assert (try { CibaNotification.receive(r, token)? }) is .Err(OAuthError { code: .InvalidToken, .. })
     }
+    // Text of any width in the header, with a byte offset of 6 or 7 inside a character.
+    for header in ["Beareré", "Beare€ 8d67dc78", "BearerÉ8d67dc78", "Bearer é", "日本語", "é"] {
+        let r = HttpRequest { method: .Post, url: endpoint.clone(), headers: [Header { name: "Authorization", value: header.clone() }], body: ping.body.clone() }
+        assert (try { CibaNotification.receive(r, token)? }) is .Err(OAuthError { code: .InvalidToken, .. })
+    }
+    // Only a JSON POST is a notification.
+    let get = HttpRequest { method: .Get, url: endpoint.clone(), headers: ping.headers.clone(), body: ping.body.clone() }
+    assert (try { CibaNotification.receive(get, token)? }) is .Err(OAuthError { code: .InvalidRequest, .. })
+    for (kind, good) in [("application/json", true), ("Application/JSON; charset=utf-8", true), ("text/plain", false), ("application/x-www-form-urlencoded", false), ("application/jsoné", false)] {
+        let r = HttpRequest { method: .Post, url: endpoint.clone(), headers: [Header { name: "Authorization", value: "Bearer 8d67dc78" }, Header { name: "Content-Type", value: kind.clone() }], body: ping.body.clone() }
+        assert (try { CibaNotification.receive(r, token)? }) is .Ok(_) == good
+    }
     // Half a token response is not a ping.
     let half = HttpRequest { method: .Post, url: endpoint.clone(), body: std.bytes.of_str("{\"auth_req_id\":\"id1\",\"access_token\":\"a\"}") }
     half.add_header("Authorization", "bearer 8d67dc78")?
+    half.add_header("Content-Type", "application/json")?
     assert (try { CibaNotification.receive(half, token)? }) is .Err(OAuthError { code: .InvalidRequest, .. })
 }
 

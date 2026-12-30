@@ -8,7 +8,7 @@ priv const ACCESS: str = "access-1"
 /// A provider that signs whatever it is told to. `keys` are private: `keys[0]` signs, all are published.
 pub struct Mock { pub keys: Vec<serotype.jose.Jwk>, pub meta: serotype.core.ProviderMetadata, pub client: serotype.rp.Config }
 
-priv fn mock() -> Mock fails { serotype.jose.JoseError } {
+priv fn mock() -> Mock fails { serotype.jose.Error } {
     let m = serotype.core.ProviderMetadata.new(ISSUER)
     m.authorization_endpoint = .Some("$ISSUER/authorize")
     m.token_endpoint = .Some("$ISSUER/token")
@@ -27,7 +27,7 @@ priv fn mock() -> Mock fails { serotype.jose.JoseError } {
     Mock { keys: [ec_key(1)?], meta: m, client: c }
 }
 
-pub fn Mock.jwks(m: Mock) -> serotype.jose.Jwks fails { serotype.jose.JoseError } { serotype.jose.Jwks.new(m.keys.clone()).to_public_jwks()? }
+pub fn Mock.jwks(m: Mock) -> serotype.jose.Jwks fails { serotype.jose.Error } { serotype.jose.Jwks.new(m.keys.clone()).to_public_jwks()? }
 
 /// ID Token claims with some replaced: a name and raw JSON, or nothing to leave the claim out.
 priv fn claims_with(changes: Vec<(str, str)>) -> str {
@@ -41,7 +41,7 @@ priv fn claims_with(changes: Vec<(str, str)>) -> str {
     w.finish()
 }
 
-pub fn Mock.signs(m: Mock, claims: str, typ: Option<str>) -> str fails { serotype.jose.JoseError } { serotype.jose.jwt_sign(serotype.jose.JwsHeader { alg: .ES256, typ: typ.clone(), kid: m.keys[0].kid.clone() }, claims, m.keys[0])? }
+pub fn Mock.signs(m: Mock, claims: str, typ: Option<str>) -> str fails { serotype.jose.Error } { serotype.jose.jwt_sign(serotype.jose.JwsHeader { alg: .ES256, typ: typ.clone(), kid: m.keys[0].kid.clone() }, claims, m.keys[0])? }
 
 priv fn state_of(tx: serotype.rp.AuthTransaction) -> str { tx.state.clone() ?? "" }
 
@@ -50,10 +50,10 @@ priv fn nonce_of(tx: serotype.rp.AuthTransaction) -> str { tx.nonce.clone() ?? "
 priv fn quoted(value: str) -> str { "\"$value\"" }
 
 /// A request made and answered: everything between the user's click and the token request.
-pub fn Mock.started(m: Mock, options: serotype.rp.AuthStartOptions) -> serotype.rp.AuthTransaction fails { serotype.rp.RpError } { serotype.rp.build_authorization_request(m.client, m.meta, options, NOW, seed(50))?.1 }
+pub fn Mock.started(m: Mock, options: serotype.rp.AuthStartOptions) -> serotype.rp.AuthTransaction fails { serotype.rp.Error } { serotype.rp.build_authorization_request(m.client, m.meta, options, NOW, seed(50))?.1 }
 
 /// The token response with an ID Token of these claims, on top of the right nonce.
-pub fn Mock.answers(m: Mock, tx: serotype.rp.AuthTransaction, changes: [(str, str)]) -> serotype.core.HttpResponse fails { serotype.jose.JoseError } {
+pub fn Mock.answers(m: Mock, tx: serotype.rp.AuthTransaction, changes: [(str, str)]) -> serotype.core.HttpResponse fails { serotype.jose.Error } {
     let all: Vec<(str, str)> = [("nonce", quoted(nonce_of(tx)))]
     for x in changes { all.push(x.clone()) }
     token_response(m.signs(claims_with(all), .None)?)
@@ -64,7 +64,7 @@ priv fn token_response(id_token: str) -> serotype.core.HttpResponse {
 }
 
 /// What the client makes of a token response: "accepted", or why not.
-pub fn Mock.verdict(m: Mock, tx: serotype.rp.AuthTransaction, r: serotype.core.HttpResponse) -> str fails { serotype.jose.JoseError } {
+pub fn Mock.verdict(m: Mock, tx: serotype.rp.AuthTransaction, r: serotype.core.HttpResponse) -> str fails { serotype.jose.Error } {
     let keys = m.jwks()?
     let out = try { serotype.rp.verify_token_response(m.client, m.meta, keys, tx, r, .None, NOW)? }
     match out {
@@ -74,7 +74,7 @@ pub fn Mock.verdict(m: Mock, tx: serotype.rp.AuthTransaction, r: serotype.core.H
 }
 
 /// The parameters of a front-channel response, as the client's page passes them on.
-pub fn Mock.front(m: Mock, tx: serotype.rp.AuthTransaction, items: [(str, str)]) -> Result<serotype.rp.CallbackResult, serotype.rp.RpError> fails { serotype.jose.JoseError } {
+pub fn Mock.front(m: Mock, tx: serotype.rp.AuthTransaction, items: [(str, str)]) -> Result<serotype.rp.CallbackResult, serotype.rp.Error> fails { serotype.jose.Error } {
     let keys = m.jwks()?
     let params = form_of(items)
     try { serotype.rp.verify_authorization_callback(m.client, m.meta, keys, tx, .Received(params), NOW)? }
@@ -124,7 +124,7 @@ test "Basic RP: several audiences need an azp, and it has to be this client" {
     let tx = m.started(serotype.rp.AuthStartOptions {})?
     let several = ("aud", "[\"c1\",\"https://api.example\"]")
     assert m.verdict(tx, m.answers(tx, [several.clone(), ("azp", "\"c1\"")])?)? == "accepted"
-    let mismatch = serotype.rp.RpError.AuthorizedPartyMismatch.message()
+    let mismatch = serotype.rp.Error.AuthorizedPartyMismatch.message()
     assert m.verdict(tx, m.answers(tx, [several.clone()])?)? == mismatch && m.verdict(tx, m.answers(tx, [several, ("azp", "\"c2\"")])?)? == mismatch && m.verdict(tx, m.answers(tx, [("azp", "\"c2\"")])?)? == mismatch
     // Being the authorized party does not make a client the audience.
     assert m.verdict(tx, m.answers(tx, [("aud", "[\"c2\",\"c3\"]"), ("azp", "\"c1\"")])?)? != "accepted"
@@ -134,7 +134,7 @@ test "Basic RP: max_age makes auth_time necessary" {
     let m = mock()?
     let tx = m.started(serotype.rp.AuthStartOptions { max_age: .Some(300) })?
     assert m.verdict(tx, m.answers(tx, [("auth_time", "${NOW - 200}")])?)? == "accepted"
-    assert m.verdict(tx, m.answers(tx, [])?)?.contains("auth_time") && m.verdict(tx, m.answers(tx, [("auth_time", "${NOW - 1000}")])?)? == serotype.rp.RpError.AuthenticationTooOld.message()
+    assert m.verdict(tx, m.answers(tx, [])?)?.contains("auth_time") && m.verdict(tx, m.answers(tx, [("auth_time", "${NOW - 1000}")])?)? == serotype.rp.Error.AuthenticationTooOld.message()
 }
 
 test "Basic RP: UserInfo about somebody else is thrown away" {
@@ -212,7 +212,7 @@ test "Config RP: key rotation is noticed by its kid, once a minute at most" {
     let rotated = m.clone()
     rotated.keys = [ec_key(2)?, ec_key(1)?]
     let answer = rotated.answers(tx, [])?
-    let missed: Result<serotype.rp.TokenExchangeResult, serotype.rp.RpError> = try { serotype.rp.verify_token_response(m.client, m.meta, cache.jwks, tx, answer, .None, NOW)? }
+    let missed: Result<serotype.rp.TokenExchangeResult, serotype.rp.Error> = try { serotype.rp.verify_token_response(m.client, m.meta, cache.jwks, tx, answer, .None, NOW)? }
     let .Err(e) = missed else { fail stop("an unknown key was accepted") }
     assert cache.needs_refresh_after(e, NOW + 60) && !cache.needs_refresh_after(e, NOW + 59)
     cache.accept_response(serotype.core.HttpResponse.json(200, rotated.jwks()?.to_public_json()?), NOW + 60)?
@@ -306,7 +306,7 @@ test "JARM RP: signed responses, and what is wrong with the rest" {
 
 priv const LOGOUT_EVENT: str = "{\"http://schemas.openid.net/event/backchannel-logout\":{}}"
 
-pub fn Mock.logout_call(m: Mock, typ: Option<str>, changes: [(str, str)]) -> serotype.core.HttpRequest fails { serotype.jose.JoseError } {
+pub fn Mock.logout_call(m: Mock, typ: Option<str>, changes: [(str, str)]) -> serotype.core.HttpRequest fails { serotype.jose.Error } {
     let all: Vec<(str, str)> = [("sid", "\"s1\""), ("jti", "\"j1\""), ("events", LOGOUT_EVENT.clone())]
     for x in changes { all.push(x.clone()) }
     serotype.core.HttpRequest.post_form("https://rp.example/backchannel", form_of([("logout_token", m.signs(claims_with(all), typ)?)]))
@@ -359,7 +359,7 @@ test "Logout RP: the front channel, and logging out at the provider" {
 
 // FAPI 2.0 RP.
 
-pub fn Mock.begun(m: Mock) -> Result<(serotype.rp.AuthRequestPlan, serotype.rp.AuthTransaction), serotype.rp.RpError> { try { serotype.rp.build_authorization_request(m.client, m.meta, serotype.rp.AuthStartOptions {}, NOW, seed(80))? } }
+pub fn Mock.begun(m: Mock) -> Result<(serotype.rp.AuthRequestPlan, serotype.rp.AuthTransaction), serotype.rp.Error> { try { serotype.rp.build_authorization_request(m.client, m.meta, serotype.rp.AuthStartOptions {}, NOW, seed(80))? } }
 
 test "FAPI 2.0 RP: it pushes, proves its key, and takes no weaker tokens" {
     // fapi2-security-profile-final-client-test-*
@@ -384,7 +384,7 @@ test "FAPI 2.0 RP: it pushes, proves its key, and takes no weaker tokens" {
     assert text(head, "typ") == "dpop+jwt" && text(head, "alg") == "EdDSA" && text(claims, "htm") == "POST" && text(claims, "htu") == "$ISSUER/token" && text(claims, "nonce") == "server-nonce" && !text(head, "jwk").contains("\"d\"")
     // A bearer token, an ID Token of the wrong algorithm, and one bound to another key.
     let plain = m.answers(tx, [])?
-    assert m.verdict(tx, plain)? == serotype.rp.RpError.KeyBindingMismatch.message()
+    assert m.verdict(tx, plain)? == serotype.rp.Error.KeyBindingMismatch.message()
     let bound = plain.clone()
     bound.body = std.bytes.of_str(body_text(plain).replace("Bearer", "DPoP"))
     assert m.verdict(tx, bound)? == "accepted"

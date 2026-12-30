@@ -25,7 +25,7 @@ Every protocol function follows the same rules:
 - **HTTP is data.** `serotype.core.HttpRequest` and `HttpResponse` hold a method, a URL, headers and a body. The functions of `serotype.rp` build requests and read responses. `server.handle` of `serotype.op` reads a request and builds a response.
 - **Time is a parameter.** `now` is seconds since 1970. No protocol function reads a clock.
 - **Randomness is a parameter.** `entropy` is at least 32 fresh random bytes. States, nonces, codes, tokens and identifiers are derived from it, so a test can fix them. Reusing it in production would repeat them.
-- **Failures are typed.** `JoseError`, `OidcError`, `OAuthError`, `RpError` and `StoreError` say what went wrong. An `OAuthError` is one that may be sent to the other side.
+- **Failures are typed.** `serotype.jose.Error`, `serotype.core.OidcError`, `serotype.core.OAuthError`, `serotype.rp.Error` and `serotype.op.StoreError` say what went wrong. An `OAuthError` is one that may be sent to the other side.
 
 This is why the conformance tests can run a client against a provider from registration to logout with no port open, and why the packages fit any HTTP server.
 
@@ -47,6 +47,8 @@ Some requests cannot be answered at once: the user has to sign in, or agree, or 
 `pending` has passed every check that does not need the user. Keep it on the server, under a random name in a cookie. In a form field a user could change it.
 
 The functions that continue return an `Outcome` again, because after signing in a user may still have to agree. Device codes are approved outside this loop: `find_device_request`, then `approve_device_code` or `deny_device_code`.
+
+With `enable_session_management` the provider also has to know the browser state of OpenID Connect Session Management. The functions ending in `_with`, `handle_with`, `complete_authorization_with` and `grant_consent_with`, take it next to the session, in a `BrowserState`.
 
 `serotype.web.OpApp` is this loop, written out for Blood's `http`.
 
@@ -93,7 +95,10 @@ priv fn staff(name: str, domain: str) -> Option<serotype.op.UserRecord> {
 ```
 
 ```blood
-provide { serotype.op.Ports.Memory(state) } {
+provide { serotype.op.Ports.Memory((move state).shared()) } {
+    provide { StaffDirectory("example.com") } {
+        // The provider runs in here, with every other port in memory.
+    }
 }
 ```
 
@@ -105,8 +110,11 @@ What an implementation has to get right:
 - **`StoreError` means "could not answer".** Never report it as `false` or `.None`: a database that is down would then look like a token that was never revoked, or a `jti` that was never seen.
 - **Revocation sticks.** After `revoke_grant(id, until)`, `save_access` and `save_refresh` for that grant return `false` until `until`. Otherwise a request that was under way would leave a live token behind.
 - **Used codes and refresh tokens stay for a while.** Seeing one again is how theft is noticed. `keep_until` and `expires_at` say when it can go, and `prune(now)` removes it.
+- **A new sign-in changes only the sign-in.** `update_session_auth` replaces the time, `acr`, `amr` and expiry of a session and leaves its clients alone. Written as "read the session, change it, save it", it would lose a client that joins at that moment, and that client would never hear of the logout. It returns `false` when the session is gone.
+- **A deleted client leaves nothing behind.** `revoke_client_consents` forgets what every user allowed it, so that a later client with the same name has to ask again.
+- **Expired sessions go.** Call `prune_sessions(now)` where you call `GrantStore.prune(now)`. `serotype.web.OpApp` does both once a minute.
 
-The keys the provider hands to `GrantStore` for codes, tokens and handles are SHA-256 hashes, so a copy of that table is no use to a thief. `SessionStore` is different: a `session_id` is the value of the browser's cookie. Guard that table, or hash the identifier inside your own layer. Clients only ever see a `sid` derived from it.
+The keys the provider hands to `GrantStore` for codes, tokens and handles are SHA-256 hashes, so a copy of that table is no use to a thief. `serotype.web` does the same for sessions: a `session_id` is `hash_session_cookie` of the cookie, and the cookie itself is known to the browser alone. If you write your own pages, name your sessions the same way. Clients only ever see a `sid` derived from the name.
 
 ## Capabilities
 
@@ -131,3 +139,4 @@ A program that depends on these packages from Git has to repeat the powers in it
 | Which rules does a security profile switch on? | `SecurityProfile` in `pkg/core/src/types.blood` |
 | What does the provider store? | `pkg/op/src/ports.blood` |
 | How do the pages work? | `pkg/web/src/op_server.blood`, `pkg/web/src/pages.blood` |
+| Which addresses may the program connect to? | `pkg/web/src/guard.blood` |

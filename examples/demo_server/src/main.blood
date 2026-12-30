@@ -1,6 +1,6 @@
 /// `serotype-demo`: an OpenID Connect provider and an application that uses it, in one process and with
-/// nothing to configure. Everything is kept in memory. It is for trying the library out: it speaks plain
-/// HTTP and its passwords are public.
+/// nothing to configure. Everything is kept in memory. It is for trying the library out and for running
+/// the OpenID conformance suite against it: it speaks plain HTTP and its passwords are public.
 namespace serotype.demo
 
 /// Runs an OpenID Connect provider and an application that signs in with it.
@@ -12,17 +12,39 @@ pub struct Args {
     port: u16,
     @cli.Command(help: "Write the port to this file once the server listens", value_name: "FILE")
     port_file: Option<str>,
-    @cli.Command(help: "URL of the provider, with a path; http://HOST:PORT/op when absent", value_name: "URL")
+    @cli.Command(help: "URL of the provider, with a path, as a proxy in front serves it; http://HOST:PORT/op when absent", alias: "public-url", value_name: "URL")
     issuer: Option<str>,
+    @cli.Command(help: "Sign RS256 and PS256 with the RSA key in this PEM file", value_name: "FILE")
+    rsa_key: Option<str>,
+    @cli.Command(help: "Sign them with a published key that everybody has; the default on loopback only", conflicts: "rsa_key")
+    demo_rsa: bool,
+    @cli.Command(help: "Let anybody register clients (RFC 7591)")
+    allow_registration: bool,
+    @cli.Command(help: "Enforce the FAPI 2.0 Security Profile")
+    fapi2: bool,
+    @cli.Command(help: "Offer check_session_iframe (OpenID Connect Session Management)")
+    session_management: bool,
+    @cli.Command(help: "Register conformance-1 with this redirect URI", value_name: "URL")
+    client1_redirect: Option<str>,
+    @cli.Command(help: "Where conformance-1 may return to after a logout", value_name: "URL", require: "client1_redirect")
+    client1_post_logout: Option<str>,
+    @cli.Command(help: "Public keys of conformance-1, a JWK Set; needed with --fapi2", value_name: "FILE", require: "client1_redirect")
+    client1_jwks: Option<str>,
+    @cli.Command(help: "Register conformance-2 with this redirect URI", value_name: "URL")
+    client2_redirect: Option<str>,
+    @cli.Command(help: "Where conformance-2 may return to after a logout", value_name: "URL", require: "client2_redirect")
+    client2_post_logout: Option<str>,
+    @cli.Command(help: "Public keys of conformance-2, a JWK Set; needed with --fapi2", value_name: "FILE", require: "client2_redirect")
+    client2_jwks: Option<str>,
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), serotype.demo.StderrLog } {
+    provide { std.sys.Host, std.tasks.PoolTasks, serotype.demo.StderrLog } {
         cli.run<Args>(|args| run(args))
     }
 }
 
-priv fn run(args: Args) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, std.Log, http.Client } {
+priv fn run(args: Args) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, std.Log } {
     let .Some(.V4(addr)) = http.parse_ip(args.host) else {
         std.sys.Stdio.eprintln("serotype-demo: --host must be an IPv4 address, such as 127.0.0.1")
         return 2
@@ -42,34 +64,77 @@ priv fn run(args: Args) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, 
     1
 }
 
+/// The settings the command line asks for, on this port.
+priv fn setup_of(args: Args, addr: u32, port: u16, cost: serotype.op.PasswordCost) -> serotype.demo.Setup needs { std.sys.Fs } fails { serotype.demo.StartError } {
+    // Listening on every address is not an address to visit.
+    let setup = serotype.demo.Setup.new(if addr == http.ANY_ADDR { "127.0.0.1" } else { args.host.clone() }, port, args.issuer, cost)
+    setup.fapi2 = args.fapi2
+    setup.registration = args.allow_registration
+    setup.session_management = args.session_management
+    if args.rsa_key is .Some(path) {
+        setup.rsa_key = .Some(serotype.demo.rsa_key(text_of("--rsa-key", path)?)?)
+    } else if setup.loopback || args.demo_rsa {
+        setup.rsa_key = .Some(serotype.demo.demo_rsa_key() catch { e => fail serotype.demo.StartError { why: e.message() } })
+    }
+    for (number, redirect, post_logout, jwks) in [(1u8, args.client1_redirect.clone(), args.client1_post_logout.clone(), args.client1_jwks.clone()), (2u8, args.client2_redirect.clone(), args.client2_post_logout.clone(), args.client2_jwks.clone())] {
+        let .Some(redirect_uri) = redirect else { continue }
+        let c = serotype.demo.TestClient { number, redirect_uri: redirect_uri.clone(), post_logout_redirect_uri: post_logout.clone() }
+        if jwks is .Some(path) {
+            let text = text_of("--client$number-jwks", path)?
+            c.jwks = .Some(serotype.jose.json_object(std.bytes.of_str(text)) catch { _ => fail serotype.demo.StartError { why: "--client$number-jwks is not a JSON object" } })
+        } else if setup.fapi2 {
+            fail serotype.demo.StartError { why: "FAPI 2.0 has no client secrets: give --client$number-jwks the public keys of conformance-$number" }
+        }
+        setup.test_clients.push(c)
+    }
+    setup
+}
+
+priv fn text_of(option: str, path: str) -> str needs { std.sys.Fs } fails { serotype.demo.StartError } {
+    try { std.sys.Fs.read_text(path)? } catch { _ => fail serotype.demo.StartError { why: "$option: cannot read $path" } }
+}
+
 /// Runs the demo until a signal ends it. Some is why it could not.
-priv fn start(args: Args, addr: u32, signals: std.sys.SignalWatcher) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, std.Log, http.Client } fails { std.sys.IoError, http.RouteConflict, serotype.demo.StartError } {
+priv fn start(args: Args, addr: u32, signals: std.sys.SignalWatcher) -> Option<str> needs { std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, std.Log } fails { std.sys.IoError, http.RouteConflict, serotype.demo.StartError } {
+    let (srv, handle) = http.BoundServer.bind(serotype.demo.server_config(addr, args.port))?
+    defer handle.release()
     let cost = serotype.op.PasswordCost {}
-    let state = serotype.demo.new_state(cost)?
-    provide { serotype.op.Ports.Memory(move state) } {
-        let (srv, handle) = http.BoundServer.bind(serotype.demo.server_config(addr, args.port))?
-        defer handle.release()
-        // Listening on every address is not an address to visit.
-        let setup = serotype.demo.Setup.new(if addr == http.ANY_ADDR { "127.0.0.1" } else { args.host.clone() }, srv.port(), args.issuer, cost)
-        let made = try { serotype.demo.prepare(setup)? }
-        match move made {
-            .Err(e) => {
+    let settings = try { setup_of(args, addr, srv.port(), cost)? }
+    let .Ok(setup) = settings else {
+        (move srv).close()
+        return if settings is .Err(e) { .Some(e.why.clone()) } else { .None }
+    }
+    let made = try { serotype.demo.new_state(cost)? }
+    match move made {
+        .Err(e) => {
+            (move srv).close()
+            .Some(e.why)
+        }
+        // Clients choose addresses this program connects to. Only a demo that is itself on loopback may be
+        // sent to loopback, and no demo to any other private address.
+        .Ok(state) => provide { serotype.web.GuardedLookup(setup.loopback), http.ClientFetch(serotype.web.guarded_policy(setup.loopback)), serotype.op.Ports.Memory(move state) } { listen(move srv, handle, setup, args.port_file, signals)? }
+    }
+}
+
+priv fn listen(move srv: http.BoundServer, handle: http.ServerHandle, setup: serotype.demo.Setup, port_file: Option<str>, signals: std.sys.SignalWatcher) -> Option<str> needs { serotype.op.Ports, http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, std.Log } fails { std.sys.IoError, http.RouteConflict, serotype.demo.StartError } {
+    let made = try { serotype.demo.prepare(setup)? }
+    match move made {
+        .Err(e) => {
+            (move srv).close()
+            .Some(e.why)
+        }
+        .Ok(demo) => {
+            defer demo.release()
+            let told = try {
+                if port_file is .Some(path) { std.sys.Fs.write_atomic(path, std.bytes.of_str("${handle.port()}\n"))? }
+                std.sys.Stdio.write_out(serotype.demo.banner(setup))?
+            }
+            if told is .Err(e) {
                 (move srv).close()
-                .Some(e.why)
+                return .Some("cannot write: ${e.path}")
             }
-            .Ok(demo) => {
-                defer demo.release()
-                let told = try {
-                    if args.port_file is .Some(path) { std.sys.Fs.write_atomic(path, std.bytes.of_str("${handle.port()}\n"))? }
-                    std.sys.Stdio.write_out(serotype.demo.banner(setup))?
-                }
-                if told is .Err(e) {
-                    (move srv).close()
-                    return .Some("cannot write: ${e.path}")
-                }
-                serotype.demo.serve(move srv, demo, signals)?
-                .None
-            }
+            serotype.demo.serve(move srv, demo, signals)?
+            .None
         }
     }
 }

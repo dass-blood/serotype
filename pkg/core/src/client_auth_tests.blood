@@ -8,7 +8,7 @@ priv fn token_request(params: Vec<Param>) -> HttpRequest { HttpRequest.post_form
 
 priv fn param(name: str, value: str) -> Param { Param { name: name.clone(), value: value.clone() } }
 
-priv fn ec_key(seed: u8) -> serotype.jose.Jwk fails { serotype.jose.JoseError } { serotype.jose.Jwk.generate(.P256, Vec.filled<u8>(32, seed))? }
+priv fn ec_key(seed: u8) -> serotype.jose.Jwk fails { serotype.jose.Error } { serotype.jose.Jwk.generate(.P256, Vec.filled<u8>(32, seed))? }
 
 test "client_secret_basic: the RFC 6749 §2.3.1 example and every awkward character" {
     assert client_secret_basic("s6BhdRkqt3", secret("7Fjfp0ZBr1KtDRbnfVdmIw")) == "Basic czZCaGRSa3F0Mzo3RmpmcDBaQnIxS3REUmJuZlZkbUl3"
@@ -40,6 +40,8 @@ test "extract: each method on its own" {
     let mtls = token_request([param("client_id", "c1")])
     mtls.client_cert = .Some([1, 2, 3])
     assert extract_client_auth(mtls)? is .Tls { client_id, thumbprint } && client_id == "c1" && thumbprint == cert_thumbprint([1u8, 2, 3])
+    // A public client may bind its tokens to a certificate (RFC 8705 §4); a client with a secret still owes it.
+    for m in CLIENT_AUTH_METHODS { assert extract_client_auth(mtls)?.matches(m) == (m is .None | .TlsClientAuth | .SelfSignedTlsClientAuth) }
     let jwt = new_client_assertion(AssertionParams { client_id: "c1", audience: "a", jti: "j", now_epoch: NOW }, .ES256, ec_key(1)?)?
     let form = Params.new()
     add_client_assertion(mut form, "c1", jwt)
@@ -91,7 +93,7 @@ priv fn assertion_policy(method: ClientAuthMethod) -> AssertionPolicy {
     AssertionPolicy { client_id: "c1", method, allowed_algs: serotype.jose.JWS_ALGS.to_vec(), audiences: ["https://op.example", "https://op.example/token"], now_epoch: NOW }
 }
 
-priv fn assertion_with(claims: str) -> str fails { serotype.jose.JoseError } {
+priv fn assertion_with(claims: str) -> str fails { serotype.jose.Error } {
     serotype.jose.jwt_sign(serotype.jose.JwsHeader { alg: .ES256 }, claims, ec_key(1)?)?
 }
 

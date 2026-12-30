@@ -31,8 +31,7 @@ pub fn RegisteredClient.new(server: Server, client_id: str, client_secret: Optio
     let c = server.config
     let m = metadata.clone()
     if m.id_token_signed_response_alg.is_none() {
-        let own = server.keys.signing_algs(c.security_profile)
-        m.id_token_signed_response_alg = .Some(if own.contains(.RS256) { "RS256" } else { own[0].name() })
+        m.id_token_signed_response_alg = .Some(default_alg(server).name())
     }
     m.validate(serotype.core.RegistrationPolicy { profile: c.security_profile, allow_insecure_loopback: c.allow_insecure_loopback })?
     let parsed = try {
@@ -56,10 +55,10 @@ pub fn RegisteredClient.new(server: Server, client_id: str, client_secret: Optio
 /// algorithm keyed with it.
 priv fn needs_secret(m: serotype.core.ClientMetadata) -> bool {
     if (m.token_endpoint_auth_method ?? "client_secret_basic").starts_with("client_secret_") { return true }
-    for a in [m.id_token_signed_response_alg.clone(), m.userinfo_signed_response_alg.clone(), m.authorization_signed_response_alg.clone(), m.request_object_signing_alg.clone()] {
+    for a in [m.id_token_signed_response_alg.clone(), m.userinfo_signed_response_alg.clone(), m.authorization_signed_response_alg.clone(), m.introspection_signed_response_alg.clone(), m.request_object_signing_alg.clone()] {
         if (a ?? "").starts_with("HS") { return true }
     }
-    for a in [m.id_token_encrypted_response_alg.clone(), m.userinfo_encrypted_response_alg.clone(), m.authorization_encrypted_response_alg.clone()] {
+    for a in [m.id_token_encrypted_response_alg.clone(), m.userinfo_encrypted_response_alg.clone(), m.authorization_encrypted_response_alg.clone(), m.introspection_encrypted_response_alg.clone()] {
         if a is .Some(name) && (try { serotype.jose.JweAlg.parse(name)? }) is .Ok(alg) && alg.is_symmetric() { return true }
     }
     false
@@ -68,7 +67,10 @@ priv fn needs_secret(m: serotype.core.ClientMetadata) -> bool {
 /// Refuses response algorithms the provider has no key for, and unsigned responses.
 priv fn check_own_algs(server: Server, m: serotype.core.ClientMetadata, secret: Option<std.Redacted<str>>) fails { serotype.core.OidcError } {
     let own = server.keys.signing_algs(server.config.security_profile)
-    for (value, name) in [(m.id_token_signed_response_alg.clone(), "id_token_signed_response_alg"), (m.userinfo_signed_response_alg.clone(), "userinfo_signed_response_alg"), (m.authorization_signed_response_alg.clone(), "authorization_signed_response_alg")] {
+    for (value, name) in [
+        (m.id_token_signed_response_alg.clone(), "id_token_signed_response_alg"), (m.userinfo_signed_response_alg.clone(), "userinfo_signed_response_alg"),
+        (m.authorization_signed_response_alg.clone(), "authorization_signed_response_alg"), (m.introspection_signed_response_alg.clone(), "introspection_signed_response_alg"),
+    ] {
         let .Some(text) = value else { continue }
         let alg = serotype.jose.JwsAlg.parse(text) catch { _ => fail .Unsupported(name.clone()) }
         if alg.is_symmetric() {
@@ -80,17 +82,18 @@ priv fn check_own_algs(server: Server, m: serotype.core.ClientMetadata, secret: 
 }
 
 /// Puts the keys fetched from the client's `jwks_uri` in place. Private and symmetric keys in the
-/// document are refused.
+/// document are refused, and so is a document without a usable key.
 pub fn RegisteredClient.accept_keys(mut c: RegisteredClient, jwks: [u8]) fails { serotype.core.OidcError } {
     let set = try {
         let doc = serotype.jose.json_object(jwks)?
         if doc.get_view("keys") is .Some(keys) {
             for i in 0..keys.len() {
-                if keys.at_view(i) is .Some(k) && serotype.jose.jwk_value_is_private(k) { fail serotype.jose.JoseError.InvalidKey("private key in a public key set") }
+                if keys.at_view(i) is .Some(k) && serotype.jose.jwk_value_is_private(k) { fail serotype.jose.Error.InvalidKey("private key in a public key set") }
             }
         }
         serotype.jose.Jwks.from_value(doc)?
     } catch { e => fail jose_failure(e) }
+    if set.keys.is_empty() { fail .Invalid("jwks") }
     c.keys = set
 }
 

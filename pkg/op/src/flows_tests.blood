@@ -5,7 +5,7 @@ test "code flow with PKCE, from discovery to UserInfo" {
     provide { Ports.Memory(new_state()) } {
         let p = pair(op_config(), client_metadata())?
         let done = login(p, serotype.rp.AuthStartOptions { scopes: ["openid", "profile", "email"] }, 100)?
-        let .Some(id) = done.tokens.id_token else { fail serotype.rp.RpError.NonceMismatch }
+        let .Some(id) = done.tokens.id_token else { fail serotype.rp.Error.NonceMismatch }
         assert id.sub == "alice-1" && id.auth_time == .Some(NOW - 100) && id.amr == ["pwd"] && id.sid.is_some() && id.nonce == done.tx.nonce
         assert done.tokens.token_type == "Bearer" && done.tokens.scope == .Some("openid profile email")
         let claims = user_claims(p, done.tokens, 150)?
@@ -45,7 +45,7 @@ test "an access token from the front channel works at UserInfo" {
         let p = pair(op_config(), client_metadata())?
         let (plan, tx) = serotype.rp.build_authorization_request(p.client, p.meta, serotype.rp.AuthStartOptions { response_type: .IdTokenToken, scopes: ["openid", "phone"] }, NOW, seed(1))?
         let front = serotype.rp.verify_authorization_callback(p.client, p.meta, p.jwks, tx, authorized(p, plan, 10)?, NOW)?
-        let .Some(token) = front.access_token else { fail serotype.rp.RpError.KeyBindingMismatch }
+        let .Some(token) = front.access_token else { fail serotype.rp.Error.KeyBindingMismatch }
         let claims = serotype.rp.verify_userinfo_response(p.client, p.meta, p.jwks, "alice-1", sent(p.server, serotype.rp.build_userinfo_request(p.client, p.meta, token, .None, NOW, seed(20))?, 21), NOW)?
         assert claims.phone_number == .Some("+1 555 0100") && claims.email.is_none()
     }
@@ -55,13 +55,13 @@ test "PAR: the browser carries only a reference, and the reference works once" {
     provide { Ports.Memory(new_state()) } {
         let p = pair(op_config(), client_metadata())?
         let (plan, tx) = serotype.rp.build_authorization_request(p.client, p.meta, serotype.rp.AuthStartOptions { use_par: .Some(true) }, NOW, seed(1))?
-        let .Push(request) = plan else { fail serotype.rp.RpError.Replayed }
+        let .Push(request) = plan else { fail serotype.rp.Error.Replayed }
         let answer = sent(p.server, request, 2)
         assert answer.status == 201 && answer.is_no_store()
         let url = serotype.rp.finish_par_response(p.client, p.meta, answer)?
         assert !url.contains("state") && !url.contains("redirect_uri") && url.contains("request_uri=urn%3Aietf%3Aparams%3Aoauth%3Arequest_uri%3A")
         let req = serotype.core.HttpRequest.get(url)
-        let .NeedsConsent(pending) = p.server.handle(req, .Some("session-alice"), NOW, seed(3)) else { fail serotype.rp.RpError.Replayed }
+        let .NeedsConsent(pending) = p.server.handle(req, .Some("session-alice"), NOW, seed(3)) else { fail serotype.rp.Error.Replayed }
         let back = delivered(answered(grant_consent(p.server, pending, [], .Some("session-alice"), NOW, seed(4))))?
         assert serotype.rp.verify_authorization_callback(p.client, p.meta, p.jwks, tx, back, NOW)?.code.is_some()
         assert error_of(sent(p.server, req, 5)) == "invalid_request_uri"
@@ -73,7 +73,7 @@ test "PAR: expiry, another client's reference, and a reference inside a push" {
         let p = pair(op_config(), client_metadata())?
         let other = pair_named(op_config(), client_metadata(), "c2")?
         let (plan, _) = serotype.rp.build_authorization_request(p.client, p.meta, serotype.rp.AuthStartOptions { use_par: .Some(true) }, NOW, seed(1))?
-        let .Push(request) = plan else { fail serotype.rp.RpError.Replayed }
+        let .Push(request) = plan else { fail serotype.rp.Error.Replayed }
         let url = serotype.rp.finish_par_response(p.client, p.meta, sent(p.server, request, 2))?
         let stolen = url.replace("client_id=c1", "client_id=c2")
         assert error_of(sent(other.server, serotype.core.HttpRequest.get(stolen), 3)) == "invalid_request_uri"
@@ -94,7 +94,7 @@ test "PAR: expiry, another client's reference, and a reference inside a push" {
 }
 
 /// `client_metadata` for a client with its own signing key, and the client's half of it.
-priv fn with_client_key(metadata: serotype.core.ClientMetadata, keys: Vec<serotype.jose.Jwk>) -> serotype.core.ClientMetadata fails { serotype.jose.JoseError } {
+priv fn with_client_key(metadata: serotype.core.ClientMetadata, keys: Vec<serotype.jose.Jwk>) -> serotype.core.ClientMetadata fails { serotype.jose.Error } {
     let m = metadata.clone()
     m.jwks = .Some(serotype.jose.json_object(std.bytes.of_str(serotype.jose.Jwks.new(keys.clone()).to_public_jwks()?.to_public_json()?))?)
     m
@@ -129,10 +129,10 @@ test "JAR: a request object works once and only as signed" {
         let p = pair(op_config(), with_client_key(client_metadata(), [key.clone()])?)?
         p.client.client_signing_key = .Some(key)
         let (plan, _) = serotype.rp.build_authorization_request(p.client, p.meta, serotype.rp.AuthStartOptions { use_jar: .Some(true) }, NOW, seed(1))?
-        let .Redirect(url) = plan else { fail serotype.rp.RpError.Replayed }
+        let .Redirect(url) = plan else { fail serotype.rp.Error.Replayed }
         // An unsigned redirect_uri next to the object is not looked at.
         let req = serotype.core.HttpRequest.get("$url&redirect_uri=https%3A%2F%2Fevil.example%2F")
-        let .NeedsConsent(pending) = p.server.handle(req, .Some("session-alice"), NOW, seed(2)) else { fail serotype.rp.RpError.Replayed }
+        let .NeedsConsent(pending) = p.server.handle(req, .Some("session-alice"), NOW, seed(2)) else { fail serotype.rp.Error.Replayed }
         assert pending.redirect_uri == REDIRECT
         assert error_of(answered(p.server.handle(req, .Some("session-alice"), NOW, seed(3)))) == "invalid_request_object"
         p.client.client_signing_key = .Some(ec_key(21)?)
@@ -226,7 +226,7 @@ test "DPoP: the nonce challenge at UserInfo, and stale nonces" {
         let bare = sent(p.server, serotype.rp.build_userinfo_request(p.client, p.meta, done.tokens.access_token, .None, NOW, seed(1))?, 2)
         assert bare.status == 401
         let asked = try { serotype.rp.verify_userinfo_response(p.client, p.meta, p.jwks, "alice-1", bare, NOW)? }
-        let .Err(.UseDpopNonce(nonce)) = asked else { fail serotype.rp.RpError.NonceMismatch }
+        let .Err(.UseDpopNonce(nonce)) = asked else { fail serotype.rp.Error.NonceMismatch }
         for (later, ok) in [(0i64, true), (NONCE_PERIOD_SECS, true), (2 * NONCE_PERIOD_SECS, false)] {
             let req = serotype.rp.build_userinfo_request(p.client, p.meta, done.tokens.access_token, .Some(nonce.clone()), NOW + later, seed(3))?
             assert (answered(p.server.handle(req, .None, NOW + later, seed(4))).status == 200) == ok
@@ -307,7 +307,7 @@ test "JARM can be encrypted too" {
         p.client.client_decryption_keys = [key]
         assert login(p, serotype.rp.AuthStartOptions { response_mode: .Some(.Jwt) }, 100)?.tokens.id_token.is_some()
         let (plan, tx) = serotype.rp.build_authorization_request(p.client, p.meta, serotype.rp.AuthStartOptions { response_mode: .Some(.QueryJwt), prompt: [.Consent] }, NOW, seed(1))?
-        let .NeedsConsent(pending) = browse(p, plan, 2)? else { fail serotype.rp.RpError.Replayed }
+        let .NeedsConsent(pending) = browse(p, plan, 2)? else { fail serotype.rp.Error.Replayed }
         let denied = delivered(answered(deny_authorization(p.server, pending, NOW, seed(3))))?
         assert (try { serotype.rp.verify_authorization_callback(p.client, p.meta, p.jwks, tx, denied, NOW)? }) is .Err(.Provider(serotype.core.OAuthError { code: .AccessDenied, .. }))
     }

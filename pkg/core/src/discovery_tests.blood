@@ -84,8 +84,21 @@ test "metadata: required members and endpoint URLs" {
     implicit.token_endpoint = .None
     implicit.response_types_supported = ["id_token"]
     implicit.validate(false)?
-    implicit.token_endpoint_auth_signing_alg_values_supported = ["none"]
-    assert (try { implicit.validate(false)? }) is .Err(.Invalid(_))
+    for name in ["token", "revocation", "introspection"] {
+        let list = "\"${name}_endpoint_auth_signing_alg_values_supported\":[\"ES256\",\"none\"]"
+        let m = ProviderMetadata.parse(std.bytes.of_str("${json[..json.len() - 1]},$list}"))?
+        assert (try { m.validate(false)? }) is .Err(.Invalid(_))
+    }
+}
+
+test "metadata: pages shown to people are http or https" {
+    let json = sample_metadata().to_json()
+    for name in ["service_documentation", "op_policy_uri", "op_tos_uri"] {
+        for (url, good) in [("https://op.example/page", true), ("http://op.example/page", true), ("javascript:alert(1)", false), ("data:text/html,x", false), ("/page", false)] {
+            let m = ProviderMetadata.parse(std.bytes.of_str("${json[..json.len() - 1]},\"$name\":\"$url\"}"))?
+            assert (try { m.validate(false)? }) is .Ok(_) == good
+        }
+    }
 }
 
 test "metadata: defaults of absent members" {
@@ -108,6 +121,8 @@ test "WebFinger: identifier normalization" {
         assert t.resource == resource && t.host == host
     }
     for bad in ["", "=example", "xri:x", "@x", "acct:joe", "acct:@example.com", "joe@", "ftp://example.com", "joe@exa mple.com", "acct:joe@evil.example\\@good.example"] { assert (try { WebFingerTarget.parse(bad)? }) is .Err(_) }
+    // The first character may be longer than one byte.
+    for wide in ["é", "éxample.com", "😀@example.com", "日本"] { let _ = try { WebFingerTarget.parse(wide)? } }
     assert WebFingerTarget.parse("joe@example.com")?.url() == "https://example.com/.well-known/webfinger?resource=acct%3Ajoe%40example.com&rel=http%3A%2F%2Fopenid.net%2Fspecs%2Fconnect%2F1.0%2Fissuer"
 }
 

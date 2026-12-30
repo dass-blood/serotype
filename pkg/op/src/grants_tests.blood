@@ -1,16 +1,16 @@
 /// Refresh tokens, introspection, revocation, the device flow and CIBA.
 namespace serotype.op
 
-priv fn refreshed(p: Pair, tokens: serotype.rp.TokenExchangeResult, scopes: Vec<str>, n: u64) -> serotype.core.HttpResponse needs { Ports } fails { serotype.rp.RpError } {
+priv fn refreshed(p: Pair, tokens: serotype.rp.TokenExchangeResult, scopes: Vec<str>, n: u64) -> serotype.core.HttpResponse needs { Ports } fails { serotype.rp.Error } {
     sent(p.server, serotype.rp.build_refresh_token_request(p.client, p.meta, tokens.refresh_token ?? std.Redacted.new(""), scopes, .None, NOW, seed(n))?, n + 1)
 }
 
-priv fn introspected(p: Pair, token: std.Redacted<str>, n: u64) -> serotype.core.IntrospectionResponse needs { Ports } fails { serotype.rp.RpError } {
+priv fn introspected(p: Pair, token: std.Redacted<str>, n: u64) -> serotype.core.IntrospectionResponse needs { Ports } fails { serotype.rp.Error } {
     serotype.rp.accept_introspection_response(sent(p.server, serotype.rp.build_introspection_request(p.client, p.meta, serotype.core.TokenReference { token: token.clone() }, NOW, seed(n))?, n + 1))?
 }
 
-priv fn original(done: Login) -> serotype.rp.VerifiedIdToken fails { serotype.rp.RpError } {
-    let .Some(id) = done.tokens.id_token else { fail serotype.rp.RpError.NonceMismatch }
+priv fn original(done: Login) -> serotype.rp.VerifiedIdToken fails { serotype.rp.Error } {
+    let .Some(id) = done.tokens.id_token else { fail serotype.rp.Error.NonceMismatch }
     id.clone()
 }
 
@@ -111,7 +111,7 @@ test "revocation" {
     }
 }
 
-priv fn polled(p: Pair, req: serotype.core.HttpRequest, at: i64, n: u64) -> serotype.rp.PollOutcome needs { Ports } fails { serotype.rp.RpError } {
+priv fn polled(p: Pair, req: serotype.core.HttpRequest, at: i64, n: u64) -> serotype.rp.PollOutcome needs { Ports } fails { serotype.rp.Error } {
     serotype.rp.verify_device_token_response(p.client, p.meta, p.jwks, answered(p.server.handle(req, .None, at, seed(n))), at)?
 }
 
@@ -159,7 +159,7 @@ test "device flow: denied and expired" {
 
 priv const NOTIFY: str = "https://rp.example/ciba"
 
-priv fn ciba_pair(mode: str) -> Pair needs { Ports } fails { StoreError, serotype.jose.JoseError, serotype.core.OidcError, serotype.core.OAuthError, serotype.rp.RpError } {
+priv fn ciba_pair(mode: str) -> Pair needs { Ports } fails { StoreError, serotype.jose.Error, serotype.core.OidcError, serotype.core.OAuthError, serotype.rp.Error } {
     let key = ec_key(70)?
     let metadata = with_client_key(client_metadata(), [key.clone()])?
     metadata.backchannel_token_delivery_mode = .Some(mode.clone())
@@ -174,7 +174,7 @@ priv fn ciba_ask(hint: serotype.core.CibaHint) -> serotype.core.BackchannelAuthR
 }
 
 /// Sends a CIBA request, plain or signed, and returns what the client and the provider got from it.
-priv fn ciba_started(p: Pair, hint: serotype.core.CibaHint, n: u64) -> (serotype.core.BackchannelAuthResponse, CibaPrompt) needs { Ports } fails { StoreError, serotype.rp.RpError } {
+priv fn ciba_started(p: Pair, hint: serotype.core.CibaHint, n: u64) -> (serotype.core.BackchannelAuthResponse, CibaPrompt) needs { Ports } fails { StoreError, serotype.rp.Error } {
     let out = p.server.handle(serotype.rp.build_ciba_request(p.client, p.meta, ciba_ask(hint), NOW, seed(n))?, .None, NOW, seed(n + 1))
     let .BackchannelStarted { response, request } = out else { fail StoreError { why: body_text(answered(out)) } };
     (serotype.rp.accept_ciba_response(response)?, request.clone())

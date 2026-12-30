@@ -1,0 +1,42 @@
+/// Which addresses this process connects to when somebody else chose the URL.
+///
+/// A provider does that more often than it seems. `jwks_uri` and `sector_identifier_uri` are fetched only
+/// with `OpOptions.fetch_documents`, but `OpApp.run_outbox` posts to the `backchannel_logout_uri` and the
+/// CIBA notification endpoint of every client that has one, whatever that option says.
+namespace serotype.web
+
+/// `http.HostLookup` over the system's resolver that never answers with a private address: not of this
+/// machine, not of its network, not link-local, which is where clouds keep their metadata service. With
+/// `allow_loopback` this machine itself is allowed, and still nothing else.
+///
+/// `http.ClientFetch` connects to exactly the addresses it gets here. So a name that resolves to a public
+/// address when it is checked and to a private one a moment later, DNS rebinding, gains nothing: there is
+/// one lookup, and what it returned was checked. One private address among several refuses them all.
+pub layer GuardedLookup(allow_loopback: bool): http.HostLookup needs { std.sys.Dns } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        let found = provide { http.DnsLookup } { http.HostLookup.resolve(host)? }
+        check_addresses(host, found, allow_loopback)?
+        found
+    }
+}
+
+/// The policy of `http.ClientFetch` that goes with `GuardedLookup(allow_loopback)`: plain `http` and
+/// private addresses only for loopback, where the lookup has the last word on which.
+pub fn guarded_policy(allow_loopback: bool) -> http.ClientFetchConfig { http.ClientFetchConfig { allow_http: allow_loopback, allow_private_ips: allow_loopback } }
+
+priv fn check_addresses(host: str, found: [str], allow_loopback: bool) fails { http.FetchError } {
+    for addr in found {
+        if http.is_private(addr) && !(allow_loopback && is_loopback_address(addr)) { fail http.FetchError.PrivateAddress { host: host.clone(), addr: addr.clone() } }
+        // What cannot be read cannot be judged.
+        if http.parse_ip(addr).is_none() { fail http.FetchError.BadAddress { addr: addr.clone() } }
+    }
+}
+
+/// `127.0.0.0/8` and `::1`.
+priv fn is_loopback_address(addr: str) -> bool {
+    match http.parse_ip(addr) {
+        .Some(.V4 { addr: v4 }) => v4 >> 24 == 127
+        .Some(.V6 { hi, lo }) => hi == 0 && lo == 1
+        .None => false
+    }
+}

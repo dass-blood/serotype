@@ -37,6 +37,9 @@ priv const PEM_X25519: str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VuBCIEI
 /// Encrypted PKCS#8: refused
 priv const PEM_ENCRYPTED: str = "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIGjMF8GCSqGSIb3DQEFDTBSMDEGCSqGSIb3DQEFDDAkBBCyCY6bWN0/eTOUAQ7G\nIbTFAgIIADAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQBKgQQT/XGOXoTV7rWdLKH\nf/1sVARAEdFemNcKntCKYnSWfEtaQspQmsxJjTOmzP8dzO3NdzXr1On7yIvpkP17\nzCGRqlFq8U/m7zlhZL2oVdCgf2DMXw==\n-----END ENCRYPTED PRIVATE KEY-----\n"
 
+/// RFC 8410 §10.3: an Ed25519 key with an attribute and its public key
+priv const PEM_ED25519_V2: str = "-----BEGIN PRIVATE KEY-----\nMHICAQEwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC\noB8wHQYKKoZIhvcNAQkJFDEPDA1DdXJkbGUgQ2hhaXJzgSEAGb9ECWmEzf6FQbrB\nZ9w7lshQhqowtrbLDFw4rXAxZuE=\n-----END PRIVATE KEY-----"
+
 /// RS256 over "signed by openssl" under PEM_RSA2048
 priv const OPENSSL_RS256: str = "GzFa_SmxWi5KdnuVY-G-gBXbyHZSZOVKCdFzHBUNUiLVoQyHnzyWjMTBAAeg5Ae0Q781vL18VqD1TlL4Kr85fFZW1v-4G_R8moXswWl5hVNB6aO7w7oT0G6DkpdMWH26ldQnzkyNz8vcKW_mFdmKbuYfgfNs_bWIqmLDdCLGIZjc-wyXQCbm6iO4iCGHaLFT9h7sIzUXO3fIK_LwYeYXX-xN20GbgNF5gJDhdRJirvwGwRZfThu5slWawyvRGFpUeZHiA1dxi0T0s7fXXL7pLH4Di4BM9grlk3TBEfN7CmvIdjNPN2-jCajFK2c-BvY3oPtYfnVD8kEJ0WF0Cygj8Q"
 
@@ -83,4 +86,35 @@ test "PEM: unsupported, encrypted and damaged files are refused" {
     for bad in [PEM_P521, PEM_ENCRYPTED, "", "not pem", twice, cut, PEM_P256.replace("M", "N"), "-----BEGIN PRIVATE KEY-----\n-----END PRIVATE KEY-----"] {
         assert (try { Jwk.from_pem(bad)? }) is .Err(.InvalidKey(_))
     }
+}
+
+/// The PEM of `der` under the PKCS#8 label.
+priv fn pkcs8_pem(der: [u8]) -> str { "-----BEGIN PRIVATE KEY-----\n${std.enc.base64_str(der, .Standard)}\n-----END PRIVATE KEY-----" }
+
+test "PEM: PKCS#8 version 2 carries attributes and a public key that must match" {
+    let key = Jwk.from_pem(PEM_ED25519_V2)?
+    assert key.to_public_json()?.contains("\"x\":\"Gb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE\"")
+    let (_, der) = pem_block(PEM_ED25519_V2)?
+    let wrong = der.clone()
+    wrong[wrong.len() - 1] = wrong[wrong.len() - 1] ^ 1
+    assert (try { Jwk.from_pem(pkcs8_pem(wrong))? }) is .Err(.InvalidKey(_))
+    // Version 1 has no public key field.
+    let old = der.clone()
+    old[4] = 0
+    assert (try { Jwk.from_pem(pkcs8_pem(old))? }) is .Err(.InvalidKey(_))
+    // Attributes alone are fine in version 1.
+    let plain = der.slice(0, 81)
+    plain[1] = 79
+    plain[4] = 0
+    assert Jwk.from_pem(pkcs8_pem(plain))?.thumbprint_sha256() == key.thumbprint_sha256()
+    // The same public key in an EXPLICIT tag, and a field that is none of them.
+    let explicit = der.slice(0, 81)
+    explicit[1] = 116
+    explicit.push_bytes([0xa1u8, 0x23, 0x03, 0x21])
+    explicit.push_bytes(der.slice(83, der.len()))
+    assert Jwk.from_pem(pkcs8_pem(explicit))?.thumbprint_sha256() == key.thumbprint_sha256()
+    let trailing = der.slice(0, 81)
+    trailing[1] = 81
+    trailing.push_bytes([0x05u8, 0x00])
+    assert (try { Jwk.from_pem(pkcs8_pem(trailing))? }) is .Err(.InvalidKey(_))
 }

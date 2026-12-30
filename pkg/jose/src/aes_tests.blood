@@ -2,9 +2,9 @@ namespace serotype.jose
 
 priv fn unhex(s: str) -> Vec<u8> { std.enc.hex_decode_vec(s) ?? [] }
 
-test "AES: FIPS 197 appendix C.1 and C.3" {
-    let keys: Vec<str> = ["000102030405060708090a0b0c0d0e0f", "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"]
-    let want: Vec<str> = ["69c4e0d86a7b0430d8cdb78070b4c55a", "8ea2b7ca516745bfeafc49904b496089"]
+test "AES: FIPS 197 appendix C" {
+    let keys: Vec<str> = ["000102030405060708090a0b0c0d0e0f", KW42_KEK.clone(), "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"]
+    let want: Vec<str> = ["69c4e0d86a7b0430d8cdb78070b4c55a", "dda97ca4864cdfe06eaf70a0ec0d7191", "8ea2b7ca516745bfeafc49904b496089"]
     for i in 0..keys.len() {
         let k = AesKey.new(unhex(keys[i]))?
         let block = unhex("00112233445566778899aabbccddeeff")
@@ -36,7 +36,7 @@ test "AES: agrees with std's AES-GCM keystream" {
 }
 
 test "AES: other key sizes are refused" {
-    for n in [0u64, 15, 17, 24, 31, 33] {
+    for n in [0u64, 15, 17, 23, 25, 31, 33] {
         assert (try { AesKey.new(Vec.filled<u8>(n, 7))? }) is .Err(_)
     }
 }

@@ -20,8 +20,19 @@ test "id_token_hint: expired is fine, foreign is not" {
     assert (try { verify_id_token_hint(hint, key, "https://evil.example", .None, [.ES256])? }) is .Err(_)
     let wrong_key = ec_key(2)?
     assert (try { verify_id_token_hint(hint, wrong_key, OP, .None, [.ES256])? }) is .Err(_)
-    let logout = forged("{\"iss\":\"$OP\",\"sub\":\"u\",\"aud\":\"c1\"}", LOGOUT_TOKEN_TYP, key)?
+    let who = "\"iss\":\"$OP\",\"aud\":\"c1\""
+    let dates = "\"exp\":1000,\"iat\":900"
+    let logout = forged("{$who,$dates,\"sub\":\"u\"}", LOGOUT_TOKEN_TYP, key)?
     assert (try { verify_id_token_hint(logout, key, OP, .None, [.ES256])? }) is .Err(_)
+    // Signed with the same key for the same client, but no ID Tokens: UserInfo, a logout token without
+    // its type, and one that names nobody.
+    for claims in [
+        "{$who,\"sub\":\"u\",\"email\":\"u@op.example\"}", "{$who,\"sub\":\"u\",\"iat\":900}", "{$who,\"sub\":\"u\",\"exp\":1000}",
+        "{$who,$dates,\"sub\":\"u\",\"events\":{\"$BACKCHANNEL_LOGOUT_EVENT\":{}}}", "{$who,$dates}", "{$who,$dates,\"sub\":\"\"}",
+    ] {
+        let token = forged(claims, "JWT", key)?
+        assert (try { verify_id_token_hint(token, key, OP, .Some("c1"), [.ES256])? }) is .Err(OAuthError { code: .InvalidRequest, .. })
+    }
 }
 
 test "front-channel logout: URL, frames and matching" {
@@ -69,6 +80,8 @@ test "logout token: nonce, events and required claims" {
         ("{$base,$events,\"sub\":\"u\"}", OidcError.Missing("jti")),
         ("{$base,$events,\"sub\":\"u\",\"jti\":\"\"}", OidcError.Missing("jti")),
         ("{$base,$events,\"jti\":\"j\",\"sid\":7}", OidcError.Invalid("sid")),
+        ("{$base,$events,\"jti\":\"j\",\"sub\":\"u\",\"sid\":\"\"}", OidcError.Invalid("sid")),
+        ("{$base,$events,\"jti\":\"j\",\"sub\":\"\",\"sid\":\"s\"}", OidcError.Invalid("sub")),
     ] {
         let token = forged(claims, LOGOUT_TOKEN_TYP, key)?
         assert (try { verify_logout_token(token, key, logout_policy())? }) is .Err(e) && e == want

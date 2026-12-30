@@ -45,9 +45,13 @@ pub fn compute_challenge(verifier: str, method: CodeChallengeMethod) -> str fail
 }
 
 /// Whether a `code_challenge` received in an authorization request is worth storing. An S256
-/// challenge is always 43 characters.
+/// challenge is the base64url form of exactly 32 bytes.
 pub fn check_challenge(challenge: str, method: CodeChallengeMethod) fails { OAuthError } {
-    if !is_valid_verifier(challenge) || (method is .S256 && challenge.len() != 43) { fail OAuthError.new(.InvalidRequest, "malformed code_challenge") }
+    let hashed = match method {
+        .S256 => (try { serotype.jose.base64url_decode(challenge)? }) is .Ok(digest) && digest.len() == 32
+        .Plain => true
+    }
+    if !is_valid_verifier(challenge) || !hashed { fail OAuthError.new(.InvalidRequest, "malformed code_challenge") }
 }
 
 /// Checks a `code_verifier` at the token endpoint against the stored challenge, in constant time.

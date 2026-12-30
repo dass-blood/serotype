@@ -10,6 +10,15 @@ priv enum Call {
     Logout { pending: PendingLogout }
 }
 
+/// What the application's cookies say about the browser a request came from.
+pub struct BrowserState {
+    /// The user's session.
+    pub session_id: Option<str> = .None
+    /// The opaque browser state of OpenID Connect Session Management §3.2, the value of the cookie
+    /// `Config.session_state_cookie`. Without it a response has no `session_state`.
+    pub opbs: Option<str> = .None
+}
+
 /// Answers one HTTP request to the provider. `session_id` is the user's session as the application's
 /// cookie names it, `now` the time in seconds, and `entropy` at least 32 fresh random bytes. `req.url`
 /// must be the URL the client used; endpoints are found below the path of the issuer.
@@ -17,19 +26,24 @@ priv enum Call {
 /// It never fails: what goes wrong becomes the response the specifications ask for, and `Failed` when
 /// it went wrong on this side.
 pub fn Server.handle(server: Server, req: serotype.core.HttpRequest, session_id: Option<str>, now: i64, entropy: [u8]) -> Outcome needs { Ports } {
-    settle(server, .Request(req.clone()), session_id, now, entropy)
+    server.handle_with(req, BrowserState { session_id: session_id.clone() }, now, entropy)
+}
+
+/// `Server.handle` for a provider with session management, which needs to know the browser state too.
+pub fn Server.handle_with(server: Server, req: serotype.core.HttpRequest, browser: BrowserState, now: i64, entropy: [u8]) -> Outcome needs { Ports } {
+    settle(server, .Request(req.clone()), browser, now, entropy)
 }
 
 /// Runs a call and turns whatever stops it into a response.
-priv fn settle(server: Server, call: Call, session_id: Option<str>, now: i64, entropy: [u8]) -> Outcome needs { Ports } {
+priv fn settle(server: Server, call: Call, browser: BrowserState, now: i64, entropy: [u8]) -> Outcome needs { Ports } {
     try {
         let rng = serotype.core.Entropy.new(entropy)?
         match call {
-            .Request(request) => route(server, request, [], session_id, now, mut rng)?
-            .Register { request, documents } => route(server, request, documents, .None, now, mut rng)?
-            .Continue(pending) => continue_authorization(server, pending, session_id, now, mut rng)?
+            .Request(request) => route(server, request, [], browser, now, mut rng)?
+            .Register { request, documents } => route(server, request, documents, browser, now, mut rng)?
+            .Continue(pending) => continue_authorization(server, pending, browser, now, mut rng)?
             .Deny(pending) => denied(server, pending, now, mut rng)?
-            .Logout(pending) => confirmed_logout(server, pending, session_id, now, mut rng)?
+            .Logout(pending) => confirmed_logout(server, pending, browser.session_id, now, mut rng)?
         }
     } catch {
         StoreError { why } => .Failed { response: unavailable().to_response(), why: "store failed: $why" }
@@ -57,9 +71,10 @@ priv fn local_path(config: Config, url: str) -> Option<str> {
     let end = url.find("?") ?? url.len()
     let hash = url.find("#") ?? url.len()
     if hash < end { end = hash }
-    let from = (url.find("://") ?? 0) + 3
-    let path = path_of(url[from..end])
-    let base = path_of(config.issuer[(config.issuer.find("://") ?? 0) + 3..])
+    let .Ok(scheme) = (try { url[..end].find("://")? }) else { return .None }
+    let .Ok(own) = (try { config.issuer.find("://")? }) else { return .None }
+    let path = path_of(url[scheme + 3..end])
+    let base = path_of(config.issuer[own + 3..])
     if base.ends_with("/") { base = base[..base.len() - 1].clone() }
     // The host's WebFinger is asked at the root, whatever the issuer's path (RFC 7033 §4).
     if path == config.paths.webfinger { return .Some(path) }
@@ -73,7 +88,7 @@ priv fn path_of(after_scheme: str) -> str {
     after_scheme[at..].clone()
 }
 
-priv fn route(server: Server, req: serotype.core.HttpRequest, documents: Vec<FetchedDocument>, session_id: Option<str>, now: i64, mut rng: serotype.core.Entropy) -> Outcome needs { Ports } fails { StoreError, serotype.core.OAuthError, serotype.core.OidcError, Refusal } {
+priv fn route(server: Server, req: serotype.core.HttpRequest, documents: Vec<FetchedDocument>, browser: BrowserState, now: i64, mut rng: serotype.core.Entropy) -> Outcome needs { Ports } fails { StoreError, serotype.core.OAuthError, serotype.core.OidcError, Refusal } {
     let p = server.config.paths
     let .Some(path) = local_path(server.config, req.url) else { return not_found() }
     let get = req.method is .Get
@@ -81,8 +96,9 @@ priv fn route(server: Server, req: serotype.core.HttpRequest, documents: Vec<Fet
     if path == p.discovery { return if get { .Respond(discovery(server)) } else { not_allowed("GET") } }
     if path == p.webfinger { return if get { .Respond(webfinger(server, req)?) } else { not_allowed("GET") } }
     if path == p.jwks { return if get { .Respond(published_keys(server)?) } else { not_allowed("GET") } }
-    if path == p.authorize { return if get || post { authorize(server, req, session_id, now, mut rng)? } else { not_allowed("GET, POST") } }
-    if path == p.logout { return if get || post { logout(server, req, session_id, now, mut rng)? } else { not_allowed("GET, POST") } }
+    if path == p.check_session && server.config.enable_session_management { return if get { .Respond(check_session_page(server.config)?) } else { not_allowed("GET") } }
+    if path == p.authorize { return if get || post { authorize(server, req, browser, now, mut rng)? } else { not_allowed("GET, POST") } }
+    if path == p.logout { return if get || post { logout(server, req, browser.session_id, now, mut rng)? } else { not_allowed("GET, POST") } }
     if path == p.userinfo { return if get || post { .Respond(userinfo(server, req, now, mut rng)?) } else { not_allowed("GET, POST") } }
     if path == p.register || path.starts_with("${p.register}/") {
         if !server.config.allow_dynamic_registration { return not_found() }
@@ -95,7 +111,7 @@ priv fn route(server: Server, req: serotype.core.HttpRequest, documents: Vec<Fet
     if !posted.contains(path) { return not_found() }
     if !post { return not_allowed("POST") }
     if path == p.backchannel_authentication { return start_ciba(server, req, now, mut rng)? }
-    .Respond(if path == p.par { push_request(server, req, now, mut rng)? } else if path == p.token { exchange_token(server, req, now, mut rng)? } else if path == p.introspect { introspect(server, req, now)? } else if path == p.revoke { revoke(server, req, now)? } else { start_device(server, req, now, mut rng)? })
+    .Respond(if path == p.par { push_request(server, req, now, mut rng)? } else if path == p.token { exchange_token(server, req, now, mut rng)? } else if path == p.introspect { introspect(server, req, now, mut rng)? } else if path == p.revoke { revoke(server, req, now)? } else { start_device(server, req, now, mut rng)? })
 }
 
 priv fn not_found() -> Outcome { .Respond(serotype.core.HttpResponse { status: 404 }) }

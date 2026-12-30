@@ -14,8 +14,34 @@ pub struct EndpointPaths {
     pub device_authorization: str = "/device_authorization"
     pub backchannel_authentication: str = "/bc-authorize"
     pub logout: str = "/logout"
+    /// The page of OpenID Connect Session Management, when that is on.
+    pub check_session: str = "/check_session"
     pub discovery: str = "/.well-known/openid-configuration"
     pub webfinger: str = "/.well-known/webfinger"
+}
+
+/// When a refresh token is replaced by a new one at its use.
+@derive(Copy, Eq)
+pub enum RefreshTokenRotation {
+    /// At every use, which gives a stolen one away the second time it is used (RFC 9700 §4.14.2).
+    Always
+    /// Only for public clients and for tokens bound to no key. Any other refresh token is no use to a
+    /// thief, and replacing it only loses grants when an answer gets lost. FAPI 2.0 Security Profile
+    /// §5.3.2.1 forbids that.
+    PublicOrUnboundOnly
+    /// Not even for public clients. RFC 9700 §2.2.2 then wants all of theirs bound to a key, which this
+    /// server does not check.
+    Never
+}
+
+/// What an access token looks like.
+@derive(Copy, Eq)
+pub enum AccessTokenFormat {
+    /// A random handle. Resource servers introspect it, and see a revocation at once.
+    Opaque
+    /// A signed JWT (RFC 9068) that resource servers can check by themselves. One that does not
+    /// introspect it accepts it until it expires, revoked or not: keep `access_token_ttl_secs` short.
+    Jwt
 }
 
 pub struct Config {
@@ -30,6 +56,11 @@ pub struct Config {
     pub id_token_ttl_secs: u64 = 3600
     /// From the first token of a grant to the last: rotation does not extend it.
     pub refresh_token_ttl_secs: u64 = 2_592_000
+    /// None means `PublicOrUnboundOnly` under FAPI 2.0 and `Always` otherwise.
+    pub refresh_token_rotation: Option<RefreshTokenRotation> = .None
+    pub access_token_format: AccessTokenFormat = .Opaque
+    /// The `aud` of JWT access tokens: the resource servers that accept them. Empty means the issuer.
+    pub access_token_audiences: Vec<str> = []
     pub device_code_ttl_secs: u64 = 600
     pub ciba_ttl_secs: u64 = 300
     /// Makes every DPoP proof carry a nonce this server gave out (RFC 9449 §8).
@@ -45,6 +76,15 @@ pub struct Config {
     pub scopes_supported: Vec<str> = ["openid", "profile", "email", "address", "phone", "offline_access"]
     pub acr_values_supported: Vec<str> = []
     pub paths: EndpointPaths = EndpointPaths {}
+    /// Where the same endpoints ask for a client certificate, such as `https://mtls.op.example`. The
+    /// metadata then lists them as `mtls_endpoint_aliases` (RFC 8705 §5). An origin: no path.
+    pub mtls_origin: Option<str> = .None
+    /// OpenID Connect Session Management 1.0. It needs the browser state in `BrowserState.opbs`, and
+    /// works only in browsers that let the provider read its cookie inside another site's page.
+    pub enable_session_management: bool = false
+    /// The cookie that holds exactly `BrowserState.opbs`. Scripts must be able to read it, so it must not
+    /// be the session cookie, and it must change whenever the user signs in or out.
+    pub session_state_cookie: str = "opbs"
     /// Keys the hash tables that hold names clients choose. Draw it once per process with
     /// `std.crypto.SipKey.random()`.
     pub map_key: std.crypto.SipKey
@@ -61,7 +101,23 @@ pub fn Server.new(move config: Config, move keys: KeyRing) -> Server fails { ser
     if config.pairwise_salt.expose().len() < 32 { fail .Invalid("pairwise_salt") }
     if keys.signing_algs(config.security_profile).is_empty() { fail .Invalid("signing key for this security profile") }
     if config.code_ttl_secs == 0 || config.par_ttl_secs == 0 || config.access_token_ttl_secs == 0 || config.id_token_ttl_secs == 0 { fail .Invalid("lifetime") }
+    if config.refresh_token_ttl_secs == 0 || config.device_code_ttl_secs == 0 || config.ciba_ttl_secs == 0 { fail .Invalid("lifetime") }
+    if config.security_profile is .Fapi2 && config.rotation() is .Always { fail .Invalid("refresh_token_rotation for this security profile") }
+    if config.mtls_origin is .Some(origin) {
+        serotype.core.validate_issuer(origin, config.allow_insecure_loopback)?
+        if origin.split("/").len() != 3 { fail .BadUrl("mtls_origin") }
+    }
+    if config.enable_session_management && !is_cookie_name(config.session_state_cookie) { fail .Invalid("session_state_cookie") }
     Server { config, keys }
+}
+
+/// Letters, digits, `-` and `_`: the name also goes into a script.
+priv fn is_cookie_name(name: str) -> bool {
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '-' || b == '_') { return false }
+    }
+    !name.is_empty()
 }
 
 /// The absolute URL of an endpoint.
@@ -69,6 +125,20 @@ pub fn Config.url(c: Config, path: str) -> str {
     let base = if c.issuer.ends_with("/") { c.issuer[..c.issuer.len() - 1].clone() } else { c.issuer.clone() }
     "$base$path"
 }
+
+/// The URL of an endpoint for clients with a certificate; none without `mtls_origin`.
+pub fn Config.mtls_url(c: Config, path: str) -> Option<str> {
+    let .Some(origin) = c.mtls_origin else { return .None }
+    let url = c.url(path)
+    let at = url.find_from("/", "https://".len()) catch { std.NotFound { .. } => return .None }
+    .Some("$origin${url[at..]}")
+}
+
+/// The other URLs a request to an endpoint may name as its own.
+priv fn url_aliases(c: Config, path: str) -> Vec<str> { if c.mtls_url(path) is .Some(url) { [url.clone()] } else { [] } }
+
+/// The refresh token rotation in force.
+pub fn Config.rotation(c: Config) -> RefreshTokenRotation { c.refresh_token_rotation ?? (if c.security_profile is .Fapi2 { RefreshTokenRotation.PublicOrUnboundOnly } else { RefreshTokenRotation.Always }) }
 
 /// A secret for one purpose, derived from the salt.
 priv fn derived_secret(c: Config, purpose: str) -> [u8; 32] { std.crypto.hmac_sha256(c.pairwise_salt.expose().view_of(), "serotype.op $purpose") }
@@ -131,6 +201,7 @@ pub fn build_discovery_metadata(server: Server) -> serotype.core.ProviderMetadat
     m.revocation_endpoint_auth_signing_alg_values_supported = m.token_endpoint_auth_signing_alg_values_supported.clone()
     m.introspection_endpoint_auth_methods_supported = m.token_endpoint_auth_methods_supported.filter { n => n != "none" }
     m.introspection_endpoint_auth_signing_alg_values_supported = m.token_endpoint_auth_signing_alg_values_supported.clone()
+    m.introspection_signing_alg_values_supported = m.id_token_signing_alg_values_supported.clone()
     let encs: Vec<str> = []
     for e in serotype.jose.JWE_ENCS { encs.push(e.name()) }
     let algs: Vec<str> = []
@@ -139,6 +210,8 @@ pub fn build_discovery_metadata(server: Server) -> serotype.core.ProviderMetadat
     m.id_token_encryption_enc_values_supported = encs.clone()
     m.userinfo_encryption_alg_values_supported = algs.clone()
     m.userinfo_encryption_enc_values_supported = encs.clone()
+    m.introspection_encryption_alg_values_supported = algs.clone()
+    m.introspection_encryption_enc_values_supported = encs.clone()
     m.authorization_encryption_alg_values_supported = algs
     m.authorization_encryption_enc_values_supported = encs.clone()
     m.request_object_encryption_alg_values_supported = server.keys.decryption_algs().map { a => a.name() }
@@ -163,5 +236,12 @@ pub fn build_discovery_metadata(server: Server) -> serotype.core.ProviderMetadat
     m.backchannel_logout_supported = .Some(true)
     m.backchannel_logout_session_supported = .Some(true)
     m.tls_client_certificate_bound_access_tokens = .Some(true)
+    for (name, path) in [
+        ("token_endpoint", c.paths.token.clone()), ("userinfo_endpoint", c.paths.userinfo.clone()), ("introspection_endpoint", c.paths.introspect.clone()), ("revocation_endpoint", c.paths.revoke.clone()),
+        ("pushed_authorization_request_endpoint", c.paths.par.clone()), ("device_authorization_endpoint", c.paths.device_authorization.clone()), ("backchannel_authentication_endpoint", c.paths.backchannel_authentication.clone()),
+    ] {
+        if c.mtls_url(path) is .Some(url) { m.mtls_endpoint_aliases.push(serotype.core.Param { name: name.clone(), value: url.clone() }) }
+    }
+    if c.enable_session_management { m.check_session_iframe = .Some(c.url(c.paths.check_session)) }
     m
 }

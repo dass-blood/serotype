@@ -5,9 +5,10 @@
 /// PKCS#1 v1.5 signing, OAEP decryption and keys that carry `d` without CRT parameters.
 ///
 /// Private exponentiation is Montgomery arithmetic with a fixed 4-bit window whose table is scanned
-/// whole on every step: no branch and no memory index depends on a secret. Every private result is
-/// checked with the public exponent before it is released, so a faulted CRT half cannot leak a
-/// factor (Boneh, DeMillo and Lipton 1997).
+/// whole on every step: no branch and no memory index depends on a secret. The base and the exponents
+/// are blinded as well, against an attacker who chooses inputs and measures many operations. Every
+/// private result is checked with the public exponent before it is released, so a faulted CRT half
+/// cannot leak a factor (Boneh, DeMillo and Lipton 1997).
 namespace serotype.jose
 
 priv const RSA_MIN_BYTES: u64 = 256
@@ -19,7 +20,7 @@ priv const RSA_MAX_PRIVATE_BYTES: u64 = 512
 /// small exponents buy nothing and have a long history of padding attacks.
 pub struct RsaPublicKey { priv n: Vec<u8>, priv e: Vec<u8> }
 
-pub fn RsaPublicKey.new(n: [u8], e: [u8]) -> RsaPublicKey fails { JoseError } {
+pub fn RsaPublicKey.new(n: [u8], e: [u8]) -> RsaPublicKey fails { Error } {
     if n.len() == 0 || e.len() == 0 || n[0] == 0 || e[0] == 0 { fail .InvalidKey("RSA n and e must be minimal big-endian integers") }
     if n.len() < RSA_MIN_BYTES || (n.len() == RSA_MIN_BYTES && n[0] < 0x80) { fail .WeakKey("RSA modulus is shorter than 2048 bits") }
     if !tls.rsa_key_ok(n, e) { fail .InvalidKey("RSA modulus or exponent out of range") }
@@ -53,7 +54,7 @@ priv fn strip_zeros(x: [u8]) -> Vec<u8> {
 }
 
 /// A key from all eight PKCS#1 components. Checks every congruence and that both factors are prime.
-pub fn RsaPrivateKey.new(n: [u8], e: [u8], d: [u8], p: [u8], q: [u8], dp: [u8], dq: [u8], qi: [u8]) -> RsaPrivateKey fails { JoseError } {
+pub fn RsaPrivateKey.new(n: [u8], e: [u8], d: [u8], p: [u8], q: [u8], dp: [u8], dq: [u8], qi: [u8]) -> RsaPrivateKey fails { Error } {
     let public = RsaPublicKey.new(n, e)?
     let dv = strip_zeros(d)
     let pv = strip_zeros(p)
@@ -71,11 +72,12 @@ pub fn RsaPrivateKey.new(n: [u8], e: [u8], d: [u8], p: [u8], q: [u8], dp: [u8], 
 
 /// A key from `n`, `e` and `d` alone, the minimal private JWK of RFC 7518 §6.3.2. Without the
 /// factors the check is that `d` inverts `e` on a sample.
-pub fn RsaPrivateKey.without_crt(n: [u8], e: [u8], d: [u8]) -> RsaPrivateKey fails { JoseError } {
+pub fn RsaPrivateKey.without_crt(n: [u8], e: [u8], d: [u8]) -> RsaPrivateKey fails { Error } {
     let public = RsaPublicKey.new(n, e)?
     if n.len() > RSA_MAX_PRIVATE_BYTES { fail .InvalidKey("RSA private keys are limited to 4096 bits") }
     let dv = strip_zeros(d)
-    if dv.len() == 0 || dv.len() > n.len() { fail .InvalidKey("RSA private exponent out of range") }
+    let too_big = dv.len() > n.len() || (dv.len() == n.len() && !(std.bytes.cmp(dv, n) is .Less))
+    if dv.len() == 0 || too_big { fail .InvalidKey("RSA private exponent out of range") }
     let key = RsaPrivateKey { public, d: std.Redacted.new(move dv), crt: .None }
     let sample = Vec.filled<u8>(n.len(), 0)
     sample[n.len() - 1] = 2
@@ -300,32 +302,113 @@ priv fn RsaMont.sub(m: RsaMont, a: [u64], b: [u64]) -> Vec<u64> {
     out
 }
 
+/// The seed that blinds one private operation: HMAC keyed by `d` over a label and the input, the same
+/// deterministic design as `tls`, so signing still needs no random source. Nobody without `d` can
+/// predict it, and two inputs share nothing.
+priv fn rsa_blind_seed(key: RsaPrivateKey, input: [u8]) -> Vec<u8> {
+    let text: Vec<u8> = []
+    text.push_bytes("serotype.jose RSA blinding")
+    text.push_bytes(input)
+    let mac = std.crypto.hmac_sha256(key.d.expose().view_of(), text)
+    let seed = std.slice.to_vec(mac)
+    std.mem.volatile_zero(mut text)
+    std.mem.volatile_zero(mut mac)
+    seed
+}
+
+/// `len` bytes under `label`, one HMAC per block.
+priv fn rsa_blind_bytes(seed: [u8], label: str, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    let counter: u8 = 0
+    while out.len() < len {
+        let text: Vec<u8> = []
+        text.push_bytes(label)
+        text.push(counter)
+        let block = std.crypto.hmac_sha256(seed, text)
+        for x in block { if out.len() < len { out.push(x) } }
+        std.mem.volatile_zero(mut block)
+        counter += 1
+    }
+    out
+}
+
+/// `exp + b * order` as big-endian bytes of a length that depends only on the number of limbs, for a
+/// fresh 64-bit `b`. `order` is a multiple of the group order, so the power is unchanged while every
+/// operation walks different exponent bits, and leading zeros of `exp` no longer shorten the walk.
+priv fn rsa_blind_exponent(seed: [u8], label: str, exp: [u64], order: [u64]) -> Vec<u8> requires exp.len == order.len {
+    let k = order.len()
+    let raw = rsa_blind_bytes(seed, label, 8)
+    let factor = limbs_from_be(raw, 1)
+    let sum = Vec.filled<u64>(k + 1, 0)
+    defer std.mem.volatile_zero(mut raw)
+    defer wipe_limbs(mut factor)
+    defer wipe_limbs(mut sum)
+    let carry: u64 = 0
+    for i in 0..k {
+        let (lo, hi) = rsa_mac(exp[i], order[i], factor[0], carry)
+        sum[i] = lo
+        carry = hi
+    }
+    sum[k] = carry
+    limbs_to_be(sum, 8 * (k + 1))
+}
+
+/// `x - by` in place, without branching, for `x >= by`.
+priv fn limbs_sub_small(mut x: [u64], by: u64) {
+    let (first, borrow) = std.u64.borrowing_sub(x[0], by, false)
+    x[0] = first
+    for i in 1..x.len() {
+        let (d, b) = std.u64.borrowing_sub(x[i], 0, borrow)
+        x[i] = d
+        borrow = b
+    }
+}
+
 /// `input^d mod n` as `n.len()` bytes; `input` is that long and must be below `n`.
-priv fn rsa_private_op(key: RsaPrivateKey, input: [u8]) -> Vec<u8> fails { JoseError } {
+///
+/// The exponentiation never sees `input`: it runs on `input * r^e` for a secret `r`, and the result is
+/// multiplied by `r^-1` (Kocher 1996). `r` shares a factor with `n` with probability around 2^-1000,
+/// and the self-check would then refuse the result.
+priv fn rsa_private_op(key: RsaPrivateKey, input: [u8]) -> Vec<u8> fails { Error } {
     let n = key.public.n.view_of()
     let below = std.bytes.cmp(input, n) is .Less
     if input.len() != n.len() || !below { fail .InvalidKey("RSA input out of range") }
     let kn = (n.len() + 7) / 8
     let whole = RsaMont.new(limbs_from_be(n, kn))
-    let x: Vec<u64> = match key.crt {
-        .Some(crt) => rsa_crt_pow(crt, input, kn)
-        .None => {
-            let d = key.d.expose()
-            let base = whole.enter(limbs_from_be(input, kn))
-            let r = whole.pow(base, d.view_of())
-            let plain = whole.leave(r)
-            wipe_limbs(mut base)
-            wipe_limbs(mut r)
-            plain
-        }
+    let seed = rsa_blind_seed(key, input)
+    defer std.mem.volatile_zero(mut seed)
+    let t = Vec.filled<u64>(kn + 2, 0)
+    defer wipe_limbs(mut t)
+
+    let r_bytes = rsa_blind_bytes(seed, "r", n.len())
+    defer std.mem.volatile_zero(mut r_bytes)
+    let r = whole.enter(limbs_from_be(r_bytes, kn))
+    defer wipe_limbs(mut r)
+    let mask = whole.pow(r, key.public.e)
+    defer wipe_limbs(mut mask)
+    let plain_input = whole.enter(limbs_from_be(input, kn))
+    let base = Vec.filled<u64>(kn, 0)
+    defer wipe_limbs(mut plain_input)
+    defer wipe_limbs(mut base)
+    whole.mul(plain_input, mask, mut t, mut base)
+
+    let (power, inverse) = match key.crt {
+        .Some(crt) => rsa_crt_powers(crt, seed, whole.leave(base), whole.leave(r))
+        .None => rsa_plain_powers(key, seed, whole, base, r)
     }
+    defer wipe_limbs(mut power)
+    defer wipe_limbs(mut inverse)
+    let power_form = whole.enter(power)
+    defer wipe_limbs(mut power_form)
+    let x = Vec.filled<u64>(kn, 0)
+    defer wipe_limbs(mut x)
+    whole.mul(power_form, inverse, mut t, mut x)
+
     let form = whole.enter(x)
-    let again = whole.pow(form, key.public.e)
-    let echo = whole.leave(again)
+    defer wipe_limbs(mut form)
+    let echo = whole.leave(whole.pow(form, key.public.e))
     let ok = std.crypto.ct_eq(limbs_to_be(echo, n.len()), input)
     let out = limbs_to_be(x, n.len())
-    wipe_limbs(mut x)
-    wipe_limbs(mut form)
     if !ok {
         std.mem.volatile_zero(mut out)
         fail .InvalidKey("RSA private operation failed its self-check")
@@ -333,28 +416,97 @@ priv fn rsa_private_op(key: RsaPrivateKey, input: [u8]) -> Vec<u8> fails { JoseE
     out
 }
 
-/// Garner's recombination of the two half-size powers.
-@overflow(wrap)
-priv fn rsa_crt_pow(crt: RsaCrt, input: [u8], kn: u64) -> Vec<u64> {
+/// `base^d` and `r^-1` mod `n` for a key without factors. `e * d - 1` is a multiple of the group order
+/// whatever the factors are, so it both inverts `r` and blinds the exponents.
+priv fn rsa_plain_powers(key: RsaPrivateKey, seed: [u8], whole: RsaMont, base: [u64], r: [u64]) -> (Vec<u64>, Vec<u64>) {
+    let k = whole.n.len() + 1
+    let d = limbs_from_be(key.d.expose().view_of(), k)
+    let e = limbs_from_be(key.public.e, 1)
+    let order = Vec.filled<u64>(k, 0)
+    defer wipe_limbs(mut d)
+    defer wipe_limbs(mut order)
+    let carry: u64 = 0
+    for i in 0..k {
+        let (lo, hi) = rsa_mac(0, d[i], e[0], carry)
+        order[i] = lo
+        carry = hi
+    }
+    limbs_sub_small(mut order, 1)
+    let invert = order.clone()
+    defer wipe_limbs(mut invert)
+    limbs_sub_small(mut invert, 1)
+    let d_exp = rsa_blind_exponent(seed, "d", d, order)
+    let i_exp = rsa_blind_exponent(seed, "i", invert, order)
+    defer std.mem.volatile_zero(mut d_exp)
+    defer std.mem.volatile_zero(mut i_exp)
+    let power = whole.pow(base, d_exp)
+    let inverse = whole.pow(r, i_exp)
+    defer wipe_limbs(mut power)
+    defer wipe_limbs(mut inverse);
+    (whole.leave(power), whole.leave(inverse))
+}
+
+/// `base^d` and `r^-1` mod `n` by way of the factors. The inverse is Fermat's `r^(p-2) mod p` and
+/// `r^(q-2) mod q`, recombined like any other pair.
+priv fn rsa_crt_powers(crt: RsaCrt, seed: [u8], move base: Vec<u64>, move r: Vec<u64>) -> (Vec<u64>, Vec<u64>) {
     let p = crt.p.expose()
     let q = crt.q.expose()
     let bytes = if p.len() > q.len() { p.len() } else { q.len() }
     let k = (bytes + 7) / 8
-    let c = limbs_from_be(input, 2 * k)
     let mp = RsaMont.new(limbs_from_be(p.view_of(), k))
     let mq = RsaMont.new(limbs_from_be(q.view_of(), k))
+    let qi = limbs_from_be(crt.qi.expose().view_of(), k)
+    defer mp.wipe()
+    defer mq.wipe()
+    defer wipe_limbs(mut qi)
+    defer wipe_limbs(mut base)
+    defer wipe_limbs(mut r)
+
+    let dp = limbs_from_be(crt.dp.expose().view_of(), k)
+    let dq = limbs_from_be(crt.dq.expose().view_of(), k)
+    let dp_exp = rsa_blind_exponent(seed, "dp", dp, mp.order())
+    let dq_exp = rsa_blind_exponent(seed, "dq", dq, mq.order())
+    let p2 = mp.order()
+    let q2 = mq.order()
+    limbs_sub_small(mut p2, 1)
+    limbs_sub_small(mut q2, 1)
+    let ip_exp = rsa_blind_exponent(seed, "ip", p2, mp.order())
+    let iq_exp = rsa_blind_exponent(seed, "iq", q2, mq.order())
+    defer wipe_limbs(mut dp)
+    defer wipe_limbs(mut dq)
+    defer wipe_limbs(mut p2)
+    defer wipe_limbs(mut q2)
+    defer std.mem.volatile_zero(mut dp_exp)
+    defer std.mem.volatile_zero(mut dq_exp)
+    defer std.mem.volatile_zero(mut ip_exp)
+    defer std.mem.volatile_zero(mut iq_exp);
+    (rsa_crt_pow(mp, mq, qi, base, dp_exp, dq_exp), rsa_crt_pow(mp, mq, qi, r, ip_exp, iq_exp))
+}
+
+/// The modulus less one: the group order when the modulus is prime.
+priv fn RsaMont.order(m: RsaMont) -> Vec<u64> {
+    let x = m.n.clone()
+    limbs_sub_small(mut x, 1)
+    x
+}
+
+/// `input` to the power that is `p_exp` mod `p - 1` and `q_exp` mod `q - 1`, recombined by Garner's
+/// formula into as many limbs as `input` has.
+priv fn rsa_crt_pow(mp: RsaMont, mq: RsaMont, qi: [u64], input: [u64], p_exp: [u8], q_exp: [u8]) -> Vec<u64> {
+    let k = mp.n.len()
+    let c = Vec.filled<u64>(2 * k, 0)
+    for i in 0..input.len() { c[i] = input[i] }
     let cp = mp.enter_wide(c.view_of()[..k], c.view_of()[k..])
     let cq = mq.enter_wide(c.view_of()[..k], c.view_of()[k..])
-    let m1 = mp.pow(cp, crt.dp.expose().view_of())
-    let m2_form = mq.pow(cq, crt.dq.expose().view_of())
+    let m1 = mp.pow(cp, p_exp)
+    let m2_form = mq.pow(cq, q_exp)
     let m2 = mq.leave(m2_form)
     let m2_p = mp.enter(m2)
     let diff = mp.sub(m1, m2_p)
     let h = Vec.filled<u64>(k, 0)
     let t = Vec.filled<u64>(k + 2, 0)
-    let qi = limbs_from_be(crt.qi.expose().view_of(), k)
     mp.mul(diff, qi, mut t, mut h)
-    // x = m2 + h * q, which is below p * q and so fits in kn limbs.
+    // x = m2 + h * q, which is below p * q and so fits in the limbs of n.
     let x = Vec.filled<u64>(2 * k + 1, 0)
     for i in 0..k { x[i] = m2[i] }
     for i in 0..k {
@@ -366,11 +518,11 @@ priv fn rsa_crt_pow(crt: RsaCrt, input: [u8], kn: u64) -> Vec<u64> {
         }
         x[i + k] = carry
     }
-    let out = x.slice(0, kn)
+    let out = x.slice(0, input.len())
+    wipe_limbs(mut c)
     wipe_limbs(mut x)
     wipe_limbs(mut h)
     wipe_limbs(mut t)
-    wipe_limbs(mut qi)
     wipe_limbs(mut diff)
     wipe_limbs(mut m1)
     wipe_limbs(mut m2)
@@ -378,8 +530,6 @@ priv fn rsa_crt_pow(crt: RsaCrt, input: [u8], kn: u64) -> Vec<u64> {
     wipe_limbs(mut m2_form)
     wipe_limbs(mut cp)
     wipe_limbs(mut cq)
-    mp.wipe()
-    mq.wipe()
     out
 }
 
@@ -438,7 +588,7 @@ priv fn digest_info(h: tls.HashAlg) -> [u8; 19] {
 priv fn hash_vec(h: tls.HashAlg, data: [u8]) -> Vec<u8> { mgf_hash(mgf_of(h), data) }
 
 /// RSASSA-PKCS1-v1_5 signing (RFC 8017 §8.2.1).
-pub fn rsa_pkcs1_sign(key: RsaPrivateKey, hash: tls.HashAlg, msg: [u8]) -> Vec<u8> fails { JoseError } {
+pub fn rsa_pkcs1_sign(key: RsaPrivateKey, hash: tls.HashAlg, msg: [u8]) -> Vec<u8> fails { Error } {
     let digest = hash_vec(hash, msg)
     let info = digest_info(hash)
     let k = key.public.n.len()
@@ -452,12 +602,12 @@ pub fn rsa_pkcs1_sign(key: RsaPrivateKey, hash: tls.HashAlg, msg: [u8]) -> Vec<u
     rsa_private_op(key, em)?
 }
 
-pub fn rsa_pkcs1_verify(key: RsaPublicKey, hash: tls.HashAlg, msg: [u8], sig: [u8]) fails { JoseError } {
+pub fn rsa_pkcs1_verify(key: RsaPublicKey, hash: tls.HashAlg, msg: [u8], sig: [u8]) fails { Error } {
     try { tls.rsa_pkcs1_verify(key.n, key.e, hash, hash_vec(hash, msg), sig)? } catch { tls.BadSignature {} => fail .BadSignature }
 }
 
 /// RSASSA-PSS signing (RFC 8017 §8.1.1) with a salt as long as the digest, as RFC 7518 §3.5 wants.
-pub fn rsa_pss_sign_salted(key: RsaPrivateKey, hash: tls.HashAlg, msg: [u8], salt: [u8]) -> Vec<u8> fails { JoseError } {
+pub fn rsa_pss_sign_salted(key: RsaPrivateKey, hash: tls.HashAlg, msg: [u8], salt: [u8]) -> Vec<u8> fails { Error } {
     let h_len = hash.len()
     if salt.len() != h_len { fail .InvalidKey("PSS salt must be as long as the hash") }
     let n = key.public.n.view_of()
@@ -483,14 +633,14 @@ pub fn rsa_pss_sign_salted(key: RsaPrivateKey, hash: tls.HashAlg, msg: [u8], sal
 
 /// RSASSA-PSS signing with a salt derived from the private key and the message, so signing needs no
 /// random source and a repeated message repeats its signature.
-pub fn rsa_pss_sign(key: RsaPrivateKey, hash: tls.HashAlg, msg: [u8]) -> Vec<u8> fails { JoseError } {
+pub fn rsa_pss_sign(key: RsaPrivateKey, hash: tls.HashAlg, msg: [u8]) -> Vec<u8> fails { Error } {
     let seed = std.crypto.hmac_sha256(key.d.expose().view_of(), "serotype.jose PSS salt")
     let salt = tls.rsa_pss_salt(seed, hash, hash_vec(hash, msg))
     std.mem.volatile_zero(mut seed)
     rsa_pss_sign_salted(key, hash, msg, salt)?
 }
 
-pub fn rsa_pss_verify(key: RsaPublicKey, hash: tls.HashAlg, msg: [u8], sig: [u8]) fails { JoseError } {
+pub fn rsa_pss_verify(key: RsaPublicKey, hash: tls.HashAlg, msg: [u8], sig: [u8]) fails { Error } {
     try { tls.rsa_pss_verify(key.n, key.e, hash, hash_vec(hash, msg), sig)? } catch { tls.BadSignature {} => fail .BadSignature }
 }
 
@@ -506,7 +656,7 @@ priv fn OaepHash.mgf(h: OaepHash) -> MgfHash {
 }
 
 /// RSAES-OAEP encryption (RFC 8017 §7.1.1). `seed` is as long as the hash and must never repeat.
-pub fn rsa_oaep_encrypt(key: RsaPublicKey, hash: OaepHash, msg: [u8], seed: [u8]) -> Vec<u8> fails { JoseError } {
+pub fn rsa_oaep_encrypt(key: RsaPublicKey, hash: OaepHash, msg: [u8], seed: [u8]) -> Vec<u8> fails { Error } {
     let h = hash.mgf()
     let l_hash = mgf_hash(h, "")
     let h_len = l_hash.len()
@@ -561,7 +711,7 @@ priv fn oaep_decode(mut em: Vec<u8>, hash: OaepHash, fallback: [u8]) -> Vec<u8> 
 /// RSAES-OAEP decryption of a `want`-byte key. A ciphertext that does not decode yields a key derived
 /// from the private key and the ciphertext instead of an error, so the caller's authenticated
 /// decryption is the only thing that can fail (RFC 7516 §11.5).
-pub fn rsa_oaep_decrypt(key: RsaPrivateKey, hash: OaepHash, ciphertext: [u8], want: u64) -> Vec<u8> fails { JoseError } {
+pub fn rsa_oaep_decrypt(key: RsaPrivateKey, hash: OaepHash, ciphertext: [u8], want: u64) -> Vec<u8> fails { Error } {
     let n = key.public.n.view_of()
     let h_len: u64 = match hash {
         .Sha1 => 20
@@ -571,5 +721,6 @@ pub fn rsa_oaep_decrypt(key: RsaPrivateKey, hash: OaepHash, ciphertext: [u8], wa
     if !(std.bytes.cmp(ciphertext, n) is .Less) { fail .DecryptionFailed }
     let em = rsa_private_op(key, ciphertext)?
     let substitute = std.crypto.hmac_sha512(key.d.expose().view_of(), ciphertext)
+    defer std.mem.volatile_zero(mut substitute)
     oaep_decode(mut em, hash, substitute[0..want])
 }

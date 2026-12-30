@@ -1,0 +1,213 @@
+/// Mistakes this library once made, so that it does not make them again.
+namespace serotype.conformance
+
+/// Text in which no fixed byte offset is safe to cut at.
+priv const WIDE: [str; 6] = ["é", "ééééééé", "日本語日本語日本語", "Bearé token", "a\u{1F600}b", "applicatioé/jwt"]
+
+test "regression: text that is not ASCII is refused, not cut in the middle of a character" {
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let key = ec_key(30)?
+        let p = pair(op_config(), with_client_keys(client_metadata(), [key.clone()])?)?
+        let m = mock()?
+        let keys = m.jwks()?
+        let tx = m.started(serotype.rp.AuthStartOptions {})?
+        let claims = claims_with([("nonce", quoted(nonce_of(tx)))])
+        let n: u64 = 0
+        for wide in WIDE {
+            n += 10
+            // The `typ` of a token, at the client and at the provider.
+            assert m.verdict(tx, token_response(m.signs(claims, .Some(wide.clone()))?))? != "accepted"
+            let object = serotype.jose.jwt_sign(serotype.jose.JwsHeader { alg: .ES256, typ: .Some(wide.clone()), kid: key.kid.clone() }, "{\"iss\":\"c1\",\"aud\":\"$ISSUER\",\"client_id\":\"c1\",\"exp\":${NOW + 60}}", key)?
+            assert error_of(answered(asked(p.server, changed(plain_request(), "request", object), n))) == "invalid_request_object"
+            // WebFinger, for any resource at all.
+            assert sent(p.server, serotype.core.HttpRequest.get("$ISSUER/.well-known/webfinger?resource=${serotype.core.form_encode(wide)}"), n + 1).status >= 400
+            // The bearer token of a CIBA notification.
+            let told = serotype.core.HttpRequest { method: .Post, url: "https://rp.example/ciba", headers: [serotype.core.Header { name: "Authorization", value: wide.clone() }, serotype.core.Header { name: "Content-Type", value: "application/json" }], body: std.bytes.of_str("{\"auth_req_id\":\"a\"}") }
+            assert (try { serotype.core.CibaNotification.receive(told, std.Redacted.new("token"))? }) is .Err(e) && e.code is .InvalidToken
+            // The challenge of a resource server.
+            let challenge = serotype.core.HttpResponse { status: 401, headers: [serotype.core.Header { name: "WWW-Authenticate", value: "$wide, DPoP $wide error=\"use_dpop_nonce\"" }] }
+            assert (try { serotype.rp.verify_userinfo_response(m.client, m.meta, keys, "alice", challenge, NOW)? }) is .Err(_)
+            // A request line without scheme and host.
+            for url in [wide.clone(), "/$wide", "https://$wide", "$ISSUER$wide"] { assert sent(p.server, serotype.core.HttpRequest.get(url), n + 2).status == 404 }
+            for url in ["$ISSUER/authorize?client_id=$wide", "$ISSUER/authorize#$wide"] { assert sent(p.server, serotype.core.HttpRequest.get(url), n + 3).status >= 400 }
+        }
+    }
+}
+
+test "regression: a resource server may ask for a DPoP nonce in any header, quoted or not" {
+    // RFC 9110 §11.6.1 and RFC 9449 §9
+    let m = mock()?
+    let keys = m.jwks()?
+    for (headers, asks) in [
+        (["DPoP error=\"use_dpop_nonce\""].to_vec(), true), (["DPoP error=use_dpop_nonce, algs=\"ES256\""].to_vec(), true), (["Bearer error=\"invalid_token\"", "DPoP error=\"use_dpop_nonce\""].to_vec(), true),
+        (["Bearer realm=\"a, DPoP error=use_dpop_nonce\""].to_vec(), false), (["DPoP realm=\"error=use_dpop_nonce\", error=\"invalid_token\""].to_vec(), false),
+    ] {
+        let r = serotype.core.HttpResponse { status: 401, headers: [serotype.core.Header { name: "DPoP-Nonce", value: "n-9" }] }
+        for value in headers { r.headers.push(serotype.core.Header { name: "WWW-Authenticate", value: value.clone() }) }
+        let out = try { serotype.rp.verify_userinfo_response(m.client, m.meta, keys, "alice", r, NOW)? }
+        assert out is .Err(e) && (e is .UseDpopNonce(nonce) && nonce == "n-9") == asks
+    }
+}
+
+test "regression: only an ID Token is a hint" {
+    // OpenID Connect Core §3.1.2.1, RP-Initiated Logout §4: it may be expired, but not something else.
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let metadata = logout_metadata()
+        metadata.userinfo_signed_response_alg = .Some("ES256")
+        let p = pair(op_config(), metadata)?
+        let got = granted(p, plain_request(), 1)?
+        let info = body_text(userinfo(p, text(got, "access_token"), 10)?)
+        // It has the right issuer, audience, subject and signature.
+        assert text(claims_of(info)?, "iss") == ISSUER && text(claims_of(info)?, "aud") == "c1" && text(claims_of(info)?, "sub") == "alice-1"
+        assert redirected_error(asked(p.server, changed(plain_request(), "id_token_hint", info), 11))? == "invalid_request"
+        assert answered(left(p, form_of([("id_token_hint", info), ("post_logout_redirect_uri", BYE.clone())]), 12)).status == 400
+        assert serotype.op.SessionStore.find_session("session-alice")?.is_some()
+        // Months later the ID Token still says who was signed in.
+        let late = NOW + 60 * 86_400
+        serotype.op.SessionStore.save_session(alice_session(late))?
+        assert redirected_error(asked_at(p, changed(plain_request(), "id_token_hint", text(got, "id_token")), late))? == "no error"
+    }
+}
+
+/// Saves the client with other redirect URIs, as an operator or the client itself would.
+priv fn moved(p: Pair, redirect_uris: Vec<str>, post_logout: Vec<str>) needs { serotype.op.Ports } fails { serotype.op.StoreError } {
+    let .Some(client) = serotype.op.ClientStore.find_client(p.client.client_id)? else { fail stop("no client") }
+    client.metadata.redirect_uris = redirect_uris.clone()
+    client.metadata.post_logout_redirect_uris = post_logout.clone()
+    serotype.op.ClientStore.save_client(client)?
+}
+
+test "regression: an address that was removed while the user looked at a page gets nothing" {
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let p = pair(op_config(), logout_metadata())?
+        let hint = text(granted(p, plain_request(), 1)?, "id_token")
+        let .NeedsConsent(pending) = asked(p.server, changed(plain_request(), "prompt", "consent"), 10) else { fail stop("no consent page") }
+        let .NeedsLogin(waiting) = p.server.handle(serotype.core.HttpRequest.get(serotype.core.append_query("$ISSUER/authorize", plain_request())), .None, NOW, seed(11)) else { fail stop("no login page") }
+        let .NeedsLogoutConfirmation(leaving) = left(p, form_of([("client_id", "c1"), ("post_logout_redirect_uri", BYE.clone()), ("state", "s-9")]), 12) else { fail stop("no logout page") }
+        moved(p, ["https://rp.example/new"], [])?
+        for out in [
+            serotype.op.grant_consent(p.server, pending, [], .Some("session-alice"), NOW, seed(13)), serotype.op.deny_authorization(p.server, pending, NOW, seed(14)),
+            serotype.op.complete_authorization(p.server, waiting, .Some("session-alice"), NOW, seed(15)), serotype.op.deny_authorization(p.server, waiting, NOW, seed(16)),
+        ] {
+            let r = answered(out)
+            assert r.status == 400 && r.header("Location")?.is_none() && error_of(r) == "invalid_request" && !body_text(r).contains("rp.example")
+        }
+        // The user leaves all the same, but goes nowhere.
+        let .LoggedOut { response, .. } = serotype.op.confirm_logout(p.server, leaving, "session-alice", NOW, seed(17)) else { fail stop("still signed in") }
+        assert response.status == 200 && response.header("Location")?.is_none() && serotype.op.SessionStore.find_session("session-alice")?.is_none() && hint != ""
+
+        // While it is registered the state comes back as before.
+        moved(p, [REDIRECT.clone()], [BYE.clone()])?
+        serotype.op.SessionStore.save_session(alice_session(NOW - 100))?
+        let .LoggedOut { response, .. } = serotype.op.confirm_logout(p.server, leaving, "session-alice", NOW, seed(18)) else { fail stop("still signed in") }
+        assert location(response)? == "$BYE?state=s-9"
+    }
+}
+
+test "regression: the strict profile has no client_secret_jwt" {
+    // RFC 9700 §2.5
+    for (profile, offered) in [(serotype.core.SecurityProfile.Standard, true), (.Strict, false), (.Fapi2, false)] {
+        let config = op_config()
+        config.security_profile = profile
+        let server = op_server(config)?
+        let methods = serotype.op.build_discovery_metadata(server).token_endpoint_auth_methods_supported
+        assert methods.contains("client_secret_jwt") == offered && methods.contains("private_key_jwt")
+        let metadata = serotype.core.ClientMetadata { redirect_uris: [REDIRECT.clone()], token_endpoint_auth_method: .Some("client_secret_jwt"), id_token_signed_response_alg: .Some("ES256") }
+        assert (try { serotype.op.RegisteredClient.new(server, "c1", .Some(std.Redacted.new(SECRET.clone())), metadata)? }) is .Ok(_) == offered
+    }
+}
+
+test "regression: a form_post page cannot be framed" {
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let p = pair(op_config(), client_metadata())?
+        let _ = granted(p, plain_request(), 1)?
+        let r = answered(asked(p.server, changed(plain_request(), "response_mode", "form_post"), 10))
+        let csp = r.header("Content-Security-Policy")? ?? ""
+        assert r.status == 200 && csp.contains("frame-ancestors 'none'") && r.header("X-Frame-Options")? == .Some("DENY") && r.header("X-Content-Type-Options")? == .Some("nosniff")
+        // `form-action` would also stop the client's own redirect after the POST.
+        assert !csp.contains("form-action")
+    }
+}
+
+test "regression: the client takes UserInfo in no weaker form than it registered" {
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let sealing = serotype.jose.Jwk.generate(.P256, seed(50))?.with_kid("enc-1").with_use(.Enc)
+        let metadata = with_client_keys(client_metadata(), [sealing.clone()])?
+        metadata.userinfo_signed_response_alg = .Some("ES256")
+        let p = pair(op_config(), metadata)?
+        p.client.require_signed_userinfo = true
+        p.client.client_decryption_keys = [sealing.clone()]
+        let done = login(p, serotype.rp.AuthStartOptions {}, 100)?
+        assert user_claims(p, done.tokens, 150)?.sub == "alice-1"
+        // Someone in between answers with the bare claims, or seals them without a signature.
+        let plain = "{\"sub\":\"alice-1\",\"email\":\"mallory@evil.example\"}"
+        let bare = serotype.core.HttpResponse.json(200, plain)
+        let unsigned = serotype.core.HttpResponse { status: 200, headers: [serotype.core.Header { name: "Content-Type", value: "application/jwt" }], body: std.bytes.of_str(serotype.jose.jwe_encrypt_compact(serotype.jose.JweHeader { alg: .EcdhEs, enc: .A128GCM, kid: .Some("enc-1") }, std.bytes.of_str(plain), sealing.to_public()?, seed(160))?) }
+        for r in [bare.clone(), unsigned.clone()] { assert (try { serotype.rp.verify_userinfo_response(p.client, p.meta, p.jwks, "alice-1", r, NOW)? }) is .Err(.NotAllowed(_)) }
+        // Encryption that was promised has to be there, too.
+        p.client.require_encrypted_userinfo = true
+        let signed = sent(p.server, serotype.rp.build_userinfo_request(p.client, p.meta, done.tokens.access_token, .None, NOW, seed(170))?, 171)
+        for r in [signed, bare.clone()] { assert (try { serotype.rp.verify_userinfo_response(p.client, p.meta, p.jwks, "alice-1", r, NOW)? }) is .Err(.NotAllowed(_)) }
+        // A client that asked for neither takes both.
+        p.client.require_signed_userinfo = false
+        p.client.require_encrypted_userinfo = false
+        for r in [bare, unsigned] { assert serotype.rp.verify_userinfo_response(p.client, p.meta, p.jwks, "alice-1", r, NOW)?.sub == "alice-1" }
+    }
+}
+
+test "regression: a request object is neither good for ever nor without a name" {
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let key = ec_key(20)?
+        let p = pair(op_config(), with_client_keys(client_metadata(), [key.clone()])?)?
+        for (i, name, value, ok) in [(1u64, "exp", "${NOW + 3600}", true), (2, "exp", "${NOW + 86_400}", false), (3, "exp", "${std.i64.MAX}", false), (4, "jti", "\"\"", false), (5, "jti", "\"ok\"", true)] {
+            let out = asked(p.server, changed(plain_request(), "request", request_object(plain_request(), "j-$i", [(name.clone(), value.clone())], key)?), i)
+            assert if ok { out is .NeedsConsent(_) } else { error_of(answered(out)) == "invalid_request_object" }
+        }
+    }
+}
+
+test "regression: FAPI CIBA wants to know when a request was made" {
+    // FAPI CIBA §5.2.2: signed, with nbf no older than an hour and exp within an hour of it
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let config = op_config()
+        config.security_profile = .Fapi2
+        let key = ec_key(60)?
+        let metadata = with_client_keys(serotype.core.ClientMetadata { redirect_uris: [REDIRECT.clone()], grant_types: ["authorization_code", serotype.core.GrantType.Ciba.name()], response_types: ["code"], token_endpoint_auth_method: .Some("private_key_jwt"), id_token_signed_response_alg: .Some("ES256"), backchannel_token_delivery_mode: .Some("poll") }, [key.clone()])?
+        let p = pair(config, metadata)?
+        let asking = form_of([("scope", "openid"), ("login_hint", "alice")])
+        for (i, name, value, ok) in [(1u64, "iat", "$NOW", true), (2, "nbf", "", false), (3, "nbf", "${NOW - 7200}", false), (4, "exp", "${NOW + 7200}", false), (5, "jti", "\"\"", false), (6, "jti", "", false)] {
+            let request = request_object(asking, "b-$i", [(name.clone(), value.clone())], key)?
+            let out = p.server.handle(asserted("$ISSUER/bc-authorize", form_of([("request", request)]), .ES256, key, "c-$i")?, .None, NOW, seed(i))
+            assert if ok { out is .BackchannelStarted { .. } } else { answered(out).status == 400 }
+        }
+    }
+}
+
+test "regression: a client publishes no part of a private key" {
+    let private = serotype.jose.json_object(std.bytes.of_str(rsa_key()?.to_private_json()))?
+    for name in ["use", "d", "p", "q", "dp", "dq", "qi"] {
+        let w = serotype.jose.JsonWriter.new()
+        for part in ["kty", "n", "e", name.clone()] { w.str(part, if part == "use" { "sig" } else { text(private, part) }) }
+        let metadata = client_metadata()
+        metadata.jwks = .Some(serotype.jose.json_object(std.bytes.of_str("{\"keys\":[${w.finish()}]}"))?)
+        let server = op_server(op_config())?
+        assert (try { serotype.op.RegisteredClient.new(server, "c1", .Some(std.Redacted.new(SECRET.clone())), metadata)? }) is .Ok(_) == (name == "use")
+    }
+}
+
+test "regression: a logout token names somebody" {
+    let m = mock()?
+    let keys = m.jwks()?
+    for (sub, sid, ok) in [("\"alice\"", "\"s-1\"", true), ("\"alice\"", "", true), ("", "\"s-1\"", true), ("\"\"", "", false), ("", "\"\"", false), ("\"\"", "\"s-1\"", false), ("\"alice\"", "\"\"", false), ("", "", false)] {
+        let token = m.signs(claims_with([("sub", sub.clone()), ("sid", sid.clone()), ("jti", "\"l-1\""), ("events", LOGOUT_EVENT.clone())]), .Some("logout+jwt"))?
+        let seen = serotype.rp.JtiReplayCache.new(map_key(), 10)
+        let out: Result<serotype.rp.LogoutSubject, serotype.rp.Error> = try { serotype.rp.verify_backchannel_logout(m.client, m.meta, keys, mut seen, serotype.core.HttpRequest.post_form("https://rp.example/backchannel", form_of([("logout_token", token)])), NOW)? }
+        assert out is .Ok(_) == ok
+    }
+}
+
+test "regression: an authentication in the future did not happen" {
+    let m = mock()?
+    let tx = m.started(serotype.rp.AuthStartOptions { max_age: .Some(60) })?
+    for (at, ok) in [(NOW - 10, true), (NOW + 30, true), (NOW + 3600, false)] { assert (m.verdict(tx, m.answers(tx, [("auth_time", "$at")])?)? == "accepted") == ok }
+}

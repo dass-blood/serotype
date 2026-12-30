@@ -7,7 +7,7 @@ priv fn dpop_policy() -> DpopPolicy { DpopPolicy { method: .Post, url: URL, now_
 priv fn proof_params() -> DpopProof { DpopProof { method: .Post, url: URL, now_epoch: NOW, jti: "j-1" } }
 
 /// Signs arbitrary proof claims with an arbitrary header.
-priv fn raw_proof(header: str, claims: str, key: serotype.jose.Jwk) -> str fails { serotype.jose.JoseError, OidcError } {
+priv fn raw_proof(header: str, claims: str, key: serotype.jose.Jwk) -> str fails { serotype.jose.Error, OidcError } {
     let v = json_doc(std.bytes.of_str(header))?
     let typ = str_field(v, "typ")?
     let jwk: Option<serotype.jose.Jwk> = match v.get_view("jwk") {

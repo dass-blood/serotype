@@ -11,7 +11,7 @@ priv fn request_object(params: Params) -> RequestObject { RequestObject { client
 priv fn request_policy() -> RequestObjectPolicy { RequestObjectPolicy { client_id: "c1", issuer: OP, allowed_algs: [.ES256], now_epoch: NOW } }
 
 /// Signs arbitrary claims, for tokens the builders refuse to make.
-priv fn forged(claims: str, typ: str, key: serotype.jose.Jwk) -> str fails { serotype.jose.JoseError } {
+priv fn forged(claims: str, typ: str, key: serotype.jose.Jwk) -> str fails { serotype.jose.Error } {
     serotype.jose.jwt_sign(serotype.jose.JwsHeader { alg: .ES256, typ: .Some(typ.clone()) }, claims, key)?
 }
 
@@ -76,6 +76,9 @@ test "JAR: every bad claim is invalid_request_object" {
         "{$good,\"exp\":${NOW + 60},\"request\":\"x.y.z\"}",
         "{$good,\"exp\":${NOW + 60},\"scope\":[\"openid\",\"x\"]}",
         "{$good,\"exp\":${NOW + 60},\"state\":null}",
+        "{$good,\"exp\":${NOW + 3661}}",
+        "{$good,\"exp\":9223372036854775807}",
+        "{$good,\"exp\":${NOW + 60},\"jti\":\"\"}",
     ]
     for claims in bad {
         let token = forged(claims, REQUEST_OBJECT_TYP, key)?
@@ -110,7 +113,7 @@ test "JAR: FAPI dates and builder refusals" {
     let fapi = request_policy()
     fapi.require_nbf = true
     let _ = verify_request_object(request_object(auth_params()).sign(.ES256, key)?, key, form, fapi, .None)?
-    for dates in ["\"exp\":${NOW + 60}", "\"nbf\":${NOW - 3700},\"exp\":${NOW + 60}", "\"nbf\":$NOW,\"exp\":${NOW + 3601}"] {
+    for dates in ["\"exp\":${NOW + 60}", "\"nbf\":${NOW - 3700},\"exp\":${NOW + 60}", "\"nbf\":$NOW,\"exp\":${NOW + 3601}", "\"nbf\":-9223372036854775808,\"exp\":${NOW + 60}"] {
         let token = forged("{\"iss\":\"c1\",\"aud\":\"$OP\",\"client_id\":\"c1\",$dates}", REQUEST_OBJECT_TYP, key)?
         assert (try { verify_request_object(token, key, form, fapi, .None)? }) is .Err(OAuthError { code: .InvalidRequestObject, .. })
     }
@@ -167,6 +170,29 @@ test "JARM: wrong issuer, audience, time, key or algorithm" {
     assert (try { verify_jarm(fake, key, jarm_policy(), .None)? }) is .Err(.Jose(_))
 }
 
+test "JARM: only a JWT that says so, or says nothing" {
+    let key = ec_key(1)?
+    let claims = "{\"iss\":\"$OP\",\"aud\":\"c1\",\"exp\":${NOW + 60},\"code\":\"abc\"}"
+    let untyped = serotype.jose.jwt_sign(serotype.jose.JwsHeader { alg: .ES256 }, claims, key)?
+    for ok in [untyped, forged(claims, "JWT", key)?, forged(claims, "application/jwt", key)?] { assert verify_jarm(ok, key, jarm_policy(), .None)?.get("code") == .Some("abc") }
+    for typ in ["logout+jwt", "at+jwt", INTROSPECTION_TYP, "é"] {
+        let token = forged(claims, typ, key)?
+        assert (try { verify_jarm(token, key, jarm_policy(), .None)? }) is .Err(.Jose(.InvalidType(_)))
+    }
+}
+
+test "decryption: a signed token is refused where encryption is promised" {
+    let key = ec_key(1)?
+    let rp_key = ec_key(2)?
+    let token = JarmResponse { issuer: OP, client_id: "c1", params: outer([param("code", "abc")]), now_epoch: NOW }.sign(.ES256, key)?
+    let jwe = serotype.jose.jwe_encrypt_compact(serotype.jose.JweHeader { alg: .EcdhEs, enc: .A256GCM, cty: .Some("JWT") }, std.bytes.of_str(token), rp_key.to_public()?, Vec.filled<u8>(128, 7))?
+    let d = Decryption { keys: serotype.jose.Jwks.of(rp_key), policy: serotype.jose.JwePolicy { allowed_algs: [.EcdhEs], allowed_encs: [.A256GCM] } }
+    assert verify_jarm(token, key, jarm_policy(), .Some(d.clone()))?.get("code") == .Some("abc")
+    d.require_encryption = true
+    assert (try { verify_jarm(token, key, jarm_policy(), .Some(d.clone()))? }) is .Err(.Jose(.NotEncrypted))
+    assert verify_jarm(jwe, key, jarm_policy(), .Some(d))?.get("code") == .Some("abc")
+}
+
 test "response issuer (RFC 9207): mix-up" {
     check_response_issuer(outer([param("iss", OP)]), OP, true)?
     check_response_issuer(outer([]), OP, false)?
@@ -194,7 +220,8 @@ test "authorization response: each mode" {
     let page = authorization_response("https://rp.example/cb", .FormPost, p)?
     assert page.status == 200 && page.is_no_store() && page.header("Content-Type")? == .Some("text/html;charset=UTF-8")
     let hash = std.enc.base64_str(std.crypto.sha256("document.forms[0].submit()"), .Standard)
-    assert page.header("Content-Security-Policy")? is .Some(csp) && csp.contains("script-src 'sha256-$hash'")
+    assert page.header("Content-Security-Policy")? is .Some(csp) && csp.contains("script-src 'sha256-$hash'") && csp.contains("frame-ancestors 'none'") && !csp.contains("form-action")
+    assert page.header("X-Frame-Options")? == .Some("DENY") && page.header("X-Content-Type-Options")? == .Some("nosniff")
     // Plain parameters must not slip through a mode that promises a signature.
     for m in [ResponseMode.Jwt, .QueryJwt, .FragmentJwt, .FormPostJwt] {
         assert (try { authorization_response("https://rp.example/cb", m, p)? }) is .Err(.Invalid(_))

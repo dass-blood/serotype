@@ -1,7 +1,7 @@
 /// Every check of an ID Token, each with a token that is wrong in just that way.
 namespace serotype.rp
 
-priv fn judged(token: str, rules: IdTokenRules) -> Result<VerifiedIdToken, RpError> fails { serotype.jose.JoseError } {
+priv fn judged(token: str, rules: IdTokenRules) -> Result<VerifiedIdToken, Error> fails { serotype.jose.Error } {
     let keys = op_jwks()?
     try { verify_id_token(client(), provider(), keys, token, rules, NOW)? }
 }
@@ -9,7 +9,7 @@ priv fn judged(token: str, rules: IdTokenRules) -> Result<VerifiedIdToken, RpErr
 test "a good ID Token, with what it says" {
     let token = id_token([("nonce", "\"n1\""), ("auth_time", "${NOW - 5}"), ("acr", "\"gold\""), ("amr", "[\"pwd\",\"otp\"]"), ("sid", "\"s1\""), ("email", "\"alice@example.com\""), ("at_hash", hash_of(ACCESS)?)])?
     let v = judged(token, IdTokenRules { nonce: .Some("n1"), max_age: .Some(10), access_token: .Some(ACCESS) })?
-    let .Ok(t) = v else { fail RpError.NonceMismatch }
+    let .Ok(t) = v else { fail Error.NonceMismatch }
     assert t.sub == "alice" && t.nonce == .Some("n1") && t.auth_time == .Some(NOW - 5) && t.acr == .Some("gold") && t.amr == ["pwd", "otp"] && t.sid == .Some("s1") && t.token == token && t.alg is .ES256
     assert t.user_claims(client())?.email == .Some("alice@example.com")
 }
@@ -38,6 +38,8 @@ test "max_age" {
     let rules = IdTokenRules { max_age: .Some(100) }
     assert judged(id_token([])?, rules)? is .Err(.Core(.Missing(_)))
     assert judged(id_token([("auth_time", "${NOW - 160}")])?, rules)? is .Ok(_) && judged(id_token([("auth_time", "${NOW - 161}")])?, rules)? is .Err(.AuthenticationTooOld)
+    // Nobody authenticates in the future, asked for or not.
+    assert judged(id_token([("auth_time", "${NOW + 60}")])?, rules)? is .Ok(_) && judged(id_token([("auth_time", "${NOW + 61}")])?, rules)? is .Err(.Core(.Invalid(_))) && judged(id_token([("auth_time", "${NOW + 61}")])?, IdTokenRules {})? is .Err(.Core(.Invalid(_)))
     rules.max_age = .Some(std.u64.MAX)
     assert judged(id_token([("auth_time", "${NOW - 1000}")])?, rules)? is .Ok(_)
 }

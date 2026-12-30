@@ -79,6 +79,7 @@ priv fn start_ciba(server: Server, req: serotype.core.HttpRequest, now: i64, mut
     let form = req.form()?
     let params = if form.has("request") || m.backchannel_authentication_request_signing_alg.is_some() { open_ciba_request(server, client, form, now)? } else { form.clone() }
     let asked = serotype.core.BackchannelAuthRequest.parse(params, mode)?
+    if asked.acr_values.is_empty() { asked.acr_values = m.default_acr_values.clone() }
     let scopes = client_scopes(client, c, asked.scope)?
     let user = hinted_user(server, client, asked.hint, now)?
     let ttl = if asked.requested_expiry is .Some(n) && n < c.ciba_ttl_secs { n } else { c.ciba_ttl_secs }
@@ -102,7 +103,7 @@ priv fn open_ciba_request(server: Server, client: RegisteredClient, form: seroty
     let c = server.config
     let algs = client_algs(c)
     if client.metadata.backchannel_authentication_request_signing_alg is .Some(only) { algs = algs.filter { a => a.name() == only } }
-    let policy = serotype.core.RequestObjectPolicy { client_id: client.client_id.clone(), issuer: c.issuer.clone(), allowed_algs: algs, now_epoch: now, clock_skew_secs: CLOCK_SKEW_SECS }
+    let policy = serotype.core.RequestObjectPolicy { client_id: client.client_id.clone(), issuer: c.issuer.clone(), allowed_algs: algs, now_epoch: now, clock_skew_secs: CLOCK_SKEW_SECS, require_nbf: c.security_profile is .Fapi2 }
     let opened = serotype.core.open_signed_backchannel_request(form, client.keys, policy)?
     let until = std.i64.saturating_add(opened.expires_at ?? now, CLOCK_SKEW_SECS + 1)
     if !GrantStore.consume_jti("ciba_request:${client.client_id}", opened.jti ?? "", until, now)? { fail bad_request("the signed request was used before") }
@@ -114,7 +115,7 @@ priv fn hinted_user(server: Server, client: RegisteredClient, hint: serotype.cor
         .LoginHint(login) => UserStore.find_login(login)?
         .LoginHintToken(token) => UserStore.find_hint_token(token, now)?
         .IdTokenHint(token) => {
-            let subject = check_hint(server, client, token)?.sub ?? ""
+            let subject = check_hint(server, client, token, now)?.sub ?? ""
             let sub = if client.subject_type is .Pairwise { UserStore.find_subject(subject)? ?? "" } else { subject }
             UserStore.find_user(sub)?
         }

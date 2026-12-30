@@ -1,0 +1,57 @@
+/// What the OpenID conformance suite needs of a provider: clients it knows, and an RSA key, because every
+/// provider has to offer `RS256`.
+namespace serotype.demo
+
+/// A client registered before the demo starts, as `conformance-1` or `conformance-2`.
+pub struct TestClient {
+    pub number: u8
+    pub redirect_uri: str
+    pub post_logout_redirect_uri: Option<str> = .None
+    /// The public keys it signs assertions with. FAPI 2.0 has no shared secrets, so there it needs some.
+    pub jwks: Option<std.json.Value> = .None
+}
+
+pub fn TestClient.id(c: TestClient) -> str { "conformance-${c.number}" }
+
+/// As public as the passwords of the two users.
+pub fn TestClient.password(c: TestClient) -> str { "conformance-secret-${c.number}" }
+
+/// The suite comes back to its address twice: as it is, and with a query of its own, to see that both are
+/// compared exactly.
+priv fn redirects_of(c: TestClient) -> Vec<str> { [c.redirect_uri.clone(), "${c.redirect_uri}${if c.redirect_uri.contains("?") { "&" } else { "?" }}dummy1=lorem&dummy2=ipsum"] }
+
+/// Registers it for everything the security profile allows.
+priv fn register_test_client(server: serotype.op.Server, c: TestClient) needs { serotype.op.ClientStore } fails { serotype.op.StoreError, serotype.core.OAuthError } {
+    let m = serotype.core.ClientMetadata {
+        client_name: .Some("Conformance client ${c.number}"), redirect_uris: redirects_of(c), scope: .Some("openid profile email address phone offline_access"), jwks: c.jwks.clone(),
+        grant_types: ["authorization_code", "refresh_token"], response_types: ["code"],
+    }
+    if c.post_logout_redirect_uri is .Some(uri) { m.post_logout_redirect_uris = [uri.clone()] }
+    let secret: Option<std.Redacted<str>> = .None
+    if server.config.security_profile is .Fapi2 {
+        m.token_endpoint_auth_method = .Some("private_key_jwt")
+        m.dpop_bound_access_tokens = .Some(true)
+    } else {
+        m.token_endpoint_auth_method = .Some("client_secret_basic")
+        m.grant_types.push("implicit")
+        for t in serotype.core.RESPONSE_TYPES { if t.has_id_token() || t is .CodeToken { m.response_types.push(t.name()) } }
+        secret = .Some(std.Redacted.new(c.password()))
+    }
+    serotype.op.ClientStore.save_client(serotype.op.RegisteredClient.new(server, c.id(), secret, m)?)?
+}
+
+/// The RSA key of RFC 7515, appendix A.2. EVERYBODY HAS THE PRIVATE HALF: it signs for a demo on this
+/// machine and must never sign for anyone else. It saves the wait for a key of one's own, which this
+/// library does not generate; `--rsa-key` takes one from `openssl genrsa`.
+priv const PUBLISHED_DEMO_KEY: str = "{\"kty\":\"RSA\",\"n\":\"ofgWCuLjybRlzo0tZWJjNiuSfb4p4fAkd_wWJcyQoTbji9k0l8W26mPddxHmfHQp-Vaw-4qPCJrcS2mJPMEzP1Pt0Bm4d4QlL-yRT-SFd2lZS-pCgNMsD1W_YpRPEwOWvG6b32690r2jZ47soMZo9wGzjb_7OMg0LOL-bSf63kpaSHSXndS5z5rexMdbBYUsLA9e-KXBdQOS-UTo7WTBEMa2R2CapHg665xsmtdVMTBQY4uDZlxvb3qCo5ZwKh9kG4LT6_I5IhlJH7aGhyxXFvUK-DWNmoudF8NAco9_h9iaGNj8q2ethFkMLs91kzk2PAcDTW9gb54h4FRWyuXpoQ\",\"e\":\"AQAB\",\"d\":\"Eq5xpGnNCivDflJsRQBXHx1hdR1k6Ulwe2JZD50LpXyWPEAeP88vLNO97IjlA7_GQ5sLKMgvfTeXZx9SE-7YwVol2NXOoAJe46sui395IW_GO-pWJ1O0BkTGoVEn2bKVRUCgu-GjBVaYLU6f3l9kJfFNS3E0QbVdxzubSu3Mkqzjkn439X0M_V51gfpRLI9JYanrC4D4qAdGcopV_0ZHHzQlBjudU2QvXt4ehNYTCBr6XCLQUShb1juUO1ZdiYoFaFQT5Tw8bGUl_x_jTj3ccPDVZFD9pIuhLhBOneufuBiB4cS98l2SR_RQyGWSeWjnczT0QU91p1DhOVRuOopznQ\",\"p\":\"4BzEEOtIpmVdVEZNCqS7baC4crd0pqnRH_5IB3jw3bcxGn6QLvnEtfdUdiYrqBdss1l58BQ3KhooKeQTa9AB0Hw_Py5PJdTJNPY8cQn7ouZ2KKDcmnPGBY5t7yLc1QlQ5xHdwW1VhvKn-nXqhJTBgIPgtldC-KDV5z-y2XDwGUc\",\"q\":\"uQPEfgmVtjL0Uyyx88GZFF1fOunH3-7cepKmtH4pxhtCoHqpWmT8YAmZxaewHgHAjLYsp1ZSe7zFYHj7C6ul7TjeLQeZD_YwD66t62wDmpe_HlB-TnBA-njbglfIsRLtXlnDzQkv5dTltRJ11BKBBypeeF6689rjcJIDEz9RWdc\",\"dp\":\"BwKfV3Akq5_MFZDFZCnW-wzl-CCo83WoZvnLQwCTeDv8uzluRSnm71I3QCLdhrqE2e9YkxvuxdBfpT_PI7Yz-FOKnu1R6HsJeDCjn12Sk3vmAktV2zb34MCdy7cpdTh_YVr7tss2u6vneTwrA86rZtu5Mbr1C1XsmvkxHQAdYo0\",\"dq\":\"h_96-mK1R_7glhsum81dZxjTnYynPbZpHziZjeeHcXYsXaaMwkOlODsWa7I9xXDoRwbKgB719rrmI2oKr6N3Do9U0ajaHF-NKJnwgjMd2w9cjz3_-kyNlxAr2v4IKhGNpmM5iIgOS1VZnOZ68m6_pbLBSp3nssTdlqvd0tIiTHU\",\"qi\":\"IYd7DHOhrWvxkwPQsRM2tOgrjbcrfvtQJipd-DlcxyVuuM9sQLdgjVk2oy26F0EmpScGLq2MowX7fhd_QJQ3ydy5cY7YIBi87w93IKLEdfnbJtoOPLUW0ITrJReOgo1cq9SbsxYawBgfp_gh6A5603k2-ZQwVK0JKSHuLFkuQ3U\"}"
+
+pub fn demo_rsa_key() -> serotype.jose.Jwk fails { serotype.jose.Error } { serotype.jose.Jwk.parse(std.bytes.of_str(PUBLISHED_DEMO_KEY))?.with_thumbprint_kid() }
+
+priv fn is_demo_key(key: serotype.jose.Jwk) -> bool { (try { demo_rsa_key()? }) is .Ok(known) && known.thumbprint_sha256() == key.thumbprint_sha256() }
+
+/// An RSA key from the text of a PEM file.
+pub fn rsa_key(pem: str) -> serotype.jose.Jwk fails { StartError } {
+    let key = try { serotype.jose.Jwk.from_pem(pem)? } catch { e => fail StartError { why: "--rsa-key cannot be used: ${e.message()}" } }
+    if !key.can_sign(.RS256) { fail StartError { why: "--rsa-key is not an RSA key" } }
+    (move key).with_thumbprint_kid()
+}

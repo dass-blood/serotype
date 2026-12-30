@@ -145,6 +145,8 @@ test "profiles: FAPI 2.0 and strict restrictions" {
     let s = SecurityProfile.Strict
     assert s.requires_pkce_s256() && !s.requires_par() && !s.allows_implicit() && s.allows_response_type(.CodeIdToken) && !s.allows_response_type(.CodeToken)
     for a in s.allowed_jws_algs() { assert a.is_asymmetric() }
+    // Its HMAC has no algorithm left under this profile.
+    for m in CLIENT_AUTH_METHODS { assert s.allows_client_auth(m) == !(m is .ClientSecretJwt) && SecurityProfile.Standard.allows_client_auth(m) }
     let n = SecurityProfile.Standard
     assert !n.requires_pkce_s256() && !n.requires_par() && n.allows_implicit() && n.allowed_jws_algs().len() == 12
     assert !s.allows_grant(.Implicit) && n.allows_grant(.Implicit) && f.allows_grant(.Ciba)
@@ -168,6 +170,10 @@ test "PKCE: verifier grammar and method names" {
     assert CodeChallengeMethod.parse(.None)? is .Plain && CodeChallengeMethod.parse(.Some("S256"))? is .S256 && (try { CodeChallengeMethod.parse(.Some("s256"))? }) is .Err(_)
     assert is_valid_verifier(new_verifier(Vec.filled<u8>(32, 7))?) && (try { new_verifier("short")? }) is .Err(_)
     assert (try { check_challenge("short", .S256)? }) is .Err(_) && (try { check_challenge(std.text.repeat("a", 44), .S256)? }) is .Err(_)
+    // 43 characters that are not base64url, or whose spare bits are set, are no SHA-256.
+    for bad in ["${std.text.repeat("A", 42)}~", "${std.text.repeat("A", 42)}.", "${std.text.repeat("A", 42)}B"] { assert (try { check_challenge(bad, .S256)? }) is .Err(_) }
+    check_challenge(std.text.repeat("A", 43), .S256)?
+    check_challenge("${std.text.repeat("A", 42)}~", .Plain)?
 }
 
 test "at_hash and c_hash: OpenID Connect Core A.3, A.4 and A.6" {

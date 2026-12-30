@@ -6,11 +6,11 @@ pub struct FetchedDocument { pub url: str, pub body: Vec<u8> }
 
 /// Repeats a registration request that led to `NeedsDocuments`, now with the documents.
 pub fn complete_registration(server: Server, req: serotype.core.HttpRequest, documents: Vec<FetchedDocument>, now: i64, entropy: [u8]) -> Outcome needs { Ports } {
-    settle(server, .Register { request: req.clone(), documents: documents.clone() }, .None, now, entropy)
+    settle(server, .Register { request: req.clone(), documents: documents.clone() }, BrowserState {}, now, entropy)
 }
 
 /// `/register` itself, and `/register/{client_id}` when `client_id` is given.
-priv fn register(server: Server, req: serotype.core.HttpRequest, client_id: Option<str>, documents: Vec<FetchedDocument>, now: i64, mut rng: serotype.core.Entropy) -> Outcome needs { ClientStore } fails { StoreError, serotype.core.OAuthError, Refusal } {
+priv fn register(server: Server, req: serotype.core.HttpRequest, client_id: Option<str>, documents: Vec<FetchedDocument>, now: i64, mut rng: serotype.core.Entropy) -> Outcome needs { ClientStore, SessionStore } fails { StoreError, serotype.core.OAuthError, Refusal } {
     let c = server.config
     if client_id is .Some(id) { return manage(server, req, id, documents, now, mut rng)? }
     if c.initial_access_token is .Some(token) && !bears(req, token) { fail not_authorized() }
@@ -28,13 +28,15 @@ priv fn register(server: Server, req: serotype.core.HttpRequest, client_id: Opti
 }
 
 /// Reads, replaces or deletes a registration for whoever holds its access token.
-priv fn manage(server: Server, req: serotype.core.HttpRequest, client_id: str, documents: Vec<FetchedDocument>, now: i64, mut rng: serotype.core.Entropy) -> Outcome needs { ClientStore } fails { StoreError, serotype.core.OAuthError, Refusal } {
+priv fn manage(server: Server, req: serotype.core.HttpRequest, client_id: str, documents: Vec<FetchedDocument>, now: i64, mut rng: serotype.core.Entropy) -> Outcome needs { ClientStore, SessionStore } fails { StoreError, serotype.core.OAuthError, Refusal } {
     let c = server.config
     // An unknown client and a wrong token look the same.
     let .Some(client) = ClientStore.find_client(client_id)? else { fail not_authorized() }
     let .Some(token) = client.registration_access_token else { fail not_authorized() }
     if !bears(req, token) { fail not_authorized() }
     if req.method is .Delete {
+        // The consents first: if that fails, the client can still ask again.
+        SessionStore.revoke_client_consents(client_id)?
         ClientStore.remove_client(client_id)?
         let out = serotype.core.HttpResponse { status: 204 }
         out.set_no_store()

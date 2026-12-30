@@ -35,6 +35,24 @@ priv fn check_proof(req: serotype.core.HttpRequest, access_token: str, bound_to:
 
 `bound_to` is `cnf.jkt` from the introspection response. `verify_dpop_proof` does not remember proofs: refuse a repeated pair of `jkt` and `jti` for as long as a proof is fresh, which is 90 seconds with the default policy.
 
+## A resource server with JWT access tokens
+
+If the provider hands out [JWT access tokens](../op/#jwt-access-tokens), an API can check one without asking. `jwks` is the provider's key set:
+
+```blood
+/// What a resource server does with a JWT access token. `jkt` is the key of the DPoP proof it has checked, if there was one.
+priv fn check_token(token: str, jwks: serotype.jose.Jwks, jkt: Option<str>, now: i64) -> serotype.core.JwtAccessToken fails { serotype.core.OAuthError } {
+    let policy = serotype.core.AccessTokenPolicy { issuer: "https://op.example", audience: "https://api.example", allowed_algs: [.ES256], now_epoch: now }
+    let found = serotype.core.verify_jwt_access_token(token, jwks, policy)?
+    found.check_sender(jkt, .None)?
+    found
+}
+```
+
+`check_sender` refuses a bound token without its key, and a proof with a token that is bound to none. Then look at `found.scope`. A token that was revoked still passes until it expires; only introspection can tell.
+
+## Make a DPoP proof
+
 The other side makes a proof like this. `serotype.rp` does it for you on the provider's endpoints:
 
 ```blood
@@ -59,6 +77,7 @@ serotype.core.verify_pkce(verifier, challenge, .S256)?
 | Registration | `ClientMetadata`, `ClientRegistration` |
 | Flows | `ResponseType`, `ResponseMode`, `GrantType`, `ClientAuthMethod`, `Prompt` |
 | Rules by profile | `SecurityProfile` |
+| Resource servers | `verify_jwt_access_token`, `verify_signed_introspection` |
 | Logout | `LogoutToken`, `SessionBinding`, `session_state`, `verify_session_state` |
 | Waiting for a user | `PollSchedule`, for the device flow and CIBA |
 | Errors | `OidcError` for a message that breaks a rule, `OAuthError` for one that may be sent to the other side |
@@ -73,4 +92,4 @@ let state = serotype.core.session_state(binding, "salt-1")
 assert serotype.core.verify_session_state(binding, state)
 ```
 
-The provider in `serotype.op` does not send `session_state`, and there is no `check_session_iframe`. Browsers that block third-party cookies break that mechanism. Use back-channel logout.
+The provider in `serotype.op` sends `session_state` and serves `check_session_iframe` when [`enable_session_management`](../op/#session-management) is on. Browsers that block third-party cookies break that mechanism. Use back-channel logout where you can.

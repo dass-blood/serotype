@@ -3,7 +3,7 @@ namespace serotype.jose
 priv const HASHES: [tls.HashAlg; 3] = [tls.HashAlg.Sha256, tls.HashAlg.Sha384, tls.HashAlg.Sha512]
 
 /// Signs and verifies under all six RSA algorithms and refuses every altered input.
-priv fn check_all_six(key: Jwk) fails { JoseError } {
+priv fn check_all_six(key: Jwk) fails { Error } {
     let public = key.to_public()?
     for alg in JWS_ALGS {
         if !alg.is_rsa() { continue }
@@ -116,4 +116,48 @@ test "RSA: weak and inconsistent keys are refused" {
     for (from, to) in [("\"dp\":", "\"xx\":"), ("\"qi\":\"I", "\"qi\":\"J"), ("\"d\":\"E", "\"d\":\"F"), ("\"p\":\"4", "\"p\":\"5")] {
         assert (try { Jwk.parse(K7515_RS256.replace(from, to))? }) is .Err(_)
     }
+}
+
+test "RSA: a private exponent must be below the modulus" {
+    let key = jwk_rsa_private(Jwk.from_pem(PEM_RSA2048)?)?
+    let n = key.public.modulus().to_vec()
+    assert (try { RsaPrivateKey.without_crt(n, [1u8, 0, 1], n)? }) is .Err(.InvalidKey(_))
+    assert (try { RsaPrivateKey.without_crt(n, [1u8, 0, 1], Vec.filled<u8>(256, 0xff))? }) is .Err(.InvalidKey(_))
+    assert (try { RsaPrivateKey.without_crt(n, [1u8, 0, 1], Vec.filled<u8>(256, 0))? }) is .Err(.InvalidKey(_))
+}
+
+test "RSA blinding: every input gets its own mask and exponents, of one fixed length" {
+    let key = jwk_rsa_private(Jwk.from_pem(PEM_RSA2048)?)?
+    let a = rsa_blind_seed(key, "input a")
+    let b = rsa_blind_seed(key, "input b")
+    assert a == rsa_blind_seed(key, "input a") && a != b
+    assert rsa_blind_bytes(a, "r", 256) != rsa_blind_bytes(b, "r", 256) && rsa_blind_bytes(a, "r", 32) != rsa_blind_bytes(a, "dp", 32)
+    let order = Vec.filled<u64>(16, 0xfffffffffffffff0)
+    let full = Vec.filled<u64>(16, 0xffffffffffffffee)
+    let one = rsa_blind_exponent(a, "dp", full, order)
+    assert one != rsa_blind_exponent(b, "dp", full, order) && one.len() == 8 * 17
+    // A tiny exponent walks as many digits as a full one.
+    let tiny = Vec.filled<u64>(16, 0)
+    tiny[0] = 3
+    assert rsa_blind_exponent(a, "dp", tiny, order).len() == one.len()
+}
+
+test "RSA blinding: the edge inputs 0, 1 and n - 1 come through" {
+    let key = jwk_rsa_private(Jwk.from_pem(PEM_RSA2048)?)?
+    let plain = RsaPrivateKey.without_crt(key.public.modulus(), key.public.exponent(), key.d.expose().view_of())?
+    let zero = Vec.filled<u8>(256, 0)
+    let one = zero.clone()
+    one[255] = 1
+    let last = key.public.modulus().to_vec()
+    last[255] = last[255] - 1
+    // Each is its own power: d is odd, so (-1)^d = -1.
+    for x in [zero, one, last] {
+        assert rsa_private_op(key, x)? == x && rsa_private_op(plain, x)? == x
+    }
+}
+
+test "limbs_sub_small: the borrow crosses every limb" {
+    let x: Vec<u64> = [1, 0, 7]
+    limbs_sub_small(mut x, 2)
+    assert x == [0xffffffffffffffff, 0xffffffffffffffff, 6]
 }

@@ -1,6 +1,10 @@
 name: Set up Blood
 description: Puts a released Blood and Clang on PATH, and fetches the packages in package.lock.
 
+# The archives are checked against the digests written down here, not against a file from the same place
+# as the archives: whoever can replace one could replace both. A new version of Blood needs four new
+# lines. Take them from an archive that was looked at, and compare with the digests GitHub shows.
+
 inputs:
   version:
     description: Blood version, without the v
@@ -30,11 +34,16 @@ runs:
           macOS-ARM64) platform=macos-arm64 ;;
           *) echo "::error::Blood has no release for $RUNNER_OS $RUNNER_ARCH"; exit 1 ;;
         esac
+        case "$VERSION-$platform" in
+          0.0.26-linux-x86_64) digest=48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6 ;;
+          0.0.26-linux-arm64) digest=5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870 ;;
+          0.0.26-macos-arm64) digest=d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028 ;;
+          *) echo "::error::No digest is pinned for Blood $VERSION on $platform"; exit 1 ;;
+        esac
         asset=blood-$VERSION-$platform.tar.gz
-        base=https://github.com/anomalyco/blood/releases/download/v$VERSION
         cd "$RUNNER_TEMP"
-        curl -fsSL --retry 3 -O "$base/$asset" -O "$base/SHA256SUMS.txt"
-        grep "  $asset\$" SHA256SUMS.txt | shasum -a 256 -c -
+        curl -fsSL --retry 3 -O "https://github.com/anomalyco/blood/releases/download/v$VERSION/$asset"
+        echo "$digest  $asset" | shasum -a 256 -c -
         mkdir blood
         tar xzf "$asset" -C blood
         echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
@@ -71,25 +80,35 @@ runs:
         "$env:ProgramFiles\LLVM\bin" | Add-Content $env:GITHUB_PATH
         & "$env:ProgramFiles\LLVM\bin\clang.exe" --version
 
-    # Blood's own installer checks the archive against SHA256SUMS.txt before it unpacks anything.
     - name: Install Blood
       if: runner.os == 'Windows'
       shell: pwsh
       env:
         VERSION: ${{ inputs.version }}
       run: |
-        $asset = "blood-${env:VERSION}-windows-x86_64.zip"
-        $base = "https://github.com/anomalyco/blood/releases/download/v${env:VERSION}"
-        $script = "https://raw.githubusercontent.com/anomalyco/blood/v${env:VERSION}/tools/install/install.ps1"
-        $dir = "$env:RUNNER_TEMP\blood-download"
-        New-Item -ItemType Directory -Force $dir | Out-Null
-        foreach ($url in "$base/$asset", "$base/SHA256SUMS.txt", $script) {
-          Invoke-WebRequest $url -OutFile (Join-Path $dir (Split-Path $url -Leaf)) -MaximumRetryCount 3 -RetryIntervalSec 5
+        $digests = @{
+          '0.0.26' = '99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb'
         }
-        $root = "$env:RUNNER_TEMP\blood"
-        pwsh -NoProfile -File "$dir\install.ps1" -ArchivePath "$dir\$asset" -ChecksumsPath "$dir\SHA256SUMS.txt" `
-          -InstallRoot $root -NoPathUpdate -SkipDoctor
-        if ($LASTEXITCODE -ne 0) { throw "The Blood installer failed" }
+        $digest = $digests[$env:VERSION]
+        if (-not $digest) { throw "No digest is pinned for Blood $env:VERSION on windows-x86_64" }
+        $asset = "blood-${env:VERSION}-windows-x86_64.zip"
+        $archive = Join-Path $env:RUNNER_TEMP $asset
+        Invoke-WebRequest "https://github.com/anomalyco/blood/releases/download/v${env:VERSION}/$asset" `
+          -OutFile $archive -MaximumRetryCount 3 -RetryIntervalSec 5
+        $actual = (Get-FileHash -Algorithm SHA256 $archive).Hash
+        if ($actual -ne $digest) { throw "$asset has the digest $actual, not $digest" }
+        $root = Join-Path $env:RUNNER_TEMP 'blood'
+        Expand-Archive $archive -DestinationPath $root
+        # Blood trusts the proofs of its precompiled standard library by their exact times, which a ZIP
+        # rounds. They are in a file next to them, as .NET ticks in the order of the archive.
+        $zip = [IO.Compression.ZipFile]::OpenRead($archive)
+        try { $proofs = @($zip.Entries.FullName -match '^share/blood/std-store/k2-std/[0-9a-fA-F]+/proofs/.*[^/]$') } finally { $zip.Dispose() }
+        $times = [IO.File]::ReadAllBytes((Join-Path $root '.blood-proof-mtimes'))
+        if ($times.Length -ne 8 * $proofs.Count) { throw "$asset has $($proofs.Count) proofs but not as many times" }
+        for ($i = 0; $i -lt $proofs.Count; $i++) {
+          $time = [DateTime]::new([BitConverter]::ToInt64($times, 8 * $i), [DateTimeKind]::Utc)
+          [IO.File]::SetLastWriteTimeUtc((Join-Path $root $proofs[$i]), $time)
+        }
         "$root\bin" | Add-Content $env:GITHUB_PATH
         & "$root\bin\blood.exe" --version
 

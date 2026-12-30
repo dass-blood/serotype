@@ -18,6 +18,8 @@ The Relying Party. Every exchange is a pair: a function that builds the request,
 | Refresh | `build_refresh_token_request` | `verify_refresh_token_response` |
 | UserInfo | `build_userinfo_request` | `verify_userinfo_response` |
 | Introspection | `build_introspection_request` | `accept_introspection_response` |
+| Signed introspection | `build_signed_introspection_request` | `verify_signed_introspection_response` |
+| JWT access token at an API | | `verify_jwt_access_token` |
 | Revocation | `build_revocation_request` | `accept_revocation_response` |
 | Device flow | `build_device_authorization_request`, `build_device_token_request` | `accept_device_authorization_response`, `verify_device_token_response` |
 | CIBA | `build_ciba_request` | `accept_ciba_response` |
@@ -58,7 +60,7 @@ The transaction holds the state, nonce and PKCE verifier. Keep it on the server,
 
 ## Errors
 
-| `RpError` | What to do |
+| `serotype.rp.Error` | What to do |
 |---|---|
 | `UseDpopNonce(nonce)` | Build the same request again with this nonce, once. |
 | `Provider(error)` | The provider refused. `access_denied` means the user said no. |

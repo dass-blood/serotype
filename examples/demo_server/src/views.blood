@@ -33,7 +33,10 @@ priv fn rows(mut v: web.View<web.Empty>, object: std.json.Value) {
 
 priv fn front_page(app: RpApp, turn: Turn) -> http.Response {
     let session = session_of(app, turn)
-    serotype.web.render_page(app.frame("Serotype demo", 200, true)) { v =>
+    let frame = app.frame("Serotype demo", 200, true)
+    // Signing out posts to this site, which leads on to the provider.
+    if session.is_some() { frame.form_target = .Some(app.issuer.clone()) }
+    serotype.web.render_page(frame) { v =>
         if session is .Some(s) { app.signed_in(mut v, turn, s) } else { app.welcome(mut v) }
         v.div(class: "columns") { v =>
             v.section(class: "card") { v =>
@@ -44,11 +47,12 @@ priv fn front_page(app: RpApp, turn: Turn) -> http.Response {
                     }
                 }
             }
-            v.section(class: "card") { v =>
+            // A device has no key to bind its tokens to, so FAPI 2.0 has no place for this one.
+            if !app.fapi2 { v.section(class: "card") { v =>
                 v.h2 { v => v.text("Connect a device") }
                 v.el("p", class: "soft") { v => v.text("Ask for a code in a terminal, then enter it on the device page.") }
                 v.el("pre") { v => v.text("curl ${app.issuer}/device_authorization \\\n  -d client_id=demo-device -d scope=openid") }
-            }
+            } }
         }
     }
 }
@@ -68,15 +72,28 @@ priv fn RpApp.welcome(app: RpApp, mut v: web.View<web.Empty>) {
             v.el("code") { v => v.text("bob-pass") }
             v.text(".")
         }
-        sign_in_buttons(mut v)
+        app.sign_in_buttons(mut v)
     }
 }
 
-priv fn sign_in_buttons(mut v: web.View<web.Empty>) {
+priv fn RpApp.sign_in_buttons(app: RpApp, mut v: web.View<web.Empty>) {
     v.div(class: "actions") { v =>
-        v.link("/rp/login", class: "button main") { v => v.text("Sign in with Code + PKCE") }
+        if !app.fapi2 {
+            v.link("/rp/login", class: "button main") { v => v.text("Sign in with Code + PKCE") }
+            v.link("/rp/login/form-post", class: "button") { v => v.text("Sign in with Form Post") }
+            v.link("/rp/login/hybrid", class: "button") { v => v.text("Sign in with Hybrid (code id_token)") }
+        }
         v.link("/rp/login/dpop", class: "button") { v => v.text("Sign in with PAR + DPoP (private_key_jwt)") }
         v.link("/rp/login?prompt=login", class: "button") { v => v.text("Re-authenticate (prompt=login)") }
+    }
+}
+
+priv fn way_in(flavor: Flavor) -> str {
+    match flavor {
+        .Code => "Signed in through demo-rp: the code flow with PKCE and a client secret."
+        .FormPost => "Signed in through demo-rp: the code flow, with a response the browser posted instead of a URL."
+        .Hybrid => "Signed in through demo-rp: the hybrid flow, with an ID Token next to the code."
+        .Dpop => "Signed in through demo-rp-dpop: a pushed request, a signed client assertion and tokens bound to a key."
     }
 }
 
@@ -84,7 +101,7 @@ priv fn RpApp.signed_in(app: RpApp, mut v: web.View<web.Empty>, turn: Turn, s: S
     let c = s.claims
     v.section(class: "card") { v =>
         v.h1 { v => v.text(c.name ?? s.id_token.sub.clone()) }
-        v.el("p", class: "soft") { v => v.text(if s.flavor == .Dpop { "Signed in through demo-rp-dpop: a pushed request, a signed client assertion and tokens bound to a key." } else { "Signed in through demo-rp: the code flow with PKCE and a client secret." }) }
+        v.el("p", class: "soft") { v => v.text(way_in(s.flavor)) }
         v.div(class: "actions") { v =>
             serotype.web.post_form(mut v, "/rp/refresh", csrf_of(app, turn, "refresh")) { v => v.submit("Refresh Token", class: "button") }
             v.link("/rp/introspect", class: "button") { v => v.text("Introspect Access Token") }
@@ -119,7 +136,7 @@ priv fn RpApp.signed_in(app: RpApp, mut v: web.View<web.Empty>, turn: Turn, s: S
         }
         v.section(class: "card") { v =>
             v.h2 { v => v.text("Sign in again") }
-            sign_in_buttons(mut v)
+            app.sign_in_buttons(mut v)
         }
     }
 }

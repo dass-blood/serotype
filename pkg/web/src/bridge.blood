@@ -33,7 +33,8 @@ priv fn http_method(m: serotype.core.HttpMethod) -> http.Method {
 /// client's to choose, and DPoP proofs are checked against this URL.
 ///
 /// `client_cert` is the DER certificate the TLS layer has verified, for mTLS. Never fill it from a
-/// header unless a proxy you run sets that header and removes it from what clients send.
+/// header unless a proxy you run sets that header and removes it from what clients send; for that case
+/// there is `ClientCertHeader`.
 pub fn core_request(req: http.Request, body: http.CompletedBody, origin: str, client_cert: Option<Vec<u8>>) -> serotype.core.HttpRequest fails { serotype.core.OidcError } {
     let path = text_of(req.path(), "request path")?
     let query = text_of(req.query(), "request query")?
@@ -103,7 +104,77 @@ priv fn is_protocol_header(name: str) -> bool {
     false
 }
 
+// Client certificates.
+
+/// The request header in which a proxy passes on the client certificate it has verified (RFC 8705 §6.5).
+///
+/// Whoever can set this header can be any client that authenticates with a certificate. Name one only
+/// when every request arrives through a proxy you run, and that proxy removes the header from what
+/// clients send, on every route, before it sets its own.
+pub enum ClientCertHeader {
+    /// No header is read.
+    None
+    /// The PEM text, percent-encoded: `$ssl_client_escaped_cert` of nginx, `%DOWNSTREAM_PEER_CERT%` of
+    /// Envoy.
+    PemUrlEncoded { name: str }
+    /// The DER bytes in standard Base64, with or without the colons of a structured field: `Client-Cert`
+    /// of RFC 9440, `%[ssl_c_der,base64]` of HAProxy.
+    DerBase64 { name: str }
+}
+
+/// Longer than any certificate a client would authenticate with.
+priv const MAX_CERT_HEADER: u64 = 32_768
+
+/// The certificate in that header, as DER. None when the header is missing or empty, which is how a proxy
+/// says that the client showed no certificate. A second copy is an error whatever it says: one of the two
+/// may have come from the client.
+pub fn ClientCertHeader.read(h: ClientCertHeader, req: serotype.core.HttpRequest) -> Option<Vec<u8>> fails { serotype.core.OidcError } {
+    let name = match h {
+        .None => return .None
+        .PemUrlEncoded(name) => name.clone()
+        .DerBase64(name) => name.clone()
+    }
+    let value = (req.header(name)? ?? "").trim().clone()
+    // Envoy writes a dash for what is not there.
+    if value.is_empty() || value == "-" { return .None }
+    if value.len() > MAX_CERT_HEADER { fail .Invalid("client certificate header") }
+    let text = match h {
+        .PemUrlEncoded(_) => pem_body(serotype.core.percent_decode(value)?)?
+        _ => if value.len() > 1 && value.starts_with(":") && value.ends_with(":") { value[1..value.len() - 1].clone() } else { value }
+    }
+    let der = try { std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard)? } catch { std.Malformed { .. } => fail .Malformed("client certificate") }
+    // A certificate is one SEQUENCE and nothing after it.
+    if !is_der_sequence(der) { fail .Malformed("client certificate") }
+    .Some(der)
+}
+
+/// The Base64 text of the one certificate in a PEM file.
+priv fn pem_body(pem: str) -> str fails { serotype.core.OidcError } {
+    let text = pem.trim()
+    let (first, last) = ("-----BEGIN CERTIFICATE-----", "-----END CERTIFICATE-----")
+    if !text.starts_with(first) || !text.ends_with(last) || text.len() < first.len() + last.len() { fail .Malformed("client certificate") }
+    let body = text[first.len()..text.len() - last.len()].clone()
+    // More than one block is a chain, and does not say which of them is the client.
+    if body.contains("-") { fail .Malformed("client certificate") }
+    body.replace("\r", "").replace("\n", "")
+}
+
+/// Whether the bytes are a DER SEQUENCE whose length is exactly what follows.
+priv fn is_der_sequence(der: [u8]) -> bool {
+    if der.len() < 2 || der[0] != 0x30 { return false }
+    if der[1] < 0x80 { return der.len() == 2 + der[1].to_u64() }
+    let width = (der[1] & 0x7f).to_u64()
+    if width == 0 || width > 4 || der.len() < 2 + width { return false }
+    let size: u64 = 0
+    for i in 0..width { size = (size << 8) | der[2 + i].to_u64() }
+    der.len() == 2 + width + size
+}
+
 // Cookies.
+
+/// What the server keeps of a session cookie: its SHA-256, in Base64 URL. The value itself is known to the
+/// browser alone, so a copy of the session table signs nobody in.
+pub fn hash_session_cookie(raw: str) -> str { serotype.jose.base64url_encode(std.crypto.sha256(raw)) }
 
 /// The value of a cookie, or none. A name that occurs twice counts as absent: a sibling domain may have
 /// added the other one, and the order says nothing about which is ours.
@@ -136,6 +207,13 @@ pub fn set_cookie(name: str, value: str, scope: CookieScope, max_age: Option<u64
     http.Cookie.format(name, value, http.CookieOptions { http_only: true, secure: scope.secure, same_site: .Lax, path: scope.path.clone(), max_age })
 }
 
+/// The `Set-Cookie` value of the browser state of OpenID Connect Session Management. It is not `HttpOnly`,
+/// because the script of `check_session_iframe` has to read it, and it names no session. Over TLS it is
+/// `SameSite=None`: that script runs inside the pages of other sites.
+priv fn state_cookie(name: str, value: str, scope: CookieScope, max_age: u64) -> Option<str> {
+    http.Cookie.format(name, value, http.CookieOptions { http_only: false, secure: scope.secure, same_site: if scope.secure { .None } else { .Lax }, path: scope.path.clone(), max_age: .Some(max_age) })
+}
+
 /// The `Set-Cookie` value that deletes it.
 pub fn clear_cookie(name: str, scope: CookieScope) -> Option<str> { set_cookie(name, "", scope, .Some(0)) }
 
@@ -159,18 +237,30 @@ pub fn check_csrf_token(key: std.Redacted<Vec<u8>>, browser: str, action: str, g
     std.crypto.ct_eq(std.bytes.of_str(token), std.bytes.of_str(csrf_token(key, browser, action)))
 }
 
+/// Where the authority of a URL begins and ends. Text without a scheme is taken to begin with it.
+priv fn authority_of(url: str) -> (u64, u64) {
+    let from: u64 = 0
+    if (try { url.find("://")? }) is .Ok(at) { from = at + 3 }
+    let end = url.len()
+    for stop in ["/", "?", "#"] {
+        if (try { url[from..end].find(stop)? }) is .Ok(at) { end = from + at }
+    };
+    (from, end)
+}
+
 /// The path of a URL without its trailing slash: where an issuer or site is mounted. Empty at the root.
 priv fn mount_of(url: str) -> str {
-    let from = (url.find("://") ?? 0) + 3
-    let at = url[from..].find("/") ?? return ""
-    let path = url[from + at..].clone()
+    let (_, at) = authority_of(url)
+    let path = url[at..].clone()
+    for stop in ["?", "#"] {
+        if (try { path.find(stop)? }) is .Ok(end) { path = path[..end].clone() }
+    }
     while path.ends_with("/") { path = path[..path.len() - 1].clone() }
     path
 }
 
 /// Scheme and authority of a URL.
 priv fn origin_of(url: str) -> str {
-    let from = (url.find("://") ?? 0) + 3
-    let end = url[from..].find("/") ?? url.len() - from
-    url[..from + end].clone()
+    let (_, end) = authority_of(url)
+    url[..end].clone()
 }

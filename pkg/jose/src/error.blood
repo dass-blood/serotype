@@ -3,7 +3,7 @@
 namespace serotype.jose
 
 @derive(Eq)
-pub enum JoseError {
+pub enum Error {
     /// Not strict, unpadded, canonical base64url.
     MalformedBase64
     /// Not valid JSON, not an object, or an object with a duplicate member name.
@@ -46,9 +46,11 @@ pub enum JoseError {
     AudienceMismatch
     /// A nested JWT whose JWE header does not say `cty: "JWT"` (RFC 7519 §5.2).
     NotNested
+    /// A plain signed token where the policy asks for an encrypted one.
+    NotEncrypted
 }
 
-pub fn JoseError.message(e: JoseError) -> str {
+pub fn Error.message(e: Error) -> str {
     match e {
         .MalformedBase64 => "malformed base64url"
         .MalformedJson => "malformed JSON"
@@ -82,9 +84,10 @@ pub fn JoseError.message(e: JoseError) -> str {
         .IssuerMismatch => "issuer mismatch"
         .AudienceMismatch => "audience mismatch"
         .NotNested => "encrypted token is not a nested JWT"
+        .NotEncrypted => "token is not encrypted"
     }
 }
 
-impl Show for JoseError {
+impl Show for Error {
     fn show(x: Self, mut s: str) { s.push(x.message()) }
 }

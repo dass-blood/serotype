@@ -1,30 +1,62 @@
-/// Endpoints used without a browser: introspection (RFC 7662), revocation (RFC 7009), the device flow
+/// Endpoints used without a browser: introspection (RFC 7662, RFC 9701), revocation (RFC 7009), the device flow
 /// (RFC 8628) and CIBA.
 namespace serotype.rp
 
-priv fn started(entropy: [u8]) -> serotype.core.Entropy fails { RpError } { serotype.core.Entropy.new(entropy) catch { e => fail core_error(e) } }
+priv fn started(entropy: [u8]) -> serotype.core.Entropy fails { Error } { serotype.core.Entropy.new(entropy) catch { e => fail core_error(e) } }
 
 // Introspection and revocation.
 
-pub fn build_introspection_request(config: Config, meta: serotype.core.ProviderMetadata, token: serotype.core.TokenReference, now: i64, entropy: [u8]) -> serotype.core.HttpRequest fails { RpError } {
+pub fn build_introspection_request(config: Config, meta: serotype.core.ProviderMetadata, token: serotype.core.TokenReference, now: i64, entropy: [u8]) -> serotype.core.HttpRequest fails { Error } {
     let rng = started(entropy)?
-    authenticated_post(config, meta, endpoint(config, meta, "introspection_endpoint", meta.introspection_endpoint)?, token.to_params(), now, mut rng)?
+    authenticated_post(config, meta, endpoint(config, meta, "introspection_endpoint", meta.introspection_endpoint)?, assertion_algs(meta, meta.introspection_endpoint_auth_signing_alg_values_supported), token.to_params(), now, mut rng)?
 }
 
 /// Reads the answer. Decide with `IntrospectionResponse.is_usable`, not with `active` alone.
-pub fn accept_introspection_response(resp: serotype.core.HttpResponse) -> serotype.core.IntrospectionResponse fails { RpError } {
+pub fn accept_introspection_response(resp: serotype.core.HttpResponse) -> serotype.core.IntrospectionResponse fails { Error } {
     check_success(resp)?
     serotype.core.IntrospectionResponse.parse(resp.body) catch { e => fail core_error(e) }
 }
 
+/// Asks for the signed form of the answer (RFC 9701 §4), as evidence of what the provider said.
+pub fn build_signed_introspection_request(config: Config, meta: serotype.core.ProviderMetadata, token: serotype.core.TokenReference, now: i64, entropy: [u8]) -> serotype.core.HttpRequest fails { Error } {
+    let req = build_introspection_request(config, meta, token, now, entropy)?
+    req.headers.retain { h => !std.text.eq_ignore_ascii_case(h.name, "Accept") }
+    req.add_header("Accept", serotype.core.INTROSPECTION_MEDIA_TYPE) catch { e => fail core_error(e) }
+    req
+}
+
+/// Reads a signed answer, encrypted or not. A plain one is refused: whoever asked for a signature needs
+/// it. The answer is made out to this client's `client_id`.
+pub fn verify_signed_introspection_response(config: Config, meta: serotype.core.ProviderMetadata, jwks: serotype.jose.Jwks, resp: serotype.core.HttpResponse, now: i64) -> serotype.core.IntrospectionResponse fails { Error } {
+    check_success(resp)?
+    if !has_media_type(resp, serotype.core.INTROSPECTION_MEDIA_TYPE)? { fail invalid("introspection content type") }
+    let token = resp.body.to_str() catch { std.Malformed { .. } => fail .Core(.Malformed("introspection response")) }
+    let signed = signed_part(config, token)?
+    let policy = serotype.core.IntrospectionPolicy { issuer: meta.issuer.clone(), audience: config.client_id.clone(), allowed_algs: profile_algs(config, config.allowed_id_token_algs), now_epoch: now, clock_skew_secs: skew(config) }
+    let keys = verification_keys(config, jwks, signed)?
+    serotype.core.verify_signed_introspection(signed, keys, policy, .None) catch { e => fail core_error(e) }
+}
+
+// JWT access tokens (RFC 9068), for a client that is a resource server as well.
+
+/// Validates the JWT access token of a request to this resource server, whose identifier at the provider
+/// is `audience`, and its binding to the sender. `jkt` is the key of the request's verified DPoP proof
+/// and `client_cert` the certificate of its connection. A failure is what to answer with.
+pub fn verify_jwt_access_token(config: Config, meta: serotype.core.ProviderMetadata, jwks: serotype.jose.Jwks, token: str, audience: str, jkt: Option<str>, client_cert: Option<Vec<u8>>, now: i64) -> serotype.core.JwtAccessToken fails { serotype.core.OAuthError } {
+    let policy = serotype.core.AccessTokenPolicy { issuer: meta.issuer.clone(), audience: audience.clone(), allowed_algs: profile_algs(config, config.allowed_id_token_algs), now_epoch: now, clock_skew_secs: skew(config) }
+    let t = serotype.core.verify_jwt_access_token(token, jwks, policy)?
+    t.check_sender(jkt, client_cert)?
+    t
+}
+
 /// Revoking a refresh token ends the whole grant, access tokens included.
-pub fn build_revocation_request(config: Config, meta: serotype.core.ProviderMetadata, token: serotype.core.TokenReference, now: i64, entropy: [u8]) -> serotype.core.HttpRequest fails { RpError } {
+pub fn build_revocation_request(config: Config, meta: serotype.core.ProviderMetadata, token: serotype.core.TokenReference, now: i64, entropy: [u8]) -> serotype.core.HttpRequest fails { Error } {
     let rng = started(entropy)?
-    authenticated_post(config, meta, endpoint(config, meta, "revocation_endpoint", meta.revocation_endpoint)?, token.to_params(), now, mut rng)?
+    authenticated_post(config, meta, endpoint(config, meta, "revocation_endpoint", meta.revocation_endpoint)?, assertion_algs(meta, meta.revocation_endpoint_auth_signing_alg_values_supported), token.to_params(), now, mut rng)?
 }
 
 /// Returns when the token is no longer valid, which includes one the provider never knew.
-pub fn accept_revocation_response(resp: serotype.core.HttpResponse) fails { RpError } { check_success(resp)? }
+pub fn accept_revocation_response(resp: serotype.core.HttpResponse) fails { Error } { check_success(resp)? }
 
 // Polling, shared by the device flow and CIBA.
 
@@ -40,7 +72,7 @@ pub enum PollOutcome {
     AccessDenied
 }
 
-priv fn poll_outcome(config: Config, meta: serotype.core.ProviderMetadata, jwks: serotype.jose.Jwks, resp: serotype.core.HttpResponse, rules: IdTokenRules, now: i64) -> PollOutcome fails { RpError } {
+priv fn poll_outcome(config: Config, meta: serotype.core.ProviderMetadata, jwks: serotype.jose.Jwks, resp: serotype.core.HttpResponse, rules: IdTokenRules, now: i64) -> PollOutcome fails { Error } {
     match (try { verify_grant_response(config, meta, jwks, resp, rules, now)? }) {
         .Ok(tokens) => .Authorized(tokens)
         .Err(e) => match e {
@@ -59,56 +91,56 @@ priv fn poll_outcome(config: Config, meta: serotype.core.ProviderMetadata, jwks:
 // The device flow.
 
 /// Asks for a device code. `scopes` falls back to `default_scopes`.
-pub fn build_device_authorization_request(config: Config, meta: serotype.core.ProviderMetadata, scopes: Vec<str>, now: i64, entropy: [u8]) -> serotype.core.HttpRequest fails { RpError } {
+pub fn build_device_authorization_request(config: Config, meta: serotype.core.ProviderMetadata, scopes: Vec<str>, now: i64, entropy: [u8]) -> serotype.core.HttpRequest fails { Error } {
     let rng = started(entropy)?
     let form = serotype.core.Params.new()
     form.add("client_id", config.client_id)
     form.add_list("scope", if scopes.is_empty() { config.default_scopes } else { scopes })
-    authenticated_post(config, meta, endpoint(config, meta, "device_authorization_endpoint", meta.device_authorization_endpoint)?, form, now, mut rng)?
+    authenticated_post(config, meta, endpoint(config, meta, "device_authorization_endpoint", meta.device_authorization_endpoint)?, assertion_algs(meta, []), form, now, mut rng)?
 }
 
 /// What to show the user. `PollSchedule.new(r.interval, r.expires_in, now)` then says when to poll.
-pub fn accept_device_authorization_response(resp: serotype.core.HttpResponse) -> serotype.core.DeviceAuthorizationResponse fails { RpError } {
+pub fn accept_device_authorization_response(resp: serotype.core.HttpResponse) -> serotype.core.DeviceAuthorizationResponse fails { Error } {
     check_success(resp)?
     serotype.core.DeviceAuthorizationResponse.parse(resp.body) catch { e => fail core_error(e) }
 }
 
-pub fn build_device_token_request(config: Config, meta: serotype.core.ProviderMetadata, device_code: std.Redacted<str>, dpop_nonce: Option<str>, now: i64, entropy: [u8]) -> serotype.core.HttpRequest fails { RpError } {
+pub fn build_device_token_request(config: Config, meta: serotype.core.ProviderMetadata, device_code: std.Redacted<str>, dpop_nonce: Option<str>, now: i64, entropy: [u8]) -> serotype.core.HttpRequest fails { Error } {
     token_request(config, meta, serotype.core.device_token_request(device_code, config.client_id), dpop_nonce, now, entropy)?
 }
 
 /// Reads one poll. The ID Token is there when `openid` was asked for, and has no nonce.
-pub fn verify_device_token_response(config: Config, meta: serotype.core.ProviderMetadata, jwks: serotype.jose.Jwks, resp: serotype.core.HttpResponse, now: i64) -> PollOutcome fails { RpError } { poll_outcome(config, meta, jwks, resp, IdTokenRules {}, now)? }
+pub fn verify_device_token_response(config: Config, meta: serotype.core.ProviderMetadata, jwks: serotype.jose.Jwks, resp: serotype.core.HttpResponse, now: i64) -> PollOutcome fails { Error } { poll_outcome(config, meta, jwks, resp, IdTokenRules {}, now)? }
 
 // CIBA.
 
 /// Asks the provider to authenticate a user on their own device. `use_jar` signs the request.
-pub fn build_ciba_request(config: Config, meta: serotype.core.ProviderMetadata, request: serotype.core.BackchannelAuthRequest, now: i64, entropy: [u8]) -> serotype.core.HttpRequest fails { RpError } {
+pub fn build_ciba_request(config: Config, meta: serotype.core.ProviderMetadata, request: serotype.core.BackchannelAuthRequest, now: i64, entropy: [u8]) -> serotype.core.HttpRequest fails { Error } {
     let rng = started(entropy)?
     let form = request.to_params()
     if config.use_jar {
         let .Some(key) = config.client_signing_key else { fail missing("client_signing_key") }
-        let alg = config.jar_alg ?? signing_alg(config, key, meta.backchannel_authentication_request_signing_alg_values_supported)?
+        let alg = request_object_alg(config, key, meta.backchannel_authentication_request_signing_alg_values_supported)?
         let object = serotype.core.RequestObject { client_id: config.client_id.clone(), audience: meta.issuer.clone(), params: form, now_epoch: now, jti: .Some(rng.token()) }
         let jwt = serotype.core.sign_backchannel_request(object, alg, key) catch { e => fail core_error(e) }
         form = serotype.core.Params.new()
         form.add("request", jwt)
     }
-    authenticated_post(config, meta, endpoint(config, meta, "backchannel_authentication_endpoint", meta.backchannel_authentication_endpoint)?, form, now, mut rng)?
+    authenticated_post(config, meta, endpoint(config, meta, "backchannel_authentication_endpoint", meta.backchannel_authentication_endpoint)?, assertion_algs(meta, []), form, now, mut rng)?
 }
 
-pub fn accept_ciba_response(resp: serotype.core.HttpResponse) -> serotype.core.BackchannelAuthResponse fails { RpError } {
+pub fn accept_ciba_response(resp: serotype.core.HttpResponse) -> serotype.core.BackchannelAuthResponse fails { Error } {
     check_success(resp)?
     serotype.core.BackchannelAuthResponse.parse(resp.body) catch { e => fail core_error(e) }
 }
 
 /// For poll mode, and for ping mode after the ping.
-pub fn build_ciba_token_request(config: Config, meta: serotype.core.ProviderMetadata, auth_req_id: std.Redacted<str>, dpop_nonce: Option<str>, now: i64, entropy: [u8]) -> serotype.core.HttpRequest fails { RpError } {
+pub fn build_ciba_token_request(config: Config, meta: serotype.core.ProviderMetadata, auth_req_id: std.Redacted<str>, dpop_nonce: Option<str>, now: i64, entropy: [u8]) -> serotype.core.HttpRequest fails { Error } {
     token_request(config, meta, serotype.core.ciba_token_request(auth_req_id), dpop_nonce, now, entropy)?
 }
 
 /// Reads one poll. The request always asks for `openid`, so tokens without an ID Token are refused.
-pub fn verify_ciba_token_response(config: Config, meta: serotype.core.ProviderMetadata, jwks: serotype.jose.Jwks, resp: serotype.core.HttpResponse, now: i64) -> PollOutcome fails { RpError } {
+pub fn verify_ciba_token_response(config: Config, meta: serotype.core.ProviderMetadata, jwks: serotype.jose.Jwks, resp: serotype.core.HttpResponse, now: i64) -> PollOutcome fails { Error } {
     let out = poll_outcome(config, meta, jwks, resp, IdTokenRules {}, now)?
     if out is .Authorized(tokens) && tokens.id_token.is_none() { fail missing("id_token") }
     out
@@ -124,7 +156,7 @@ pub enum CibaEvent {
 
 /// Handles a ping or push for the request `auth_req_id`, which was sent with `notification_token`.
 /// Look the request up by `ciba_notification_id`, and answer 204 when this returns.
-pub fn verify_ciba_notification(config: Config, meta: serotype.core.ProviderMetadata, jwks: serotype.jose.Jwks, req: serotype.core.HttpRequest, auth_req_id: std.Redacted<str>, notification_token: std.Redacted<str>, now: i64) -> CibaEvent fails { RpError } {
+pub fn verify_ciba_notification(config: Config, meta: serotype.core.ProviderMetadata, jwks: serotype.jose.Jwks, req: serotype.core.HttpRequest, auth_req_id: std.Redacted<str>, notification_token: std.Redacted<str>, now: i64) -> CibaEvent fails { Error } {
     let note = serotype.core.CibaNotification.receive(req, notification_token) catch { e => fail local_error(e) }
     let named = match note {
         .Ping(id) => id.clone()

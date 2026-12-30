@@ -9,12 +9,38 @@ priv fn grant_horizon(config: Config, now: i64) -> i64 {
     after(now, std.u64.saturating_add(longest, std.u64.saturating_add(config.code_ttl_secs, 1)))
 }
 
-/// Issues an access token, an opaque handle whose meaning stays in the store.
-priv fn issue_access_token(config: Config, grant: GrantContext, binding: TokenBinding, now: i64, mut rng: serotype.core.Entropy) -> str needs { GrantStore } fails { StoreError, serotype.core.OAuthError } {
-    let token = rng.token()
+/// Issues an access token. The store knows it whatever its format, so introspection, revocation and
+/// UserInfo treat a JWT like a handle.
+priv fn issue_access_token(server: Server, client: RegisteredClient, grant: GrantContext, binding: TokenBinding, now: i64, mut rng: serotype.core.Entropy) -> str needs { GrantStore } fails { StoreError, serotype.core.OAuthError, serotype.core.OidcError } {
+    let config = server.config
+    let token = match config.access_token_format {
+        .Opaque => rng.token()
+        .Jwt => jwt_access_token(server, client, grant, binding, now, rng.token())?
+    }
     let saved = GrantStore.save_access(handle_key(token), AccessRecord { grant: grant.clone(), binding: binding.clone(), issued_at: now, expires_at: after(now, config.access_token_ttl_secs) })?
     if !saved { fail bad_grant("the grant was revoked") }
     token
+}
+
+/// The JWT form (RFC 9068), signed with one of the provider's own keys: a resource server has no client's
+/// secret.
+priv fn jwt_access_token(server: Server, client: RegisteredClient, grant: GrantContext, binding: TokenBinding, now: i64, jti: str) -> str fails { serotype.core.OidcError } {
+    let c = server.config
+    // Without a user the client is the subject (RFC 9068 §2.2).
+    let subject = if grant.sub is .Some(user) { client_subject(client, c, user)? } else { client.client_id.clone() }
+    let alg = default_alg(server)
+    serotype.core.JwtAccessToken {
+        issuer: c.issuer.clone(), subject, audience: if c.access_token_audiences.is_empty() { [c.issuer.clone()] } else { c.access_token_audiences.clone() }, client_id: client.client_id.clone(),
+        scope: if grant.scopes.is_empty() { .None } else { .Some(std.text.join(grant.scopes, " ")) }, jti: jti.clone(), issued_at: now, expires_at: after(now, c.access_token_ttl_secs),
+        jkt: binding.jkt.clone(), x5t_s256: binding.x5t_s256.clone(), auth_time: grant.auth_time, acr: grant.acr.clone(), amr: grant.amr.clone(),
+    }.sign(alg, server.keys.signing_key(alg)?)?
+}
+
+/// What this server signs with when nobody chose: RS256, which everyone has to support, or else its
+/// preferred key's.
+priv fn default_alg(server: Server) -> serotype.jose.JwsAlg {
+    let own = server.keys.signing_algs(server.config.security_profile)
+    if own.contains(.RS256) { .RS256 } else { own[0] }
 }
 
 priv fn issue_refresh_token(grant: GrantContext, binding: TokenBinding, now: i64, expires_at: i64, mut rng: serotype.core.Entropy) -> str needs { GrantStore } fails { StoreError, serotype.core.OAuthError } {
@@ -111,9 +137,19 @@ priv fn response_encryption(alg: Option<str>, enc: Option<str>) -> Option<Respon
 
 /// Signs `claims` as a JWT with `alg`, and nests it in a JWE when `encryption` says so.
 priv fn protect(server: Server, client: RegisteredClient, claims: str, alg: serotype.jose.JwsAlg, encryption: Option<ResponseEncryption>, mut rng: serotype.core.Entropy) -> str fails { serotype.core.OidcError } {
-    let key = if alg.is_symmetric() { serotype.core.client_secret_key(client_secret(client)?)? } else { server.keys.signing_key(alg)? }
+    let key = response_key(server, client, alg)?
     let signed = serotype.jose.jwt_sign(serotype.jose.JwsHeader { alg, typ: .Some("JWT"), kid: key.kid.clone() }, claims, key) catch { e => fail jose_failure(e) }
-    let .Some(e) = encryption else { return signed }
+    nested(client, signed, encryption, mut rng)?
+}
+
+/// The key for `alg`: the client's secret for an HMAC, otherwise the provider's own.
+priv fn response_key(server: Server, client: RegisteredClient, alg: serotype.jose.JwsAlg) -> serotype.jose.Jwk fails { serotype.core.OidcError } {
+    if alg.is_symmetric() { serotype.core.client_secret_key(client_secret(client)?)? } else { server.keys.signing_key(alg)? }
+}
+
+/// A signed JWT inside a JWE for the client, or as it is.
+priv fn nested(client: RegisteredClient, signed: str, encryption: Option<ResponseEncryption>, mut rng: serotype.core.Entropy) -> str fails { serotype.core.OidcError } {
+    let .Some(e) = encryption else { return signed.clone() }
     let recipient = recipient_key(client, e)?
     serotype.jose.jwt_encrypt(serotype.jose.JweHeader { alg: e.alg, enc: e.enc, kid: recipient.kid.clone() }, signed, recipient, rng.bytes()) catch { x => fail jose_failure(x) }
 }

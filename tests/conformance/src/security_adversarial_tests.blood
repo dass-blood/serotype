@@ -10,7 +10,7 @@ priv fn b64(bytes: [u8]) -> str { serotype.jose.base64url_encode(bytes) }
 priv fn hand_made(header: str, payload: str, signature: [u8]) -> str { "${b64(std.bytes.of_str(header))}.${b64(std.bytes.of_str(payload))}.${b64(signature)}" }
 
 /// The same with an HMAC over it under any bytes at all.
-priv fn maced(header: str, payload: str, secret: [u8]) -> str fails { serotype.jose.JoseError } {
+priv fn maced(header: str, payload: str, secret: [u8]) -> str fails { serotype.jose.Error } {
     let input = "${b64(std.bytes.of_str(header))}.${b64(std.bytes.of_str(payload))}"
     "$input.${b64(serotype.jose.hmac_sign(.Sha256, secret, input)?)}"
 }
@@ -21,7 +21,7 @@ priv fn lenient() -> serotype.jose.JwsPolicy { serotype.jose.JwsPolicy { allowed
 priv fn passes(token: str, key: serotype.jose.Jwk, policy: serotype.jose.JwsPolicy) -> bool { (try { serotype.jose.jws_verify_compact(token, key, policy)? }) is .Ok(_) }
 
 /// A client that authenticates with a key, and the form it would send for a token.
-priv fn keyed_pair(key: serotype.jose.Jwk) -> Pair needs { serotype.op.Ports } fails { serotype.op.StoreError, serotype.jose.JoseError, serotype.core.OidcError, serotype.core.OAuthError, serotype.rp.RpError } {
+priv fn keyed_pair(key: serotype.jose.Jwk) -> Pair needs { serotype.op.Ports } fails { serotype.op.StoreError, serotype.jose.Error, serotype.core.OidcError, serotype.core.OAuthError, serotype.rp.Error } {
     let metadata = with_client_keys(client_metadata(), [key.clone()])?
     metadata.token_endpoint_auth_method = .Some("private_key_jwt")
     pair(op_config(), metadata)?
@@ -197,12 +197,12 @@ test "attack: weak RSA keys, by every door" {
     }
 }
 
-priv fn rsa_modulus() -> Vec<u8> fails { serotype.jose.JoseError } {
+priv fn rsa_modulus() -> Vec<u8> fails { serotype.jose.Error } {
     serotype.jose.base64url_decode(std.bytes.of_str(text(serotype.jose.json_object(std.bytes.of_str(rsa_key()?.to_public_json()?))?, "n")))?
 }
 
 /// `token` with one bit of part `i` turned over, `at` bytes into it.
-priv fn flipped(token: str, i: u64, at: u64) -> str fails { serotype.jose.JoseError } {
+priv fn flipped(token: str, i: u64, at: u64) -> str fails { serotype.jose.Error } {
     let parts = token.split(".").map { p => p.clone() }
     let bytes = serotype.jose.base64url_decode(std.bytes.of_str(parts[i]))?
     bytes[at % bytes.len()] = bytes[at % bytes.len()] ^ 1
@@ -221,7 +221,7 @@ priv fn sealed_verdict(token: str, key: serotype.jose.Jwk) -> str {
 }
 
 test "attack: encrypted tokens changed anywhere fail in one way" {
-    let failed = serotype.jose.JoseError.DecryptionFailed.message()
+    let failed = serotype.jose.Error.DecryptionFailed.message()
     let plain = std.bytes.of_str("a secret that takes more than two blocks of AES")
     for enc in serotype.jose.JWE_ENCS {
         let oct = serotype.jose.Jwk.from_oct(Vec.filled<u8>(enc.key_len(), 7))?
@@ -251,7 +251,7 @@ test "attack: the MAC is checked before the padding" {
     let key = serotype.jose.Jwk.from_oct(cek)?
     let token = serotype.jose.jwe_encrypt_compact(serotype.jose.JweHeader { alg: .Dir, enc: .A128CBC_HS256 }, Vec.filled<u8>(40, 0x41), key, seed(1))?
     let parts = token.split(".").map { p => p.clone() }
-    let failed = serotype.jose.JoseError.DecryptionFailed.message()
+    let failed = serotype.jose.Error.DecryptionFailed.message()
     let cut = parts.clone()
     let text_bytes = serotype.jose.base64url_decode(std.bytes.of_str(parts[3]))?
     cut[3] = b64(text_bytes.view_of()[..32])
@@ -271,7 +271,7 @@ test "attack: compression in an encrypted token" {
     provide { serotype.op.Ports.Memory(new_state()) } {
         let key = serotype.jose.Jwk.from_oct(Vec.filled<u8>(32, 7))?
         let bomb = serotype.jose.jwe_encrypt_compact(serotype.jose.JweHeader { alg: .Dir, enc: .A256GCM, zip: .Some("DEF") }, Vec.filled<u8>(500_000, 0), key, seed(1))?
-        assert bomb.len() < 5000 && sealed_verdict(bomb, key) == serotype.jose.JoseError.CompressionNotAllowed.message()
+        assert bomb.len() < 5000 && sealed_verdict(bomb, key) == serotype.jose.Error.CompressionNotAllowed.message()
         // The same from a client that knows the provider's encryption key.
         let signer = ec_key(20)?
         let p = pair(op_config(), with_client_keys(client_metadata(), [signer.clone()])?)?

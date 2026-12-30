@@ -7,17 +7,32 @@ pub struct Setup {
     pub base: str
     /// `base` with a path below it.
     pub issuer: str
+    /// Whether that is this machine. Only then may anything go over plain `http` or to a loopback address.
+    pub loopback: bool
     pub cost: serotype.op.PasswordCost = serotype.op.PasswordCost {}
+    pub fapi2: bool = false
+    /// Anybody may register a client (RFC 7591).
+    pub registration: bool = false
+    pub session_management: bool = false
+    /// Signs `RS256` and `PS256`. Without one there is `ES256` and `EdDSA`.
+    pub rsa_key: Option<serotype.jose.Jwk> = .None
+    pub test_clients: Vec<TestClient> = []
 }
 
 /// The settings for a server that listens on `host` and `port`. An `issuer` of its own is for a demo
 /// behind a proxy; the application is then at the root of the same site.
 pub fn Setup.new(host: str, port: u16, issuer: Option<str>, cost: serotype.op.PasswordCost) -> Setup {
-    let local = "http://$host:$port"
-    let .Some(url) = issuer else { return Setup { base: local.clone(), issuer: "$local/op", cost } }
-    let from = (url.find("://") ?? 0) + 3
-    let end = if from < url.len() { from + (url[from..].find("/") ?? url.len() - from) } else { url.len() }
-    Setup { base: url[..end].clone(), issuer: url.clone(), cost }
+    let url = issuer.clone() ?? "http://$host:$port/op"
+    let from: u64 = 0
+    if (try { url.find("://")? }) is .Ok(at) { from = at + 3 }
+    let end = from + (url[from..].find("/") ?? url.len() - from)
+    Setup { base: url[..end].clone(), loopback: serotype.core.is_loopback_host(host_of(url[from..end])), issuer: url, cost }
+}
+
+/// An authority without its port. Credentials stay, so `127.0.0.1@evil.example` is no loopback host.
+priv fn host_of(authority: str) -> str {
+    if authority.starts_with("[") { return authority[..(authority.find("]") ?? authority.len() - 1) + 1].clone() }
+    authority[..authority.find(":") ?? authority.len()].clone()
 }
 
 /// Both halves of the demo, ready to serve.
@@ -31,48 +46,62 @@ pub fn Demo.release(move d: Demo) {
     (move rp).release()
 }
 
-priv fn key(kind: serotype.jose.KeyGen) -> serotype.jose.Jwk needs { std.sys.Random } fails { serotype.jose.JoseError, std.os.Errno } { serotype.jose.Jwk.generate(kind, std.sys.Random.bytes(32)?)?.with_thumbprint_kid() }
+priv fn key(kind: serotype.jose.KeyGen) -> serotype.jose.Jwk needs { std.sys.Random } fails { serotype.jose.Error, std.os.Errno } { serotype.jose.Jwk.generate(kind, std.sys.Random.bytes(32)?)?.with_thumbprint_kid() }
 
-/// The two users everybody can sign in as. Their passwords are printed when the demo starts.
+/// The two users everybody can sign in as. Their passwords are printed when the demo starts. They have
+/// every claim of the scopes `profile`, `email`, `address` and `phone`.
 pub fn users(cost: serotype.op.PasswordCost, map_key: std.crypto.SipKey) -> Vec<serotype.op.UserRecord> needs { std.sys.Random } fails { serotype.core.OidcError, std.os.Errno } {
     let out: Vec<serotype.op.UserRecord> = []
-    for (name, given, family) in [("alice", "Alice", "Mercer"), ("bob", "Bob", "Vance")] {
+    for (name, given, family, street, phone) in [("alice", "Alice", "Mercer", "1 Harbour Street", "+1 (555) 010-0001"), ("bob", "Bob", "Vance", "2 Harbour Street", "+1 (555) 010-0002")] {
         let claims = serotype.core.StandardClaims.new("user-$name", map_key)
         claims.name = .Some("$given $family")
         claims.given_name = .Some(given.clone())
         claims.family_name = .Some(family.clone())
+        claims.middle_name = .Some("Quinn")
+        claims.nickname = .Some(given.clone())
         claims.preferred_username = .Some(name.clone())
+        claims.profile = .Some("https://serotype.example/$name")
+        claims.picture = .Some("https://serotype.example/$name.png")
+        claims.website = .Some("https://$name.example/")
+        claims.gender = .Some("unspecified")
+        claims.birthdate = .Some("1990-01-01")
+        claims.zoneinfo = .Some("Europe/Paris")
+        claims.locale = .Some("en-US")
+        claims.updated_at = .Some(1_767_225_600)
         claims.email = .Some("$name@serotype.example")
         claims.email_verified = .Some(true)
+        claims.phone_number = .Some(phone.clone())
+        claims.phone_number_verified = .Some(true)
+        claims.address = .Some(serotype.core.AddressClaim {
+            formatted: .Some("$street\nSpringfield, EX 01001\nUS"), street_address: .Some(street.clone()), locality: .Some("Springfield"), r#region: .Some("EX"), postal_code: .Some("01001"), country: .Some("US"),
+        })
         let password = serotype.op.PasswordVerifier.new(std.Redacted.new("$name-pass"), std.sys.Random.bytes(16)?, cost)?
         out.push(serotype.op.UserRecord { sub: "user-$name", username: name.clone(), password: .Some(password), claims })
     }
     out
 }
 
-/// Builds the provider, registers three clients with it, and returns it with the application that uses
-/// two of them. The third, `demo-device`, is for a terminal: see the front page.
-pub fn build(setup: Setup) -> Demo needs { serotype.op.ClientStore, std.sys.Random } fails { serotype.op.StoreError, serotype.core.OAuthError, serotype.core.OidcError, serotype.jose.JoseError, serotype.rp.RpError, std.os.Errno } {
+/// Builds the provider, registers the clients with it, and returns it with the application that uses two
+/// of them. `demo-device` is for a terminal: see the front page. FAPI 2.0 has room only for the client
+/// that signs its assertions, so there the application has that one alone.
+pub fn build(setup: Setup) -> Demo needs { serotype.op.ClientStore, std.sys.Random } fails { serotype.op.StoreError, serotype.core.OAuthError, serotype.core.OidcError, serotype.jose.Error, serotype.rp.Error, std.os.Errno } {
     let map_key = std.crypto.SipKey.random()?
     let config = serotype.op.Config.new(setup.issuer, std.Redacted.new(std.sys.Random.bytes(32)?), map_key)
-    config.allow_insecure_loopback = true
+    config.allow_insecure_loopback = setup.loopback
+    config.allow_dynamic_registration = setup.registration
+    config.enable_session_management = setup.session_management
     config.require_dpop_nonce = true
     config.acr_values_supported = ["urn:serotype:password"]
-    let keys = serotype.op.KeyRing.new([key(.P256)?, key(.Ed25519)?], [], [key(.P256)?])?
-    let server = serotype.op.Server.new(config, keys)?
+    if setup.fapi2 { config.security_profile = .Fapi2 }
+    let signing: Vec<serotype.jose.Jwk> = [key(.P256)?, key(.Ed25519)?]
+    if setup.rsa_key is .Some(rsa) { signing.push(rsa.clone()) }
+    let server = serotype.op.Server.new(config, serotype.op.KeyRing.new(signing, [], [key(.P256)?])?)?
 
     let callback = "${setup.base}/rp/callback"
     let shared = serotype.core.ClientMetadata {
         redirect_uris: [callback.clone()], grant_types: ["authorization_code", "refresh_token"], response_types: ["code"], scope: .Some("openid profile email"),
         post_logout_redirect_uris: ["${setup.base}/rp/logged-out"], backchannel_logout_uri: .Some("${setup.base}/rp/backchannel-logout"), backchannel_logout_session_required: .Some(true),
     }
-    let plain = shared.clone()
-    plain.client_name = .Some("Serotype demo")
-    plain.token_endpoint_auth_method = .Some("client_secret_basic")
-    plain.id_token_signed_response_alg = .Some("ES256")
-    let secret = std.Redacted.new(serotype.jose.base64url_encode(std.sys.Random.bytes(32)?))
-    serotype.op.ClientStore.save_client(serotype.op.RegisteredClient.new(server, "demo-rp", .Some(secret.clone()), plain)?)?
-
     let assertion_key = key(.Ed25519)?
     let strict = shared.clone()
     strict.client_name = .Some("Serotype demo with DPoP")
@@ -83,29 +112,46 @@ pub fn build(setup: Setup) -> Demo needs { serotype.op.ClientStore, std.sys.Rand
     strict.id_token_signed_response_alg = .Some("EdDSA")
     serotype.op.ClientStore.save_client(serotype.op.RegisteredClient.new(server, "demo-rp-dpop", .None, strict)?)?
 
-    let device = serotype.core.ClientMetadata {
-        client_name: .Some("Serotype demo device"), grant_types: [serotype.core.GrantType.DeviceCode.name(), "refresh_token"], token_endpoint_auth_method: .Some("none"),
-        id_token_signed_response_alg: .Some("ES256"), scope: .Some("openid profile email"),
-    }
-    serotype.op.ClientStore.save_client(serotype.op.RegisteredClient.new(server, "demo-device", .None, device)?)?
-
-    let with_code = serotype.rp.Config.new("demo-rp", callback, map_key)
-    with_code.client_secret = .Some(secret)
-    with_code.allow_insecure_loopback = true
-    with_code.allowed_id_token_algs = [.ES256]
-    with_code.default_scopes = ["openid", "profile", "email"]
     let with_dpop = serotype.rp.Config.new("demo-rp-dpop", callback, map_key)
     with_dpop.auth_method = .PrivateKeyJwt
     with_dpop.client_signing_key = .Some(assertion_key)
     with_dpop.dpop_key = .Some(key(.P256)?)
     with_dpop.use_par = true
-    with_dpop.allow_insecure_loopback = true
+    with_dpop.allow_insecure_loopback = setup.loopback
     with_dpop.allowed_id_token_algs = [.EdDSA]
     with_dpop.default_scopes = ["openid", "profile", "email"]
-    with_code.validate()?
+    if setup.fapi2 { with_dpop.security_profile = .Fapi2 }
     with_dpop.validate()?
 
-    let options = serotype.web.OpOptions { password_cost: setup.cost, password_acr: .Some("urn:serotype:password"), cookie_prefix: "demo-op" }
+    let with_code = with_dpop.clone()
+    if !setup.fapi2 {
+        let plain = shared.clone()
+        plain.client_name = .Some("Serotype demo")
+        plain.token_endpoint_auth_method = .Some("client_secret_basic")
+        plain.id_token_signed_response_alg = .Some("ES256")
+        // For the hybrid flow: its ID Token comes through the browser.
+        plain.grant_types.push("implicit")
+        plain.response_types.push("code id_token")
+        let secret = std.Redacted.new(serotype.jose.base64url_encode(std.sys.Random.bytes(32)?))
+        serotype.op.ClientStore.save_client(serotype.op.RegisteredClient.new(server, "demo-rp", .Some(secret.clone()), plain)?)?
+
+        let device = serotype.core.ClientMetadata {
+            client_name: .Some("Serotype demo device"), grant_types: [serotype.core.GrantType.DeviceCode.name(), "refresh_token"], token_endpoint_auth_method: .Some("none"),
+            id_token_signed_response_alg: .Some("ES256"), scope: .Some("openid profile email"),
+        }
+        serotype.op.ClientStore.save_client(serotype.op.RegisteredClient.new(server, "demo-device", .None, device)?)?
+
+        with_code = serotype.rp.Config.new("demo-rp", callback, map_key)
+        with_code.client_secret = .Some(secret)
+        with_code.allow_insecure_loopback = setup.loopback
+        with_code.allowed_id_token_algs = [.ES256]
+        with_code.default_scopes = ["openid", "profile", "email"]
+        with_code.validate()?
+    }
+    for c in setup.test_clients { register_test_client(server, c)? }
+
+    // Documents of clients nobody knows are fetched through `GuardedLookup`: see `main`.
+    let options = serotype.web.OpOptions { password_cost: setup.cost, password_acr: .Some("urn:serotype:password"), cookie_prefix: "demo-op", fetch_documents: setup.registration }
     let (op_secret, rp_secret) = (std.Redacted.new(std.sys.Random.bytes(32)?), std.Redacted.new(std.sys.Random.bytes(32)?))
-    Demo { op: serotype.web.OpApp.new(server, options, op_secret), rp: RpApp.new(setup.base, setup.issuer, with_code, with_dpop, rp_secret) }
+    Demo { op: serotype.web.OpApp.new(server, options, op_secret), rp: RpApp.new(setup.base, setup.issuer, setup.fapi2, with_code, with_dpop, rp_secret) }
 }

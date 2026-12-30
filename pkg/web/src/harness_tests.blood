@@ -27,9 +27,9 @@ priv fn new_state() -> std.sync.Shared<std.sync.Mutex<serotype.op.MemoryState>> 
     (move s).shared()
 }
 
-priv fn signing_key(n: u64) -> serotype.jose.Jwk fails { serotype.jose.JoseError } { serotype.jose.Jwk.generate(.P256, seed(1000 + n))?.with_thumbprint_kid() }
+priv fn signing_key(n: u64) -> serotype.jose.Jwk fails { serotype.jose.Error } { serotype.jose.Jwk.generate(.P256, seed(1000 + n))?.with_thumbprint_kid() }
 
-priv fn op_app(issuer: str, options: OpOptions) -> OpApp fails { serotype.jose.JoseError, serotype.core.OidcError } {
+priv fn op_app(issuer: str, options: OpOptions) -> OpApp fails { serotype.jose.Error, serotype.core.OidcError } {
     let config = serotype.op.Config.new(issuer, std.Redacted.new(Vec.filled<u8>(32, 5)), map_key())
     config.allow_insecure_loopback = true
     config.allow_dynamic_registration = true
@@ -102,10 +102,15 @@ priv fn attribute(html: str, name: str) -> str {
     value.replace("&quot;", "\"").replace("&#39;", "'").replace("&#x27;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
 }
 
-/// Every layer a test over a socket needs. The client may use plain `http` and this machine.
-priv bundle Wire = { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.Log.Null }
+/// `GuardedLookup(true)` under a name: a layer around an inlined block cannot take a literal.
+priv layer LocalLookup: http.HostLookup needs { std.sys.Dns } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } { provide { GuardedLookup(true) } { http.HostLookup.resolve(host)? } }
+}
 
-priv const LOCAL: http.ClientFetchConfig = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+/// Every layer a test over a socket needs. The client may use plain `http` and this machine.
+priv bundle Wire = { std.sys.Host, std.tasks.PoolTasks, LocalLookup, std.Log.Null }
+
+priv const LOCAL: http.ClientFetchConfig = guarded_policy(true)
 
 /// Closes a server nobody has picked up.
 priv fn close_door(move door: std.sync.Channel<http.BoundServer>) needs { std.sys.Net } {
@@ -120,9 +125,10 @@ priv fn serve_all(door: std.sync.Channel<http.BoundServer>, app: OpApp) -> bool 
     ended.is_some()
 }
 
-/// Serves the provider at `mount` on a free port while `body` runs.
+/// Serves the provider at `mount` on a free port while `body` runs. `change` has the last word on its
+/// configuration.
 @inline
-priv fn serving(mount: str, options: OpOptions, body: |OpApp| -> () fails E) needs { serotype.op.Ports, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log, http.Client } fails { std.sys.IoError, http.RouteConflict, serotype.jose.JoseError, serotype.core.OidcError, E } {
+priv fn serving(mount: str, options: OpOptions, change: |mut serotype.op.Config| -> (), body: |OpApp| -> () fails E) needs { serotype.op.Ports, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log, http.Client } fails { std.sys.IoError, http.RouteConflict, serotype.jose.Error, serotype.core.OidcError, E } {
     let (srv, handle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 500 })?
     defer handle.release()
     let port = srv.port()
@@ -133,6 +139,7 @@ priv fn serving(mount: str, options: OpOptions, body: |OpApp| -> () fails E) nee
         .Err(.Full { item } | .Closed { item }) => (move item).close()
     }
     let app = op_app("http://127.0.0.1:$port$mount", options)?
+    change(mut app.server.config)
     defer app.release()
     scope {
         let server = fork {

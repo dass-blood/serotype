@@ -60,16 +60,20 @@ From here on the code is the same as [for any sign-in](../relying-party/). `star
 | Client authentication | seven methods | `private_key_jwt`, mutual TLS |
 | Audience of an assertion | issuer or endpoint | issuer |
 | Access tokens | bearer | bound to a key or certificate |
+| Refresh tokens | replaced at every use | kept, if bound to a key |
 | Algorithms | the client's choice | PS256, ES256, EdDSA |
 
 Discovery shows only what is left.
 
+## Refresh tokens
+
+The profile wants a provider to leave the refresh tokens of such clients alone, because a response that gets lost would cost the user a new sign-in. So `refresh_token_rotation` is `.PublicOrUnboundOnly` here, and `Server.new` refuses `.Always`. The token response then has no new refresh token; the client keeps the one it has.
+
 ## Nonces
 
-With `require_dpop_nonce`, the first proof of a client is refused with a nonce to use. `serotype.web` tries again by itself. With `serotype.rp` alone you get `RpError.UseDpopNonce(nonce)`; build the request once more with it.
+With `require_dpop_nonce`, the first proof of a client is refused with a nonce to use. `serotype.web` tries again by itself. With `serotype.rp` alone you get `serotype.rp.Error.UseDpopNonce(nonce)`; build the request once more with it.
 
 ## Where it differs from the profile
 
-- **Refresh tokens rotate.** The profile advises providers not to do that here, because a response that gets lost costs the user a new sign-in. There is no option for it yet.
-- **Mutual TLS needs a proxy** in front of the provider, and a client with an HTTP client of its own. DPoP needs neither.
+- **Mutual TLS needs [a proxy](../../reference/security/#client-certificates-from-a-proxy)** in front of the provider, and a client with an HTTP client of its own. DPoP needs neither.
 - **It has not been certified.** The [conformance tests](../../reference/conformance/) for FAPI 2.0 are this project's own.

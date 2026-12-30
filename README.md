@@ -41,10 +41,10 @@ Package {
     name: "signin"
     entry: "signin.main"
     deps: [
-        Dep { name: "serotype.jose", source: .Git { url: "https://github.com/dass-blood/serotype.git", tag: "v0.1.0", path: "pkg/jose" }, caps: [.Fs, .Random] }
-        Dep { name: "serotype.core", source: .Git { url: "https://github.com/dass-blood/serotype.git", tag: "v0.1.0", path: "pkg/core" }, caps: [.Fs, .Random] }
-        Dep { name: "serotype.rp", source: .Git { url: "https://github.com/dass-blood/serotype.git", tag: "v0.1.0", path: "pkg/rp" }, caps: [.Fs, .Random] }
-        Dep { name: "serotype.op", source: .Git { url: "https://github.com/dass-blood/serotype.git", tag: "v0.1.0", path: "pkg/op" }, caps: [.Fs, .Random] }
+        Dep { name: "serotype.jose", source: .Git { url: "https://github.com/dass-blood/serotype.git", tag: "v0.2.0", path: "pkg/jose" }, caps: [.Fs, .Random] }
+        Dep { name: "serotype.core", source: .Git { url: "https://github.com/dass-blood/serotype.git", tag: "v0.2.0", path: "pkg/core" }, caps: [.Fs, .Random] }
+        Dep { name: "serotype.rp", source: .Git { url: "https://github.com/dass-blood/serotype.git", tag: "v0.2.0", path: "pkg/rp" }, caps: [.Fs, .Random] }
+        Dep { name: "serotype.op", source: .Git { url: "https://github.com/dass-blood/serotype.git", tag: "v0.2.0", path: "pkg/op" }, caps: [.Fs, .Random] }
     ]
     grants: [
         Grant { via: ["serotype.jose", "tls"], caps: [.Fs] }
@@ -59,7 +59,7 @@ Then run `blood pkg lock`. List every package whose names you write, and keep th
 With `serotype.web`, which makes the calls for you. Here `login` holds the configuration, the provider's metadata and a cache of its keys. Send the browser to the URL and keep the transaction in its session:
 
 ```blood
-priv fn begin(login: Login) -> (str, serotype.rp.AuthTransaction) needs { std.sys.Clock, std.sys.Random, http.Client } fails { serotype.rp.RpError, http.ClientError, std.os.Errno } {
+priv fn begin(login: Login) -> (str, serotype.rp.AuthTransaction) needs { std.sys.Clock, std.sys.Random, http.Client } fails { serotype.rp.Error, http.ClientError, std.os.Errno } {
     let options = serotype.rp.AuthStartOptions {}
     let (url, tx) = serotype.web.start_authorization(login.config, login.meta, options, serotype.web.now_secs(), std.sys.Random.bytes(32)?)?
     (url, tx)
@@ -70,7 +70,7 @@ When the browser comes back, check the response, redeem the code and ask who it 
 
 ```blood
 /// `req` is the browser's request to the redirect URI, `tx` what `begin` stored for this browser.
-priv fn finish(mut login: Login, tx: serotype.rp.AuthTransaction, req: serotype.core.HttpRequest) -> (serotype.rp.TokenExchangeResult, serotype.core.StandardClaims) needs { std.sys.Clock, std.sys.Random, http.Client } fails { serotype.rp.RpError, http.ClientError, std.os.Errno } {
+priv fn finish(mut login: Login, tx: serotype.rp.AuthTransaction, req: serotype.core.HttpRequest) -> (serotype.rp.TokenExchangeResult, serotype.core.StandardClaims) needs { std.sys.Clock, std.sys.Random, http.Client } fails { serotype.rp.Error, http.ClientError, std.os.Errno } {
     let now = serotype.web.now_secs()
     let front = serotype.web.accept_callback(login.config, login.meta, mut login.cache, tx, .Request(req.clone()), now)?
     let tokens = serotype.web.exchange_code(login.config, login.meta, mut login.cache, tx, front.code ?? "", .None, now, std.sys.Random.bytes(32)?)?
@@ -123,16 +123,21 @@ blood pkg fetch
 blood run serotype.demo.main
 ```
 
-Open <http://127.0.0.1:8080/> and sign in as `alice` with `alice-pass`, or `bob` with `bob-pass`. One process serves the provider under `/op` and an application that signs in with it over real HTTP. The application shows the tokens it got and can refresh, introspect and log out, front and back channel. A second client does the same with PAR, `private_key_jwt` and DPoP.
+Open <http://127.0.0.1:8080/> and sign in as `alice` with `alice-pass`, or `bob` with `bob-pass`. One process serves the provider under `/op` and an application that signs in with it over real HTTP. The application shows the tokens it got and can refresh, introspect and log out, front and back channel. It can also use form post or the hybrid flow, and a second client does the same with PAR, `private_key_jwt` and DPoP.
 
 | Option | Default | |
 |---|---|---|
 | `--host ADDR` | `127.0.0.1` | IPv4 address to listen on |
 | `--port PORT` | `8080` | `0` picks a free one |
 | `--port-file FILE` | | writes the port here once the server listens |
-| `--issuer URL` | `http://HOST:PORT/op` | the provider's URL; it must have a path |
+| `--issuer URL`, `--public-url URL` | `http://HOST:PORT/op` | the provider's URL, as a proxy in front serves it; it must have a path |
+| `--rsa-key FILE` | a published key, on loopback only | PEM key for RS256 and PS256 |
+| `--fapi2` | off | enforces the FAPI 2.0 Security Profile |
+| `--allow-registration` | off | lets anybody register clients |
+| `--session-management` | off | offers `check_session_iframe` |
+| `--client1-redirect URL`, `--client2-redirect URL` | | registers a client for the OpenID Foundation's suite |
 
-Options go after `--`: `blood run serotype.demo.main -- --port 9000`. The [releases](https://github.com/dass-blood/serotype/releases) have built binaries of it. Its passwords are public and its state is gone when it stops.
+Options go after `--`: `blood run serotype.demo.main -- --port 9000`. `--help` lists all of them, and the [demo guide](https://dass-blood.github.io/serotype/guides/demo-server/#run-the-foundations-suite-against-it) shows how to point the Foundation's conformance suite at it. The [releases](https://github.com/dass-blood/serotype/releases) have built binaries of it. Its passwords are public and its state is gone when it stops.
 
 ## Specifications and flows
 
@@ -149,14 +154,15 @@ Options go after `--`: `blood run serotype.demo.main -- --port 9000`. The [relea
 | DPoP, RFC 9449 | yes | yes | with server nonces and `dpop_jkt` |
 | Mutual TLS, RFC 8705 | limited | limited | see Status |
 | Issuer identification, RFC 9207 | yes | yes | |
-| Introspection, RFC 7662 | yes | yes | |
+| Introspection, RFC 7662 and RFC 9701 | yes | yes | JSON, or a signed response |
+| JWT access tokens, RFC 9068 | as a resource server | yes | off by default |
 | Revocation, RFC 7009 | yes | yes | |
 | Device Authorization, RFC 8628 | yes | yes | |
 | CIBA Core 1.0 | yes | yes | poll, ping and push |
 | RP-Initiated, Front-Channel and Back-Channel Logout 1.0 | yes | yes | |
-| Session Management 1.0 | | | `session_state` is computed and checked by functions in `core`; the provider does not send it or serve `check_session_iframe` |
+| Session Management 1.0 | limited | yes | off by default; the client gets `session_state`, and the page that polls is yours |
 | JOSE, RFC 7515 to 7519, 7638, 8037, 8725, 3394 | yes | yes | compact serialization |
-| FAPI 2.0 Security Profile | yes | yes | see Status on refresh tokens |
+| FAPI 2.0 Security Profile | yes | yes | |
 
 `serotype.core` knows all seven response types. The provider offers six of them: `code`, `id_token`, `id_token token`, `code id_token`, `code token` and `code id_token token`. It refuses a bare `token`, which is OAuth without OpenID Connect and returns nothing that says who the user is.
 
@@ -164,20 +170,20 @@ Options go after `--`: `blood run serotype.demo.main -- --port 9000`. The [relea
 
 ## Status
 
-v0.1, built against Blood 0.0.26. Expect to need a matching version of serotype when you upgrade Blood.
+v0.2, built against Blood 0.0.26. Expect to need a matching version of serotype when you upgrade Blood.
 
 What to know before you rely on it:
 
-- **Nobody has audited it.** Blood says of `std.crypto` and `tls` that they are early, unaudited and not for production. `serotype.jose` adds code of its own where Blood has none: RSA with a private key, AES-CBC, AES key wrap and reading PEM.
+- **Nobody has audited it.** Blood says of `std.crypto` and `tls` that they are early, unaudited and not for production. `serotype.jose` adds code of its own where Blood has none: RSA with a private key, AES-CBC, AES key wrap and reading PEM. RSA is blinded, but nobody has measured what it leaks.
 - **It is not certified.** `tests/conformance` follows the OpenID Foundation's plans for Basic, Implicit, Hybrid, Form Post, Config, Dynamic, logout and FAPI 2.0. They were written here from the published plans. The Foundation's own suite has not been run.
 - **No RSA key generation.** `Jwk.generate` makes P-256, P-384, Ed25519, X25519 and symmetric keys. Make RSA keys elsewhere and load them with `Jwk.from_pem`.
-- **Mutual TLS needs help on both sides.** Blood's `http.Client` cannot present a client certificate, so a client has to bring its own HTTP client. Blood's TLS server does not ask for one, so the provider has to be behind a proxy that ends TLS and passes the certificate on.
-- **Refresh tokens always rotate.** The FAPI 2.0 Security Profile advises against that, and there is no option to turn it off.
-- **Access tokens are opaque.** Resource servers introspect them. There are no JWT access tokens (RFC 9068).
+- **Mutual TLS needs help on both sides.** Blood's `http.Client` cannot present a client certificate, so a client has to bring its own HTTP client. Blood's TLS server does not ask for one, so the provider has to be behind a proxy that ends TLS and passes the certificate on in a header. That proxy must [remove the header from what clients send](docs/security.md#client-certificates-from-a-proxy).
+- **The provider connects to addresses its clients choose**, for back-channel logout and CIBA. Give it an `http.Client` that [refuses private addresses](docs/security.md#requests-the-provider-makes).
+- **0.2 renames things.** `JoseError` is now `serotype.jose.Error` and `RpError` is `serotype.rp.Error`. `SessionStore` has three new methods, so a storage layer of your own needs them: `update_session_auth`, `revoke_client_consents` and `prune_sessions`.
 
 [Security](docs/security.md) has the threat model. [SECURITY.md](SECURITY.md) says how to report a problem.
 
-393 tests cover the seven packages, among them 71 that run client and provider against each other through the plans above and 18 kinds of attack.
+484 tests cover the seven packages. 95 of them run client and provider against each other through the plans above, and 18 of those try an attack.
 
 ## For coding agents
 

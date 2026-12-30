@@ -200,7 +200,7 @@ pub fn OAuthError.to_params(e: OAuthError, state: Option<str>, iss: Option<str>)
 /// A local failure: a message that does not parse, or one that is not what this side required.
 @derive(Eq)
 pub enum OidcError {
-    Jose { error: serotype.jose.JoseError }
+    Jose { error: serotype.jose.Error }
     /// The other party answered with a protocol error.
     OAuth { error: OAuthError }
     Malformed { what: str }

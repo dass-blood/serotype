@@ -2,9 +2,18 @@
 /// would, although both run in one process.
 namespace serotype.demo
 
-/// Which of the two clients a sign-in goes through.
+/// How a sign-in goes. The first three are ways of the client `demo-rp`, the last is `demo-rp-dpop`.
 @derive(Copy, Eq)
-pub enum Flavor { Code, Dpop }
+pub enum Flavor {
+    /// The code comes back in the URL.
+    Code
+    /// The code comes back in a form the browser posts.
+    FormPost
+    /// `code id_token`: an ID Token comes with the code, in such a form too.
+    Hybrid
+    /// Pushed request, `private_key_jwt`, and tokens bound to a key.
+    Dpop
+}
 
 /// Somebody signed in here.
 pub struct SignedIn {
@@ -32,28 +41,36 @@ priv struct RpState {
     pub cache: serotype.rp.JwksCache
     pub seen: serotype.rp.JtiReplayCache
     pub started: std.SecureMap<str, Started>
+    /// By the hash of the cookie. The cookie itself is known to the browser alone.
     pub sessions: std.SecureMap<str, SignedIn>
+    /// Requests that are waiting for the provider.
+    pub waiting: u64
 }
 
 priv const MAX_ENTRIES: u64 = 10_000
-priv const COOKIE: str = "demo-rp"
+
+/// How many requests may wait for the provider at once. Each holds a worker, and the provider needs
+/// workers to answer: if every one of them waited, none would ever be done.
+priv const MAX_WAITING: u64 = 8
 
 pub struct RpApp {
     pub base: str
     pub issuer: str
+    /// The provider accepts `demo-rp-dpop` alone.
+    pub fapi2: bool
     pub code: serotype.rp.Config
     pub dpop: serotype.rp.Config
     priv csrf_key: std.Redacted<Vec<u8>>
     priv state: std.sync.Shared<std.sync.Mutex<RpState>>
 }
 
-pub fn RpApp.new(base: str, issuer: str, code: serotype.rp.Config, dpop: serotype.rp.Config, csrf_key: std.Redacted<Vec<u8>>) -> RpApp {
+pub fn RpApp.new(base: str, issuer: str, fapi2: bool, code: serotype.rp.Config, dpop: serotype.rp.Config, csrf_key: std.Redacted<Vec<u8>>) -> RpApp {
     let key = code.map_key
-    let state = RpState { meta: .None, cache: serotype.rp.JwksCache.new(), seen: serotype.rp.JtiReplayCache.new(key, MAX_ENTRIES), started: std.SecureMap.with_key<str, Started>(key), sessions: std.SecureMap.with_key<str, SignedIn>(key) }
-    RpApp { base: base.clone(), issuer: issuer.clone(), code: code.clone(), dpop: dpop.clone(), csrf_key: csrf_key.clone(), state: std.sync.Shared.new_mutex(move state) }
+    let state = RpState { meta: .None, cache: serotype.rp.JwksCache.new(), seen: serotype.rp.JtiReplayCache.new(key, MAX_ENTRIES), started: std.SecureMap.with_key<str, Started>(key), sessions: std.SecureMap.with_key<str, SignedIn>(key), waiting: 0 }
+    RpApp { base: base.clone(), issuer: issuer.clone(), fapi2, code: code.clone(), dpop: dpop.clone(), csrf_key: csrf_key.clone(), state: std.sync.Shared.new_mutex(move state) }
 }
 
-pub fn RpApp.share(app: RpApp) -> RpApp { RpApp { base: app.base.clone(), issuer: app.issuer.clone(), code: app.code.clone(), dpop: app.dpop.clone(), csrf_key: app.csrf_key.clone(), state: app.state.share() } }
+pub fn RpApp.share(app: RpApp) -> RpApp { RpApp { base: app.base.clone(), issuer: app.issuer.clone(), fapi2: app.fapi2, code: app.code.clone(), dpop: app.dpop.clone(), csrf_key: app.csrf_key.clone(), state: app.state.share() } }
 
 pub fn RpApp.release(move app: RpApp) {
     let RpApp { state, .. } = move app
@@ -62,7 +79,7 @@ pub fn RpApp.release(move app: RpApp) {
 
 priv fn RpApp.config(app: RpApp, flavor: Flavor) -> serotype.rp.Config {
     match flavor {
-        .Code => app.code.clone()
+        .Code | .FormPost | .Hybrid => app.code.clone()
         .Dpop => app.dpop.clone()
     }
 }
@@ -72,11 +89,11 @@ priv fn RpApp.config(app: RpApp, flavor: Flavor) -> serotype.rp.Config {
 pub fn RpApp.add_routes(app: RpApp, mut b: http.RouterBuilder, first_id: u32) fails { http.RouteConflict } {
     let id = first_id
     b.add_with_plan(.Get, "/__health", id, .Discard)?
-    for path in ["/", "/rp/login", "/rp/login/dpop", "/rp/callback", "/rp/introspect", "/rp/logged-out"] {
+    for path in ["/", "/rp/login", "/rp/login/form-post", "/rp/login/hybrid", "/rp/login/dpop", "/rp/callback", "/rp/introspect", "/rp/logged-out"] {
         id += 1
-        b.add_with_plan(.Get, path, id, .Worker {})?
+        b.add_with_plan(.Get, path, id, .Worker { max_bytes: .Some(0) })?
     }
-    for path in ["/rp/refresh", "/rp/logout", "/rp/backchannel-logout"] {
+    for path in ["/rp/callback", "/rp/refresh", "/rp/logout", "/rp/backchannel-logout"] {
         id += 1
         b.add_with_plan(.Post, path, id, .Worker { max_bytes: .Some(65_536) })?
     }
@@ -88,7 +105,7 @@ priv struct Turn {
     path: str
     now: i64
     rng: serotype.core.Entropy
-    /// The value of the application's cookie: a sign-in belongs to it, and later the session.
+    /// The hash of the application's cookie: a sign-in belongs to it, and later the session.
     browser: Option<str>
     cookie: Option<str>
 }
@@ -96,12 +113,16 @@ priv struct Turn {
 priv fn new_turn(app: RpApp, req: http.Request, body: http.CompletedBody) -> Turn needs { std.sys.Clock, std.sys.Random } fails { serotype.core.OidcError, std.os.Errno } {
     let asked = serotype.web.core_request(req, body, app.base, .None)?
     let rng = serotype.core.Entropy.new(std.sys.Random.bytes(32)?)?
-    Turn { path: std.text.from_utf8_lossy(req.path().to_vec()), now: serotype.web.now_secs(), rng, browser: serotype.web.read_cookie(asked, COOKIE), req: asked, cookie: .None }
+    let browser: Option<str> = .None
+    if serotype.web.read_cookie(asked, cookie_name(app)) is .Some(raw) { browser = .Some(serotype.web.hash_session_cookie(raw)) }
+    Turn { path: std.text.from_utf8_lossy(req.path().to_vec()), now: serotype.web.now_secs(), rng, browser, req: asked, cookie: .None }
 }
 
 pub fn RpApp.handle(app: RpApp, req: http.Request, body: http.CompletedBody) -> http.Response needs { std.sys.Clock, std.sys.Random, std.Log, http.Client } {
     let made: Option<Turn> = try { new_turn(app, req, body)? }
     let .Some(turn) = made else { return problem_page(app, 400, "This request cannot be read") }
+    if !app.enter(turn) { return problem_page(app, 503, "Too many people are signing in at this moment").with_header("Retry-After", "1") }
+    defer app.leave(turn)
     let why = try {
         let out = app.route(mut turn)?
         return if turn.cookie is .Some(line) { out.with_added_header("Set-Cookie", line) } else { out }
@@ -114,11 +135,28 @@ pub fn RpApp.handle(app: RpApp, req: http.Request, body: http.CompletedBody) -> 
     problem_page(app, 400, why)
 }
 
-priv fn RpApp.route(app: RpApp, mut turn: Turn) -> http.Response needs { std.Log, http.Client } fails { serotype.rp.RpError, http.ClientError } {
+/// Whether the request asks the provider something before it is answered.
+priv fn Turn.waits(turn: Turn) -> bool { turn.path != "/" && turn.path != "/__health" && turn.path != "/rp/logged-out" }
+
+/// Takes one of the places for such requests. False when there is none.
+priv fn RpApp.enter(app: RpApp, turn: Turn) -> bool {
+    if !turn.waits() { return true }
+    app.state.with_mutex { mut s =>
+        if s.waiting >= MAX_WAITING { return false }
+        s.waiting += 1
+        true
+    }
+}
+
+priv fn RpApp.leave(app: RpApp, turn: Turn) { if turn.waits() { app.state.with_mutex { mut s => s.waiting -= 1 } } }
+
+priv fn RpApp.route(app: RpApp, mut turn: Turn) -> http.Response needs { std.Log, http.Client } fails { serotype.rp.Error, http.ClientError } {
     match turn.path {
         "/__health" => http.Response.text(200, "ok")
         "/" => front_page(app, turn)
         "/rp/login" => app.start(mut turn, .Code)?
+        "/rp/login/form-post" => app.start(mut turn, .FormPost)?
+        "/rp/login/hybrid" => app.start(mut turn, .Hybrid)?
         "/rp/login/dpop" => app.start(mut turn, .Dpop)?
         "/rp/callback" => app.finish(mut turn)?
         "/rp/refresh" => app.refresh(mut turn)?
@@ -132,10 +170,35 @@ priv fn RpApp.route(app: RpApp, mut turn: Turn) -> http.Response needs { std.Log
 
 priv fn RpApp.go(app: RpApp, url: str) -> http.Response { http.Response.empty(303).with_header("Location", url).with_header("Cache-Control", "no-store") }
 
-priv fn RpApp.set_cookie(app: RpApp, mut turn: Turn, value: str) { turn.cookie = serotype.web.set_cookie(COOKIE, value, serotype.web.CookieScope.new(app.base, ""), .None) }
+/// Over TLS a browser takes a `__Host-` cookie from this very host only.
+priv fn cookie_name(app: RpApp) -> str { if app.base.starts_with("https://") { "__Host-demo-rp" } else { "demo-rp" } }
+
+priv fn cookie_scope(app: RpApp) -> serotype.web.CookieScope { serotype.web.CookieScope.new(app.base, "") }
+
+/// Gives the browser a new name, which it alone will know, and returns what this side knows it by.
+priv fn RpApp.name_browser(app: RpApp, mut turn: Turn) -> str {
+    let raw = turn.rng.token()
+    turn.cookie = serotype.web.set_cookie(cookie_name(app), raw, cookie_scope(app), .None)
+    serotype.web.hash_session_cookie(raw)
+}
+
+/// Makes room for one more: first what has expired goes, then what ends soonest, which is the oldest.
+priv fn make_room<V>(mut table: std.SecureMap<str, V>, most: u64, now: i64, until: |V| -> i64) {
+    table.retain { _, x => until(x) > now }
+    while table.len() >= most {
+        let oldest: Option<str> = .None
+        let at: i64 = 0
+        table.for_each { k, x => if oldest.is_none() || until(x) < at {
+            oldest = .Some(k.clone())
+            at = until(x)
+        } }
+        let .Some(k) = oldest else { return }
+        let _ = table.remove(k)
+    }
+}
 
 /// The provider's metadata, asked for once.
-priv fn RpApp.meta(app: RpApp) -> serotype.core.ProviderMetadata needs { http.Client } fails { serotype.rp.RpError, http.ClientError } {
+priv fn RpApp.meta(app: RpApp) -> serotype.core.ProviderMetadata needs { http.Client } fails { serotype.rp.Error, http.ClientError } {
     let known = app.state.with_mutex { mut s => s.meta.clone() }
     if known is .Some(meta) { return meta.clone() }
     let meta = serotype.web.fetch_discovery(app.code, app.issuer)?
@@ -172,33 +235,30 @@ priv fn RpApp.meant(app: RpApp, turn: Turn, action: str) -> bool {
 
 // Signing in.
 
-priv fn RpApp.start(app: RpApp, mut turn: Turn, flavor: Flavor) -> http.Response needs { http.Client } fails { serotype.rp.RpError, http.ClientError } {
+priv fn RpApp.start(app: RpApp, mut turn: Turn, asked: Flavor) -> http.Response needs { http.Client } fails { serotype.rp.Error, http.ClientError } {
+    let flavor = if app.fapi2 { Flavor.Dpop } else { asked }
     let meta = app.meta()?
     let options = serotype.rp.AuthStartOptions {}
+    if flavor is .FormPost | .Hybrid { options.response_mode = .Some(.FormPost) }
+    if flavor is .Hybrid { options.response_type = .CodeIdToken }
     if (try { turn.req.query()? }) is .Ok(q) && q.get("prompt") == .Some("login") { options.prompt = [.Login] }
     let entropy = turn.rng.bytes()
     let (url, tx) = serotype.web.start_authorization(app.config(flavor), meta, options, turn.now, entropy)?
     let browser = match turn.browser {
         .Some(id) => id.clone()
-        .None => {
-            let id = turn.rng.token()
-            app.set_cookie(mut turn, id)
-            id
-        }
+        .None => app.name_browser(mut turn)
     }
     let now = turn.now
     app.state.with_mutex { mut s =>
-        s.started.retain { _, x => x.until > now }
-        s.sessions.retain { _, x => x.until > now }
-        // Nobody needs this many at once; whoever made them loses them.
-        if s.started.len() >= MAX_ENTRIES { s.started.clear() }
+        make_room(mut s.started, MAX_ENTRIES, now, |x| x.until)
         s.started.insert("$browser:${tx.state ?? ""}", Started { flavor, tx: tx.clone(), until: now + 600 })
     }
     app.go(url)
 }
 
-priv fn RpApp.finish(app: RpApp, mut turn: Turn) -> http.Response needs { http.Client } fails { serotype.rp.RpError, http.ClientError } {
-    let state = if (try { turn.req.query()? }) is .Ok(q) { q.get("state") ?? "" } else { "" }
+priv fn RpApp.finish(app: RpApp, mut turn: Turn) -> http.Response needs { http.Client } fails { serotype.rp.Error, http.ClientError } {
+    let sent = try { if turn.req.method is .Post { turn.req.form()? } else { turn.req.query()? } }
+    let state = if sent is .Ok(q) { q.get("state") ?? "" } else { "" }
     // Taken out: a response counts once. Another browser's is not found at all.
     let key = "${turn.browser ?? ""}:$state"
     let found = app.state.with_mutex { mut s => s.started.remove(key) }
@@ -207,10 +267,11 @@ priv fn RpApp.finish(app: RpApp, mut turn: Turn) -> http.Response needs { http.C
     let (config, meta, cache) = (app.config(started.flavor), app.meta()?, app.cache())
     let front = serotype.web.accept_callback(config, meta, mut cache, started.tx, .Request(turn.req.clone()), turn.now)?
     let (first, second, third) = (turn.rng.bytes(), turn.rng.bytes(), turn.rng.bytes())
-    let tokens = serotype.web.exchange_code(config, meta, mut cache, started.tx, front.code ?? "", .None, turn.now, first)?
-    app.keep_cache(cache)
+    let tokens = serotype.web.exchange_code(config, meta, mut cache, started.tx, front.code ?? "", if front.id_token is .Some(t) { .Some(t.sub.clone()) } else { .None }, turn.now, first)?
     let .Some(id_token) = tokens.id_token else { fail .NotAllowed("the provider sent no ID Token") }
     let claims = serotype.web.fetch_userinfo(config, meta, mut cache, tokens.access_token, id_token.sub, tokens.dpop_nonce, turn.now, second)?
+    // Any of these three may have fetched new keys.
+    app.keep_cache(cache)
     let bound_to = bound_key(serotype.web.introspect_token(config, meta, serotype.core.TokenReference { token: tokens.access_token.clone() }, turn.now, third)?)
     let ours = config.dpop_key is .Some(k) && bound_to == .Some(k.thumbprint_sha256())
     let signed_in = SignedIn {
@@ -218,14 +279,13 @@ priv fn RpApp.finish(app: RpApp, mut turn: Turn) -> http.Response needs { http.C
         scope: tokens.scope.clone(), claims, bound_to, bound_to_us: ours, until: turn.now + 28_800,
     }
     // A new name for the browser, so that one planted before the sign-in is worth nothing after it.
-    let id = turn.rng.token()
-    let old = turn.browser.clone() ?? ""
+    let id = app.name_browser(mut turn)
+    let (old, now) = (turn.browser.clone() ?? "", turn.now)
     app.state.with_mutex { mut s =>
         let _ = s.sessions.remove(old)
-        if s.sessions.len() >= MAX_ENTRIES { s.sessions.clear() }
+        make_room(mut s.sessions, MAX_ENTRIES, now, |x| x.until)
         s.sessions.insert(id.clone(), signed_in.clone())
     }
-    app.set_cookie(mut turn, id)
     app.go("${app.base}/")
 }
 
@@ -238,7 +298,7 @@ priv fn bound_key(token: serotype.core.IntrospectionResponse) -> Option<str> {
 
 // With the session.
 
-priv fn RpApp.refresh(app: RpApp, mut turn: Turn) -> http.Response needs { http.Client } fails { serotype.rp.RpError, http.ClientError } {
+priv fn RpApp.refresh(app: RpApp, mut turn: Turn) -> http.Response needs { http.Client } fails { serotype.rp.Error, http.ClientError } {
     if !app.meant(turn, "refresh") { return forbidden_page(app) }
     let id = turn.browser ?? ""
     let .Some(session) = session_of(app, turn) else { return app.go("${app.base}/") }
@@ -253,7 +313,23 @@ priv fn RpApp.refresh(app: RpApp, mut turn: Turn) -> http.Response needs { http.
     let .Some(refresh_token) = taken else { fail .NotAllowed("there is no refresh token to use; sign in again") }
     let (config, meta, cache) = (app.config(session.flavor), app.meta()?, app.cache())
     let entropy = turn.rng.bytes()
-    let tokens = serotype.web.refresh_tokens(config, meta, mut cache, session.id_token, refresh_token, [], .None, turn.now, entropy)?
+    let tokens = try { serotype.web.refresh_tokens(config, meta, mut cache, session.id_token, refresh_token, [], .None, turn.now, entropy)? } catch {
+        // The provider was not reached or was not itself: the next click may use the token again. If it had
+        // spent it all the same, it will say so then. After a refusal there is nothing to put back.
+        http.ClientError.Request { method, url, kind } => {
+            app.give_back(id, refresh_token)
+            fail http.ClientError.Request { method, url, kind }
+        }
+        http.ClientError.Response { method, url, status, headers, body, kind } => {
+            app.give_back(id, refresh_token)
+            fail http.ClientError.Response { method, url, status, headers, body, kind }
+        }
+        serotype.rp.Error.Http { status } if status >= 500 => {
+            app.give_back(id, refresh_token)
+            fail serotype.rp.Error.Http { status }
+        }
+        _ => ?
+    }
     app.keep_cache(cache)
     app.state.with_mutex { mut s =>
         // Signed out meanwhile: the new tokens died with the session at the provider.
@@ -268,7 +344,16 @@ priv fn RpApp.refresh(app: RpApp, mut turn: Turn) -> http.Response needs { http.
     app.go("${app.base}/")
 }
 
-priv fn RpApp.introspect(app: RpApp, mut turn: Turn) -> http.Response needs { http.Client } fails { serotype.rp.RpError, http.ClientError } {
+/// Puts an unused refresh token back into the session it came from, if that is still there.
+priv fn RpApp.give_back(app: RpApp, id: str, refresh_token: std.Redacted<str>) {
+    app.state.with_mutex { mut s =>
+        let .Some(x) = s.sessions.get_cloned(id) else { return () }
+        if x.refresh_token.is_none() { x.refresh_token = .Some(refresh_token.clone()) }
+        s.sessions.insert(id.clone(), x)
+    }
+}
+
+priv fn RpApp.introspect(app: RpApp, mut turn: Turn) -> http.Response needs { http.Client } fails { serotype.rp.Error, http.ClientError } {
     let .Some(session) = session_of(app, turn) else { return app.go("${app.base}/") }
     let entropy = turn.rng.bytes()
     let token = serotype.web.introspect_token(app.config(session.flavor), app.meta()?, serotype.core.TokenReference { token: session.access_token.clone() }, turn.now, entropy)?
@@ -279,10 +364,11 @@ priv fn RpApp.introspect(app: RpApp, mut turn: Turn) -> http.Response needs { ht
 
 /// Forgets the user here, gives the refresh token back, and takes the browser to the provider to end the
 /// session there as well.
-priv fn RpApp.sign_out(app: RpApp, mut turn: Turn) -> http.Response needs { std.Log, http.Client } fails { serotype.rp.RpError, http.ClientError } {
+priv fn RpApp.sign_out(app: RpApp, mut turn: Turn) -> http.Response needs { std.Log, http.Client } fails { serotype.rp.Error, http.ClientError } {
     if !app.meant(turn, "logout") { return forbidden_page(app) }
     let id = turn.browser ?? ""
     let found = app.state.with_mutex { mut s => s.sessions.remove(id) }
+    turn.cookie = serotype.web.clear_cookie(cookie_name(app), cookie_scope(app))
     let .Some(session) = found else { return app.go("${app.base}/") }
     let (config, meta) = (app.config(session.flavor), app.meta()?)
     if session.refresh_token is .Some(token) {
@@ -293,29 +379,43 @@ priv fn RpApp.sign_out(app: RpApp, mut turn: Turn) -> http.Response needs { std.
     app.go(serotype.rp.build_logout_url(config, meta, .Some(session.id_token.clone()), .Some("${app.base}/rp/logged-out"), .Some(turn.rng.token()))?)
 }
 
+/// Which sessions a logout token ends, and the client it was made out to.
+priv struct Ended { client_id: str, subject: serotype.rp.LogoutSubject }
+
 /// The provider says that a session is over. The token names the client it is for, and this application
 /// is two.
-priv fn RpApp.told_to_sign_out(app: RpApp, turn: Turn) -> http.Response needs { http.Client } fails { serotype.rp.RpError, http.ClientError } {
+priv fn RpApp.told_to_sign_out(app: RpApp, turn: Turn) -> http.Response needs { http.Client } fails { serotype.rp.Error, http.ClientError } {
     let (meta, cache) = (app.meta()?, app.cache())
-    if cache.fetched_at.is_none() {
+    let checked = app.ended_by(meta, cache, turn)
+    // Signed with a key that is newer than the ones known here.
+    if checked is .Err(e) && cache.needs_refresh_after(e, turn.now) {
         serotype.web.fetch_jwks(app.code, meta, mut cache, turn.now)?
         app.keep_cache(cache)
+        checked = app.ended_by(meta, cache, turn)
     }
-    let checked = app.logout_subject(app.code, meta, turn)
-    if checked is .Err(_) { checked = app.logout_subject(app.dpop, meta, turn) }
     match checked {
         .Err(e) => serotype.web.http_response(serotype.rp.logout_response(.Some(e.clone())))
-        .Ok(subject) => {
-            app.state.with_mutex { mut s => s.sessions.retain { _, x => !is_about(subject, x) } }
+        .Ok(ended) => {
+            app.state.with_mutex { mut s => s.sessions.retain { _, x => !is_about(ended, app.config(x.flavor).client_id, x.id_token) } }
             serotype.web.http_response(serotype.rp.logout_response(.None))
         }
     }
 }
 
-priv fn RpApp.logout_subject(app: RpApp, config: serotype.rp.Config, meta: serotype.core.ProviderMetadata, turn: Turn) -> Result<serotype.rp.LogoutSubject, serotype.rp.RpError> {
-    app.state.with_mutex { mut s => try { serotype.rp.verify_backchannel_logout(config, meta, s.cache.jwks, mut s.seen, turn.req, turn.now)? } }
+/// Reads the token as one for either client. If it is for neither, a key that is missing tells more than
+/// a name that is wrong.
+priv fn RpApp.ended_by(app: RpApp, meta: serotype.core.ProviderMetadata, cache: serotype.rp.JwksCache, turn: Turn) -> Result<Ended, serotype.rp.Error> {
+    app.state.with_mutex { mut s =>
+        let first: Result<Ended, serotype.rp.Error> = try { Ended { client_id: app.code.client_id.clone(), subject: serotype.rp.verify_backchannel_logout(app.code, meta, cache.jwks, mut s.seen, turn.req, turn.now)? } }
+        if first is .Ok(_) { return first }
+        let second: Result<Ended, serotype.rp.Error> = try { Ended { client_id: app.dpop.client_id.clone(), subject: serotype.rp.verify_backchannel_logout(app.dpop, meta, cache.jwks, mut s.seen, turn.req, turn.now)? } }
+        if second is .Err(e) && !(e is .Core(.Jose(.NoMatchingKey | .BadSignature))) { first } else { second }
+    }
 }
 
-priv fn is_about(subject: serotype.rp.LogoutSubject, session: SignedIn) -> bool {
-    if subject.sid is .Some(sid) { session.id_token.sid == .Some(sid.clone()) } else { subject.sub == .Some(session.id_token.sub.clone()) }
+/// Without a `sid` the token ends every session of the user, but only those with its own client: the
+/// other one hears for itself.
+priv fn is_about(ended: Ended, client_id: str, id_token: serotype.rp.VerifiedIdToken) -> bool {
+    if client_id != ended.client_id { return false }
+    if ended.subject.sid is .Some(sid) { id_token.sid == .Some(sid.clone()) } else { ended.subject.sub == .Some(id_token.sub.clone()) }
 }

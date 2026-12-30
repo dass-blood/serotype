@@ -29,9 +29,10 @@ Blood 0.0.26 is pre-alpha. Its `std.crypto` and `tls`, which do the cryptography
 - Discovery, WebFinger and dynamic registration
 - PAR, signed and encrypted request objects, JARM, form post
 - DPoP, and mutual TLS behind a proxy
-- Refresh, revocation and introspection
+- Refresh and revocation
+- Introspection, also with signed responses, and JWT access tokens if you turn them on
 - Device flow and CIBA
-- Logout started by the client, and through the front and back channel
+- Logout started by the client, and through the front and back channel; Session Management if you turn it on
 - A FAPI 2.0 mode that enforces the Security Profile on both sides
 
 [Specifications](../reference/specifications/) has the tables, down to each algorithm, and the list of what is missing.
@@ -40,9 +41,9 @@ Blood 0.0.26 is pre-alpha. Its `std.crypto` and `tls`, which do the cryptography
 
 - There is no RSA key generation. Load RSA keys from PEM, or use P-256 or Ed25519.
 - Blood's `http.Client` cannot present a client certificate. Bind tokens with DPoP instead.
-- Refresh tokens always rotate, also under FAPI 2.0, which advises against it.
-- Access tokens are opaque. Resource servers introspect them.
-- The provider does not send `session_state`, and refuses `response_type=token`.
+- The provider connects to addresses its clients choose. Give it an `http.Client` that [refuses private ones](../reference/security/#requests-the-provider-makes).
+- Access tokens are opaque unless you ask for JWTs. Resource servers introspect them.
+- The provider refuses `response_type=token`.
 
 ## Next
 

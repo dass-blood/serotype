@@ -35,7 +35,7 @@ blood lint
 blood test
 ```
 
-There are 393 tests, and the unit tests are next to the code in `*_tests.blood`. While working on one:
+There are 484 tests, and the unit tests are next to the code in `*_tests.blood`. While working on one:
 
 ```sh
 blood test -k "PKCE"
@@ -77,6 +77,10 @@ Some habits keep this library testable and hard to misuse. [Architecture](docs/a
 
 The keys in the test files were made for the tests and protect nothing. Do not add others that do.
 
+### A new version of Blood
+
+CI installs Blood from its release archive and compares it with a SHA-256 digest written down in `.github/actions/setup-blood/action.yml`. A version without digests there is refused. To move to another one, add the digest of each of its four archives in the same pull request, taken from a download you have checked.
+
 ## Pull requests
 
 - [ ] `blood check --all-errors` and `blood lint` report nothing
@@ -89,4 +93,4 @@ Keep a pull request to one change. Write the commit subject as an instruction ("
 
 ## Releases
 
-For maintainers. Set `version` in the seven `package.blood` files, update the tag in the manifests the README, the site and the skill show, merge, then push a matching tag such as `v0.1.0`. The release workflow runs CI, builds the demo server for the four systems, and publishes the archives with `SHA256SUMS.txt`. Starting it by hand on a branch builds the archives without publishing.
+For maintainers. Set `version` in the seven `package.blood` files, update the tag in the manifests the README, the site and the skill show, merge, then push a matching tag such as `v0.2.0`. The release workflow runs CI, builds the demo server for the four systems, and publishes the archives with `SHA256SUMS.txt`. Starting it by hand on a branch builds the archives without publishing.

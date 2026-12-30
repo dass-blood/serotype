@@ -18,16 +18,18 @@
 | PAR, RFC 9126 | yes | yes | |
 | PKCE, RFC 7636 | yes | yes | S256 only; `plain` is refused |
 | DPoP, RFC 9449 | yes | yes | Server nonces, `ath`, `dpop_jkt` |
-| Mutual TLS, RFC 8705 | with your own HTTP client | behind a proxy | Blood's `http.Client` cannot present a certificate, and its TLS server does not ask for one |
+| Mutual TLS, RFC 8705 | with your own HTTP client | behind a proxy | Blood's `http.Client` cannot present a certificate, and its TLS server does not ask for one. Certificate-bound tokens, and `mtls_endpoint_aliases` in the metadata |
 | Issuer Identification, RFC 9207 | yes | yes | |
-| Token Introspection, RFC 7662 | yes | yes | JSON responses |
+| Token Introspection, RFC 7662 | yes | yes | |
+| Signed introspection responses, RFC 9701 | yes | yes | The provider signs for a caller that sends `Accept: application/token-introspection+jwt`, signed with the algorithm it registered and encrypted if it registered that. The client reads both |
+| JWT access tokens, RFC 9068 | as a resource server | yes | Off by default: `access_token_format = .Jwt`. `verify_jwt_access_token` in `core` and `rp` checks them |
 | Token Revocation, RFC 7009 | yes | yes | |
 | Device Authorization Grant, RFC 8628 | yes | yes | |
 | CIBA Core 1.0 | yes | yes | Poll, ping and push. No push under FAPI 2.0, whose tokens are bound to a key |
 | RP-Initiated Logout 1.0 | yes | yes | |
 | Front-Channel Logout 1.0 | yes | yes | |
 | Back-Channel Logout 1.0 | yes | yes | |
-| Session Management 1.0 | | | `serotype.core.session_state` and `verify_session_state` compute and check the value. The provider does not send it, and there is no `check_session_iframe` |
+| Session Management 1.0 | `session_state` | yes | Off by default: `enable_session_management`. The provider then sends `session_state` and serves `check_session_iframe`. The client hands you `session_state`; the page that polls is yours |
 | OAuth 2.0 for Native Apps, RFC 8252 | | yes | Loopback redirect addresses may use any port |
 | OAuth 2.0 Security Best Current Practice, RFC 9700 | yes | yes | |
 | FAPI 2.0 Security Profile | yes | yes | See [Security](security.md#fapi-20) |
@@ -56,10 +58,20 @@
 |---|---|---|
 | `authorization_code` | yes | yes |
 | `implicit` | yes | yes, under `.Standard` |
-| `refresh_token` | yes | yes; tokens rotate on every use |
+| `refresh_token` | yes | yes; see [below](#refresh-tokens) |
 | `client_credentials` | yes | yes |
 | `urn:ietf:params:oauth:grant-type:device_code` | yes | yes |
 | `urn:openid:params:grant-type:ciba` | yes | yes |
+
+### Refresh tokens
+
+`refresh_token_rotation` says when using a refresh token replaces it:
+
+| `RefreshTokenRotation` | Replaced | Default |
+|---|---|---|
+| `.Always` | at every use; an old one that turns up again ends the grant | under `.Standard` and `.Strict` |
+| `.PublicOrUnboundOnly` | only for public clients and tokens bound to no key | under `.Fapi2`, which refuses `.Always` |
+| `.Never` | never; bind the tokens of public clients to a key then (RFC 9700 §2.2.2), which the provider does not check | |
 
 ## Client authentication
 
@@ -93,17 +105,17 @@ Tokens use the compact serialization. `serotype.jose` also signs and checks deta
 | `alg` | Recipient key |
 |---|---|
 | `RSA-OAEP`, `RSA-OAEP-256` | RSA |
-| `ECDH-ES`, `ECDH-ES+A128KW`, `ECDH-ES+A256KW` | P-256, P-384 or X25519 |
-| `A128KW`, `A256KW`, `dir` | symmetric |
+| `ECDH-ES`, `ECDH-ES+A128KW`, `ECDH-ES+A192KW`, `ECDH-ES+A256KW` | P-256, P-384 or X25519 |
+| `A128KW`, `A192KW`, `A256KW`, `dir` | symmetric |
 
 | `enc` | |
 |---|---|
 | `A128GCM`, `A256GCM` | AES-GCM |
-| `A128CBC-HS256`, `A256CBC-HS512` | AES-CBC with an HMAC over the ciphertext |
+| `A128CBC-HS256`, `A192CBC-HS384`, `A256CBC-HS512` | AES-CBC with an HMAC over the ciphertext |
 
 `zip: DEF` is refused unless the caller allows it, and then the size of the result is limited.
 
-The provider can encrypt ID Tokens, UserInfo and JARM responses to a client's key, and read request objects encrypted to its own. The client is the other half of each.
+The provider can encrypt ID Tokens, UserInfo, JARM and signed introspection responses to a client's key, and read request objects encrypted to its own. The client is the other half of each.
 
 ## Keys
 
@@ -133,10 +145,10 @@ The provider can encrypt ID Tokens, UserInfo and JARM responses to a client's ke
 ## Not supported
 
 - RSA key generation.
-- P-521 and `ES512`, secp256k1 and `ES256K`, Ed448 and X448, the `A192` sizes, `A128GCMKW` and `A256GCMKW`, `PBES2`, and `RSA1_5`, which is open to a padding oracle.
+- P-521 and `ES512`, secp256k1 and `ES256K`, Ed448 and X448, `A192GCM`, `A128GCMKW` and `A256GCMKW`, `PBES2`, and `RSA1_5`, which is open to a padding oracle.
 - JSON serialization of JWS and JWE.
 - PEM files with a passphrase.
-- JWT access tokens (RFC 9068), token exchange (RFC 8693), rich authorization requests (RFC 9396), resource indicators (RFC 8707) and signed introspection responses (RFC 9701).
+- Token exchange (RFC 8693), rich authorization requests (RFC 9396) and resource indicators (RFC 8707). The audience of JWT access tokens is a setting, not something a client asks for.
 - Fetching a `request_uri` other than one from PAR, and the `registration` parameter.
 - Aggregated and distributed claims, and self-issued providers.
 - FAPI 1.0, FAPI 2.0 Message Signing as a profile, and HTTP message signatures.

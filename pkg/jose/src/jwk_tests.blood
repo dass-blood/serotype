@@ -1,7 +1,7 @@
 namespace serotype.jose
 
 /// One private key of every kind this package generates.
-priv fn sample_keys() -> Vec<Jwk> fails { JoseError } {
+priv fn sample_keys() -> Vec<Jwk> fails { Error } {
     let e = Vec.filled<u8>(32, 0x31)
     let kinds: Vec<KeyGen> = [KeyGen.Ed25519, KeyGen.X25519, KeyGen.P256, KeyGen.P384]
     let out: Vec<Jwk> = []
@@ -212,4 +212,10 @@ test "json: members are typed, and dates accept fractions but not nonsense" {
     assert (try { member_date(v, "s")? }) is .Err(BadMember { .. })
     assert (try { member_str(v, "z")? }) is .Err(_) && (try { member_strs(v, "m")? }) is .Err(_) && (try { member_u64(v, "neg")? }) is .Err(_)
     assert member_str_or_strs(v, "s")?.is_some() && member_str_or_strs(v, "l")?.is_some() && (try { member_str_or_strs(v, "n")? }) is .Err(_)
+}
+
+test "parse: a set of more than 256 keys is refused, whatever the keys are" {
+    let some = "{\"kty\":\"NEW\"}${std.text.repeat(",{\"kty\":\"NEW\"}", 255)}"
+    assert Jwks.parse("{\"keys\":[$some]}")?.keys.is_empty()
+    assert (try { Jwks.parse("{\"keys\":[$some,{}]}")? }) is .Err(.InvalidKey(_))
 }

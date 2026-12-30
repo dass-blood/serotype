@@ -10,7 +10,7 @@ priv const JSON_MAX_DEPTH: u64 = 32
 
 /// Parses one JSON object, refusing duplicate names at any depth, lone surrogates and nesting
 /// beyond 32 levels.
-pub fn json_object(bytes: [u8]) -> std.json.Value fails { JoseError } {
+pub fn json_object(bytes: [u8]) -> std.json.Value fails { Error } {
     let options = std.json.ParseOptions { max_depth: JSON_MAX_DEPTH, surrogates: .Reject }
     let v = try { std.json.Doc.parse_bytes_with(bytes, options)?.to_value() } catch { std.json.Bad { .. } => fail .MalformedJson }
     if !v.is_object() || json_has_duplicates(v) { fail .MalformedJson }

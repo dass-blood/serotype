@@ -5,11 +5,12 @@ priv fn jwe_allow_all() -> JwePolicy { JwePolicy { allowed_algs: JWE_ALGS.to_vec
 priv const ENTROPY: str = "an entropy value of 32 bytes...."
 
 /// Every recipient key that fits `alg` under `enc`.
-priv fn recipients(alg: JweAlg, enc: JweEnc) -> Vec<Jwk> fails { JoseError } {
+priv fn recipients(alg: JweAlg, enc: JweEnc) -> Vec<Jwk> fails { Error } {
     let e = Vec.filled<u8>(32, 0x21)
     match alg {
         .Dir => [Jwk.generate(.Oct(enc.key_len()), e)?]
         .A128KW => [Jwk.generate(.Oct(16), e)?]
+        .A192KW => [Jwk.generate(.Oct(24), e)?]
         .A256KW => [Jwk.generate(.Oct(32), e)?]
         .RsaOaep | .RsaOaep256 => [Jwk.from_pem(PEM_RSA2048)?]
         _ => [Jwk.generate(.P256, e)?, Jwk.generate(.P384, e)?, Jwk.generate(.X25519, e)?]
@@ -17,7 +18,7 @@ priv fn recipients(alg: JweAlg, enc: JweEnc) -> Vec<Jwk> fails { JoseError } {
 }
 
 /// `token` with the lowest bit of the first byte of part `at` flipped.
-priv fn flip(token: str, at: u64) -> str fails { JoseError } {
+priv fn flip(token: str, at: u64) -> str fails { Error } {
     let parts = split_compact(token, 5, 100_000)?
     let raw = base64url_decode(parts[at])?
     raw[0] = raw[0] ^ 1
@@ -78,7 +79,7 @@ test "JWE: the RFC 7520 inputs give its keys and ciphertexts" {
 
 /// Round-trips every algorithm and recipient curve under `enc`, refuses tampering in every part, and
 /// answers how many combinations it covered.
-priv fn check_every_alg(enc: JweEnc) -> u64 fails { JoseError, std.Malformed } {
+priv fn check_every_alg(enc: JweEnc) -> u64 fails { Error, std.Malformed } {
     let count: u64 = 0
     for alg in JWE_ALGS {
         for key in recipients(alg, enc)? {
@@ -103,13 +104,22 @@ priv fn check_every_alg(enc: JweEnc) -> u64 fails { JoseError, std.Malformed } {
     count
 }
 
-test "JWE: every algorithm under A128GCM round-trips and rejects tampering" { assert check_every_alg(.A128GCM)? == 14 }
+test "JWE: every algorithm under A128GCM round-trips and rejects tampering" { assert check_every_alg(.A128GCM)? == 18 }
 
-test "JWE: every algorithm under A256GCM round-trips and rejects tampering" { assert check_every_alg(.A256GCM)? == 14 }
+test "JWE: every algorithm under A256GCM round-trips and rejects tampering" { assert check_every_alg(.A256GCM)? == 18 }
 
-test "JWE: every algorithm under A128CBC-HS256 round-trips and rejects tampering" { assert check_every_alg(.A128CBC_HS256)? == 14 }
+test "JWE: every algorithm under A128CBC-HS256 round-trips and rejects tampering" { assert check_every_alg(.A128CBC_HS256)? == 18 }
 
-test "JWE: every algorithm under A256CBC-HS512 round-trips and rejects tampering" { assert check_every_alg(.A256CBC_HS512)? == 14 }
+test "JWE: every algorithm under A192CBC-HS384 round-trips and rejects tampering" { assert check_every_alg(.A192CBC_HS384)? == 18 }
+
+test "JWE: every algorithm under A256CBC-HS512 round-trips and rejects tampering" { assert check_every_alg(.A256CBC_HS512)? == 18 }
+
+test "JWE: A192KW wants exactly 24 bytes" {
+    for n in [16u64, 32] {
+        let key = Jwk.from_oct(Vec.filled<u8>(n, 7))?
+        assert (try { jwe_encrypt_compact(JweHeader { alg: .A192KW, enc: .A192CBC_HS384 }, "x", key, ENTROPY)? }) is .Err(.InvalidKey(_))
+    }
+}
 
 test "JWE: part 2 is empty exactly for dir and ECDH-ES" {
     for alg in JWE_ALGS {

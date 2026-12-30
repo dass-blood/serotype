@@ -10,10 +10,19 @@ pub struct KeyRing {
 /// `signing` are the keys in use, preferred first: with one per algorithm family every client gets the
 /// algorithm it registered. `retired` keys sign nothing any more but still verify what they signed; keep
 /// a key here until its last ID Token has expired. `decryption` opens encrypted request objects.
-/// A key without a `kid` gets its thumbprint. Public and symmetric keys are refused.
+/// A key without a `kid` gets its thumbprint. Public and symmetric keys are refused, and so is a `kid`
+/// that occurs twice: all three sets are published as one.
 pub fn KeyRing.new(signing: Vec<serotype.jose.Jwk>, retired: Vec<serotype.jose.Jwk>, decryption: Vec<serotype.jose.Jwk>) -> KeyRing fails { serotype.core.OidcError } {
     if signing.is_empty() { fail .Missing("signing key") }
     let ring = KeyRing { signing: named(signing, .Sig)?, retired: named(retired, .Sig)?, decryption: named(decryption, .Enc)? }
+    let seen: Vec<str> = []
+    for set in [ring.signing.clone(), ring.retired.clone(), ring.decryption.clone()] {
+        for k in set.keys {
+            let kid = k.kid.clone() ?? ""
+            if seen.contains(kid) { fail .Invalid("repeated kid") }
+            seen.push(kid)
+        }
+    }
     if ring.signing_algs(.Standard).is_empty() { fail .Invalid("signing key") }
     ring
 }
@@ -24,9 +33,6 @@ priv fn named(keys: Vec<serotype.jose.Jwk>, key_use: serotype.jose.KeyUse) -> se
         if k.is_symmetric() || !k.is_private() { fail .Invalid("provider key") }
         let key = k.clone().with_use(key_use)
         if key.kid.is_none() { key = (move key).with_thumbprint_kid() }
-        for other in out {
-            if other.kid == key.kid { fail .Invalid("repeated kid") }
-        }
         out.push(key)
     }
     serotype.jose.Jwks.new(out)

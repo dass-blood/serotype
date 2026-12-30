@@ -18,7 +18,7 @@ pub struct VerifiedIdToken {
 }
 
 /// The claims about the user in the ID Token itself, for flows without a UserInfo request.
-pub fn VerifiedIdToken.user_claims(t: VerifiedIdToken, config: Config) -> serotype.core.StandardClaims fails { RpError } {
+pub fn VerifiedIdToken.user_claims(t: VerifiedIdToken, config: Config) -> serotype.core.StandardClaims fails { Error } {
     serotype.core.StandardClaims.from_value(t.claims.all, config.map_key) catch { e => fail core_error(e) }
 }
 
@@ -38,17 +38,17 @@ priv struct IdTokenRules {
     sub: Option<str> = .None
 }
 
-priv fn claim_str(claims: serotype.jose.JwtClaims, name: str) -> Option<str> fails { RpError } {
+priv fn claim_str(claims: serotype.jose.JwtClaims, name: str) -> Option<str> fails { Error } {
     serotype.jose.member_str(claims.all, name) catch { serotype.jose.BadMember { .. } => fail invalid(name) }
 }
 
-priv fn claim_date(claims: serotype.jose.JwtClaims, name: str) -> Option<i64> fails { RpError } {
+priv fn claim_date(claims: serotype.jose.JwtClaims, name: str) -> Option<i64> fails { Error } {
     serotype.jose.member_date(claims.all, name) catch { serotype.jose.BadMember { .. } => fail invalid(name) }
 }
 
 priv fn same_text(a: str, b: str) -> bool { std.crypto.ct_eq(std.bytes.of_str(a), std.bytes.of_str(b)) }
 
-priv fn verify_id_token(config: Config, meta: serotype.core.ProviderMetadata, jwks: serotype.jose.Jwks, token: str, rules: IdTokenRules, now: i64) -> VerifiedIdToken fails { RpError } {
+priv fn verify_id_token(config: Config, meta: serotype.core.ProviderMetadata, jwks: serotype.jose.Jwks, token: str, rules: IdTokenRules, now: i64) -> VerifiedIdToken fails { Error } {
     if config.require_encrypted_id_token && !is_encrypted(token) { fail .NotAllowed("the ID Token is not encrypted") }
     let signed = signed_part(config, token)?
     let policy = serotype.jose.JwtValidationPolicy {
@@ -73,6 +73,7 @@ priv fn verify_id_token(config: Config, meta: serotype.core.ProviderMetadata, jw
     }
     if !expected { fail .NonceMismatch }
     let auth_time = claim_date(claims, "auth_time")?
+    if auth_time is .Some(at) && at > std.i64.saturating_add(now, skew(config)) { fail invalid("auth_time") }
     if rules.max_age is .Some(max_age) {
         let .Some(at) = auth_time else { fail missing("auth_time") }
         let limit = std.i64.saturating_add(if max_age > 0xffff_ffff { 0xffff_ffff } else { max_age.to_i64() }, skew(config))
@@ -88,7 +89,7 @@ priv fn verify_id_token(config: Config, meta: serotype.core.ProviderMetadata, jw
 
 /// A hash is checked whenever it is there and there is something to hash; `mandatory` refuses a token
 /// without it.
-priv fn check_hash(claims: serotype.jose.JwtClaims, name: str, value: Option<str>, alg: serotype.jose.JwsAlg, mandatory: bool) fails { RpError } {
+priv fn check_hash(claims: serotype.jose.JwtClaims, name: str, value: Option<str>, alg: serotype.jose.JwsAlg, mandatory: bool) fails { Error } {
     let .Some(hashed) = value else { return }
     match claim_str(claims, name)? {
         .Some(hash) => serotype.core.verify_oidc_hash(hashed, hash, alg) catch { e => fail core_error(e) }
@@ -97,7 +98,7 @@ priv fn check_hash(claims: serotype.jose.JwtClaims, name: str, value: Option<str
 }
 
 /// A `cnf.jkt` must name this client's key.
-priv fn check_confirmation(config: Config, claims: serotype.jose.JwtClaims) fails { RpError } {
+priv fn check_confirmation(config: Config, claims: serotype.jose.JwtClaims) fails { Error } {
     let .Some(key) = config.dpop_key else { return }
     let .Some(cnf) = claims.all.get_view("cnf") else { return }
     let jkt = serotype.jose.member_str(cnf, "jkt") catch { serotype.jose.BadMember { .. } => fail invalid("cnf") }

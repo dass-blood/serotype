@@ -1,8 +1,9 @@
 namespace serotype.jose
 
-test "AES-KW: RFC 3394 §4.1, §4.3, §4.5 and §4.6" {
+test "AES-KW: RFC 3394 §4.1 to §4.6" {
     let cases: Vec<(str, str, str)> = [
         (KW41_KEK, KW41_KEY, KW41_OUT), (KW43_KEK, KW43_KEY, KW43_OUT),
+        (KW42_KEK, KW41_KEY, KW42_OUT), (KW42_KEK, KW45_KEY, KW44_OUT),
         (KW45_KEK, KW45_KEY, KW45_OUT), (KW46_KEK, KW46_KEY, KW46_OUT),
     ]
     for (kek, key, out) in cases {
@@ -22,9 +23,10 @@ test "AES-KW: RFC 3394 §4.1, §4.3, §4.5 and §4.6" {
     assert (try { aes_kw_wrap(unhex(KW41_KEK), Vec.filled<u8>(17, 1))? }) is .Err(_)
 }
 
-test "AES-CBC-HMAC-SHA2: RFC 7518 B.1 and B.3" {
+test "AES-CBC-HMAC-SHA2: RFC 7518 B.1, B.2 and B.3" {
     let cases: Vec<(JweEnc, str, str, str, str, str, str)> = [
         (JweEnc.A128CBC_HS256, CBC_B1_K, CBC_B1_P, CBC_B1_IV, CBC_B1_A, CBC_B1_E, CBC_B1_T),
+        (JweEnc.A192CBC_HS384, CBC_B2_K, CBC_B1_P, CBC_B1_IV, CBC_B1_A, CBC_B2_E, CBC_B2_T),
         (JweEnc.A256CBC_HS512, CBC_B3_K, CBC_B3_P, CBC_B3_IV, CBC_B3_A, CBC_B3_E, CBC_B3_T),
     ]
     for (enc, k, p, iv, a, e, t) in cases {

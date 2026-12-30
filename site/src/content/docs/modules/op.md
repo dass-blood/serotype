@@ -48,7 +48,7 @@ priv fn respond(server: serotype.op.Server, req: serotype.core.HttpRequest, sess
 
 The functions this calls are yours. [Architecture](../../development/architecture/#the-provider-as-a-state-machine) lists how each outcome continues.
 
-`session_id` is what the browser's session cookie says, `req.url` the absolute URL below the issuer.
+`session_id` names the browser's session in your `SessionStore`. Use a hash of the session cookie, as `serotype.web.hash_session_cookie` makes it, so that a copy of the store signs nobody in. `req.url` is the absolute URL below the issuer.
 
 ## Register clients
 
@@ -82,15 +82,46 @@ To let clients register themselves, set `config.allow_dynamic_registration = tru
 | `code_ttl_secs`, `par_ttl_secs` | 60 | |
 | `access_token_ttl_secs`, `id_token_ttl_secs` | 3600 | |
 | `refresh_token_ttl_secs` | 2 592 000 | 30 days from the first token; rotation does not extend it |
+| `refresh_token_rotation` | `.Always`; `.PublicOrUnboundOnly` under FAPI 2.0 | [when a refresh token is replaced](../../reference/specifications/#refresh-tokens) |
+| `access_token_format` | `.Opaque` | `.Jwt` for [JWT access tokens](#jwt-access-tokens) |
+| `access_token_audiences` | the issuer | the `aud` of JWT access tokens |
 | `device_code_ttl_secs` | 600 | |
 | `ciba_ttl_secs` | 300 | |
 | `require_dpop_nonce` | `false` | |
 | `scopes_supported`, `acr_values_supported` | the standard scopes, none | |
+| `mtls_origin` | none | where the same endpoints ask for a client certificate; published as `mtls_endpoint_aliases` |
+| `enable_session_management` | `false` | [Session Management](#session-management) |
+| `session_state_cookie` | `opbs` | the cookie its page reads |
 | `paths` | see below | |
+
+### JWT access tokens
+
+```blood
+config.access_token_format = .Jwt
+config.access_token_audiences = ["https://api.example"]
+config.access_token_ttl_secs = 300
+```
+
+Access tokens are then signed JWTs as in RFC 9068, and an API can [check them by itself](../core/#a-resource-server-with-jwt-access-tokens). It will not notice a revocation, so keep their lives short. Introspection, revocation and UserInfo work as before.
+
+### Session Management
+
+With `enable_session_management` the provider adds `session_state` to its authorization responses and serves the page clients load in a hidden frame, `check_session_iframe`. It needs one more thing from you: a random value in the cookie `session_state_cookie`, which scripts can read and which changes whenever the user signs in or out. Pass it with the session:
+
+```blood
+let browser = serotype.op.BrowserState { session_id, opbs }
+let outcome = server.handle_with(req, browser, now, entropy)
+```
+
+`complete_authorization_with` and `grant_consent_with` take the same. `serotype.web.OpApp` does all of this by itself. In a browser that blocks third-party cookies clients hear `changed` every time, so prefer back-channel logout.
+
+## Signed introspection
+
+A resource server that sends `Accept: application/token-introspection+jwt` gets a signed response (RFC 9701), encrypted too if its registration asks for that. There is nothing to turn on.
 
 ## Endpoints
 
-Below the issuer: `/authorize`, `/par`, `/token`, `/userinfo`, `/jwks`, `/register`, `/introspect`, `/revoke`, `/device_authorization`, `/bc-authorize`, `/logout` and `/.well-known/openid-configuration`. WebFinger is at the root of the host, as its specification wants. `config.paths` renames the endpoints.
+Below the issuer: `/authorize`, `/par`, `/token`, `/userinfo`, `/jwks`, `/register`, `/introspect`, `/revoke`, `/device_authorization`, `/bc-authorize`, `/logout` and `/.well-known/openid-configuration`, and `/check_session` with Session Management. WebFinger is at the root of the host, as its specification wants. `config.paths` renames the endpoints.
 
 ## Storage
 

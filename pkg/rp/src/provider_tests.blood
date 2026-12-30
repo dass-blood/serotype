@@ -39,8 +39,11 @@ test "the key cache: when to fetch, and what to keep" {
     assert !c.needs_refresh(.Some("new"), NOW + 119) && c.needs_refresh(.Some("new"), NOW + 120)
     // A clock that went back does not open the gate.
     assert !c.needs_refresh(.Some("new"), NOW - 1000)
-    let missed = RpError.Core(.Jose(.NoMatchingKey))
+    let missed = Error.Core(.Jose(.NoMatchingKey))
     assert c.needs_refresh_after(missed, NOW + 120) && !c.needs_refresh_after(missed, NOW + 100) && !c.needs_refresh_after(.StateMismatch, NOW + 120)
+    // Keys without a `kid` rotate unseen: the old one just stops fitting.
+    let stale = Error.Core(.Jose(.BadSignature))
+    assert c.needs_refresh_after(stale, NOW + 120) && !c.needs_refresh_after(stale, NOW + 100)
     let private = serotype.jose.Jwks.new([op_key()?]).keys[0].to_private_json()
     for bad in ["", "{}", "{\"keys\":[]}", "{\"keys\":[$private]}", "{\"keys\":[{\"kty\":\"oct\",\"k\":\"AAAA\"}]}"] {
         assert (try { c.accept_response(json(200, bad), NOW + 200)? }) is .Err(_)
@@ -66,7 +69,7 @@ priv fn logout_claims(changes: Vec<(str, str)>) -> str {
     claims_with(all)
 }
 
-priv fn logout_token(changes: Vec<(str, str)>) -> str fails { serotype.jose.JoseError } {
+priv fn logout_token(changes: Vec<(str, str)>) -> str fails { serotype.jose.Error } {
     serotype.jose.jws_sign_compact(serotype.jose.JwsHeader { alg: .ES256, typ: .Some("logout+jwt") }, std.bytes.of_str(logout_claims(changes)), op_key()?)?
 }
 
@@ -112,6 +115,13 @@ test "front-channel logout: only this session, only this provider" {
     assert !verify_frontchannel_logout(provider(), session, front("iss=https%3A%2F%2Fop.example&sid=s2"), true)?
     assert (try { verify_frontchannel_logout(provider(), session, front("iss=https%3A%2F%2Fevil.example&sid=s1"), true)? }) is .Err(.Core(.IssuerMismatch))
     assert (try { verify_frontchannel_logout(provider(), session, front(""), true)? }) is .Err(.Core(.Missing(_))) && verify_frontchannel_logout(provider(), session, front(""), false)?
+    // A session without a sid is never the one a request names, and half a name is malformed.
+    let nameless = verify_id_token(client(), provider(), keys, id_token([])?, IdTokenRules {}, NOW)?
+    assert !verify_frontchannel_logout(provider(), nameless, front("iss=https%3A%2F%2Fop.example&sid=s1"), false)?
+    for half in ["sid=s1", "iss=https%3A%2F%2Fop.example"] {
+        for s in [session.clone(), nameless.clone()] { assert (try { verify_frontchannel_logout(provider(), s, front(half), false)? }) is .Err(_) }
+    }
+    assert verify_frontchannel_logout(provider(), nameless, front(""), false)?
     let post = front("sid=s1")
     post.method = .Post
     assert (try { verify_frontchannel_logout(provider(), session, post, false)? }) is .Err(.Core(.Invalid(_)))

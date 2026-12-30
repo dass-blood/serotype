@@ -118,14 +118,14 @@ test "prompt=login and max_age ask for a fresh login, and only that will do" {
         SessionStore.save_consent(Consent { sub: "alice-1", client_id: "c1", scopes: ["openid"], granted_at: NOW - 10 })?
         for (name, value) in [("prompt", "login"), ("prompt", "select_account"), ("max_age", "50"), ("max_age", "0")] {
             SessionStore.save_session(alice_session(NOW - 100))?
-            let .NeedsLogin(pending) = asked(p.server, changed(plain_request(), name, value), 1) else { fail serotype.rp.RpError.AuthenticationTooOld }
+            let .NeedsLogin(pending) = asked(p.server, changed(plain_request(), name, value), 1) else { fail serotype.rp.Error.AuthenticationTooOld }
             // Coming back without having signed in changes nothing.
             assert complete_authorization(p.server, pending, .Some("session-alice"), NOW + 5, seed(2)) is .NeedsLogin(_)
             assert complete_authorization(p.server, pending, .None, NOW + 5, seed(2)) is .NeedsLogin(_)
             SessionStore.save_session(alice_session(NOW + 5))?
             assert redirected_error(complete_authorization(p.server, pending, .Some("session-alice"), NOW + 6, seed(3)))? == "no error"
         }
-        let .NeedsConsent(again) = asked(p.server, changed(plain_request(), "prompt", "consent"), 4) else { fail serotype.rp.RpError.AuthenticationTooOld }
+        let .NeedsConsent(again) = asked(p.server, changed(plain_request(), "prompt", "consent"), 4) else { fail serotype.rp.Error.AuthenticationTooOld }
         assert complete_authorization(p.server, again, .Some("session-alice"), NOW, seed(5)) is .NeedsConsent(_)
         assert redirected_error(grant_consent(p.server, again, [], .Some("session-alice"), NOW, seed(6)))? == "no error"
     }
@@ -140,7 +140,7 @@ test "another user cannot complete a request made for one" {
         let params = changed(plain_request(), "id_token_hint", hint ?? "")
         assert redirected_error(asked(p.server, params, 1))? == "no error"
         let out = p.server.handle(serotype.core.HttpRequest.get(serotype.core.append_query("$ISSUER/authorize", params)), .Some("session-bob"), NOW, seed(2))
-        let .NeedsLogin(pending) = out else { fail serotype.rp.RpError.SubjectMismatch }
+        let .NeedsLogin(pending) = out else { fail serotype.rp.Error.SubjectMismatch }
         assert redirected_error(complete_authorization(p.server, pending, .Some("session-bob"), NOW + 2, seed(3)))? == "login_required"
     }
 }
@@ -149,7 +149,7 @@ test "withheld scopes are not granted, and consent is remembered" {
     provide { Ports.Memory(new_state()) } {
         let p = pair(op_config(), client_metadata())?
         let (plan, tx) = serotype.rp.build_authorization_request(p.client, p.meta, serotype.rp.AuthStartOptions { scopes: ["openid", "email", "phone"] }, NOW, seed(1))?
-        let .NeedsConsent(pending) = browse(p, plan, 2)? else { fail serotype.rp.RpError.Replayed }
+        let .NeedsConsent(pending) = browse(p, plan, 2)? else { fail serotype.rp.Error.Replayed }
         let back = delivered(answered(grant_consent(p.server, pending, ["phone", "openid"], .Some("session-alice"), NOW, seed(3))))?
         let front = serotype.rp.verify_authorization_callback(p.client, p.meta, p.jwks, tx, back, NOW)?
         let tokens = exchanged(p, tx, front, 10)?
@@ -194,7 +194,7 @@ test "PKCE downgrade: a verifier without a challenge means the request was chang
     provide { Ports.Memory(new_state()) } {
         let p = pair(op_config(), client_metadata())?
         let (plan, tx) = serotype.rp.build_authorization_request(p.client, p.meta, serotype.rp.AuthStartOptions {}, NOW, seed(1))?
-        let .Redirect(url) = plan else { fail serotype.rp.RpError.Replayed }
+        let .Redirect(url) = plan else { fail serotype.rp.Error.Replayed }
         let stripped = changed(changed(serotype.core.HttpRequest.get(url).query()?, "code_challenge", ""), "code_challenge_method", "")
         let front = serotype.rp.verify_authorization_callback(p.client, p.meta, p.jwks, tx, authorized(p, .Redirect(serotype.core.append_query("$ISSUER/authorize", stripped)), 2)?, NOW)?
         assert error_of(sent(p.server, serotype.rp.build_token_exchange_request(p.client, p.meta, tx, front.code ?? "", .None, NOW, seed(3))?, 4)) == "invalid_grant"
@@ -207,7 +207,7 @@ test "the client refuses a response that is not the answer to its request" {
         let options = serotype.rp.AuthStartOptions { response_type: .CodeIdToken, max_age: .Some(200) }
         let (plan, tx) = serotype.rp.build_authorization_request(p.client, p.meta, options, NOW, seed(1))?
         let (_, other) = serotype.rp.build_authorization_request(p.client, p.meta, options, NOW, seed(2))?
-        let .Received(params) = authorized(p, plan, 10)? else { fail serotype.rp.RpError.Replayed }
+        let .Received(params) = authorized(p, plan, 10)? else { fail serotype.rp.Error.Replayed }
         assert (try { serotype.rp.verify_authorization_callback(p.client, p.meta, p.jwks, other, .Received(params.clone()), NOW)? }) is .Err(.StateMismatch)
         assert (try { serotype.rp.verify_authorization_callback(p.client, p.meta, p.jwks, tx, .Received(changed(params, "state", "")), NOW)? }) is .Err(.StateMismatch)
         let swapped = tx.clone()
@@ -283,7 +283,7 @@ test "a store that fails is a 503 for the client and a reason for the log" {
     provide { Ports.Memory(new_state()) } {
         let p = pair(op_config(), client_metadata())?
         provide { Broken } {
-            let .Failed { response, why } = asked(p.server, plain_request(), 1) else { fail serotype.rp.RpError.Replayed }
+            let .Failed { response, why } = asked(p.server, plain_request(), 1) else { fail serotype.rp.Error.Replayed }
             assert response.status == 503 && error_of(response) == "temporarily_unavailable" && !body_text(response).contains("disk") && why.contains("disk full")
         }
         // So is a call without enough entropy, before anything is issued.

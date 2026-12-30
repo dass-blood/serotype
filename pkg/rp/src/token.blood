@@ -19,8 +19,8 @@ pub struct TokenExchangeResult {
 // Requests.
 
 /// The exchange of an authorization code (RFC 6749 §4.1.3). `dpop_nonce` is the nonce of an earlier
-/// response or of `RpError.UseDpopNonce`.
-pub fn build_token_exchange_request(config: Config, meta: serotype.core.ProviderMetadata, tx: AuthTransaction, code: str, dpop_nonce: Option<str>, now: i64, entropy: [u8]) -> serotype.core.HttpRequest fails { RpError } {
+/// response or of `Error.UseDpopNonce`.
+pub fn build_token_exchange_request(config: Config, meta: serotype.core.ProviderMetadata, tx: AuthTransaction, code: str, dpop_nonce: Option<str>, now: i64, entropy: [u8]) -> serotype.core.HttpRequest fails { Error } {
     if !serotype.core.same_issuer(tx.issuer, meta.issuer) { fail .Core(.IssuerMismatch) }
     let form = grant_form(.AuthorizationCode)
     form.add("code", code)
@@ -30,7 +30,7 @@ pub fn build_token_exchange_request(config: Config, meta: serotype.core.Provider
 }
 
 /// A refresh (RFC 6749 §6). `scopes` may narrow what was granted; empty keeps it.
-pub fn build_refresh_token_request(config: Config, meta: serotype.core.ProviderMetadata, refresh_token: std.Redacted<str>, scopes: Vec<str>, dpop_nonce: Option<str>, now: i64, entropy: [u8]) -> serotype.core.HttpRequest fails { RpError } {
+pub fn build_refresh_token_request(config: Config, meta: serotype.core.ProviderMetadata, refresh_token: std.Redacted<str>, scopes: Vec<str>, dpop_nonce: Option<str>, now: i64, entropy: [u8]) -> serotype.core.HttpRequest fails { Error } {
     let form = grant_form(.RefreshToken)
     form.add("refresh_token", refresh_token.expose().to_owned())
     form.add_list("scope", scopes)
@@ -38,7 +38,7 @@ pub fn build_refresh_token_request(config: Config, meta: serotype.core.ProviderM
 }
 
 /// A token for the client itself (RFC 6749 §4.4).
-pub fn build_client_credentials_request(config: Config, meta: serotype.core.ProviderMetadata, scopes: Vec<str>, dpop_nonce: Option<str>, now: i64, entropy: [u8]) -> serotype.core.HttpRequest fails { RpError } {
+pub fn build_client_credentials_request(config: Config, meta: serotype.core.ProviderMetadata, scopes: Vec<str>, dpop_nonce: Option<str>, now: i64, entropy: [u8]) -> serotype.core.HttpRequest fails { Error } {
     if config.auth_method is .None { fail .NotAllowed("client credentials for a public client") }
     let form = grant_form(.ClientCredentials)
     form.add_list("scope", scopes)
@@ -51,9 +51,9 @@ priv fn grant_form(grant: serotype.core.GrantType) -> serotype.core.Params {
     form
 }
 
-priv fn token_request(config: Config, meta: serotype.core.ProviderMetadata, form: serotype.core.Params, dpop_nonce: Option<str>, now: i64, entropy: [u8]) -> serotype.core.HttpRequest fails { RpError } {
+priv fn token_request(config: Config, meta: serotype.core.ProviderMetadata, form: serotype.core.Params, dpop_nonce: Option<str>, now: i64, entropy: [u8]) -> serotype.core.HttpRequest fails { Error } {
     let rng = serotype.core.Entropy.new(entropy) catch { e => fail core_error(e) }
-    let req = authenticated_post(config, meta, endpoint(config, meta, "token_endpoint", meta.token_endpoint)?, form, now, mut rng)?
+    let req = authenticated_post(config, meta, endpoint(config, meta, "token_endpoint", meta.token_endpoint)?, assertion_algs(meta, []), form, now, mut rng)?
     add_dpop_proof(config, meta, mut req, .None, dpop_nonce, now, mut rng)?
     req
 }
@@ -63,7 +63,8 @@ priv fn token_request(config: Config, meta: serotype.core.ProviderMetadata, form
 /// Verifies the answer to a code exchange. `front_channel_sub` is the `sub` of the ID Token the
 /// authorization response of a hybrid flow carried. A `.UseDpopNonce` failure means: build the request
 /// again with that nonce, once.
-pub fn verify_token_response(config: Config, meta: serotype.core.ProviderMetadata, jwks: serotype.jose.Jwks, tx: AuthTransaction, resp: serotype.core.HttpResponse, front_channel_sub: Option<str>, now: i64) -> TokenExchangeResult fails { RpError } {
+pub fn verify_token_response(config: Config, meta: serotype.core.ProviderMetadata, jwks: serotype.jose.Jwks, tx: AuthTransaction, resp: serotype.core.HttpResponse, front_channel_sub: Option<str>, now: i64) -> TokenExchangeResult fails { Error } {
+    if !serotype.core.same_issuer(tx.issuer, meta.issuer) { fail .Core(.IssuerMismatch) }
     let out = verify_grant_response(config, meta, jwks, resp, IdTokenRules { nonce: tx.nonce.clone(), max_age: tx.max_age, sub: front_channel_sub.clone() }, now)?
     // The request always asks for `openid`.
     if out.id_token.is_none() { fail missing("id_token") }
@@ -72,32 +73,43 @@ pub fn verify_token_response(config: Config, meta: serotype.core.ProviderMetadat
 
 /// Verifies the answer to a refresh. A new ID Token must be about the same authentication as
 /// `original`, the first one of this grant (OpenID Connect Core §12.2).
-pub fn verify_refresh_token_response(config: Config, meta: serotype.core.ProviderMetadata, jwks: serotype.jose.Jwks, original: VerifiedIdToken, resp: serotype.core.HttpResponse, now: i64) -> TokenExchangeResult fails { RpError } {
+pub fn verify_refresh_token_response(config: Config, meta: serotype.core.ProviderMetadata, jwks: serotype.jose.Jwks, original: VerifiedIdToken, resp: serotype.core.HttpResponse, now: i64) -> TokenExchangeResult fails { Error } {
+    if !(original.claims.iss is .Some(iss) && serotype.core.same_issuer(iss, meta.issuer)) { fail .Core(.IssuerMismatch) }
     // A nonce is not repeated; if there is one it must be the first token's.
     let rules = IdTokenRules { nonce: original.nonce.clone(), nonce_optional: true, sub: .Some(original.sub.clone()) }
     let out = verify_grant_response(config, meta, jwks, resp, rules, now)?
     let .Some(fresh) = out.id_token else { return out }
     if fresh.auth_time.is_some() && fresh.auth_time != original.auth_time { fail invalid("auth_time") }
     if fresh.claims.iat is .Some(new) && original.claims.iat is .Some(old) && new < old { fail invalid("iat") }
-    for a in original.claims.aud {
-        if !fresh.claims.aud.contains(a) { fail invalid("aud") }
-    }
+    if !same_members(fresh.claims.aud, original.claims.aud) { fail invalid("aud") }
     if claim_str(fresh.claims, "azp")? != claim_str(original.claims, "azp")? { fail .AuthorizedPartyMismatch }
     out
 }
 
+/// The same values, in any order.
+priv fn same_members(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for x in a {
+        if !b.contains(x) { return false }
+    }
+    for x in b {
+        if !a.contains(x) { return false }
+    }
+    true
+}
+
 /// Reads the answer to a client credentials request, which has no ID Token.
-pub fn accept_client_credentials_response(config: Config, resp: serotype.core.HttpResponse) -> TokenExchangeResult fails { RpError } { read_token_response(config, resp)?.0 }
+pub fn accept_client_credentials_response(config: Config, resp: serotype.core.HttpResponse) -> TokenExchangeResult fails { Error } { read_token_response(config, resp)?.0 }
 
 /// Verifies any token response, with its ID Token if there is one.
-priv fn verify_grant_response(config: Config, meta: serotype.core.ProviderMetadata, jwks: serotype.jose.Jwks, resp: serotype.core.HttpResponse, rules: IdTokenRules, now: i64) -> TokenExchangeResult fails { RpError } {
+priv fn verify_grant_response(config: Config, meta: serotype.core.ProviderMetadata, jwks: serotype.jose.Jwks, resp: serotype.core.HttpResponse, rules: IdTokenRules, now: i64) -> TokenExchangeResult fails { Error } {
     let (out, raw) = read_token_response(config, resp)?
     if raw is .Some(token) { out.id_token = .Some(verify_id_token(config, meta, jwks, token, IdTokenRules { access_token: .Some(out.access_token.expose().to_owned()), ..rules.clone() }, now)?) }
     out
 }
 
 /// The members of a token response, and the ID Token still to be verified.
-priv fn read_token_response(config: Config, resp: serotype.core.HttpResponse) -> (TokenExchangeResult, Option<str>) fails { RpError } {
+priv fn read_token_response(config: Config, resp: serotype.core.HttpResponse) -> (TokenExchangeResult, Option<str>) fails { Error } {
     check_success(resp)?
     let v = serotype.jose.json_object(resp.body) catch { e => fail .Core(.Jose(e)) }
     let nonce = dpop_nonce(resp)?
@@ -121,7 +133,7 @@ priv fn read_token_response(config: Config, resp: serotype.core.HttpResponse) ->
 
 /// A client that proved a key wants its tokens bound to that key. A bearer token instead means the
 /// binding was lost on the way (RFC 9449 §5).
-priv fn check_token_type(config: Config, kind: str) fails { RpError } {
+priv fn check_token_type(config: Config, kind: str) fails { Error } {
     if config.dpop_key.is_some() {
         if !std.text.eq_ignore_ascii_case(kind, "DPoP") { fail .KeyBindingMismatch }
     } else if !std.text.eq_ignore_ascii_case(kind, "Bearer") { fail invalid("token_type") }

@@ -14,10 +14,10 @@ Package {
     name: "signin"
     entry: "signin.main"
     deps: [
-        Dep { name: "serotype.jose", source: .Git { url: "https://github.com/dass-blood/serotype.git", tag: "v0.1.0", path: "pkg/jose" }, caps: [.Fs, .Random] }
-        Dep { name: "serotype.core", source: .Git { url: "https://github.com/dass-blood/serotype.git", tag: "v0.1.0", path: "pkg/core" }, caps: [.Fs, .Random] }
-        Dep { name: "serotype.rp", source: .Git { url: "https://github.com/dass-blood/serotype.git", tag: "v0.1.0", path: "pkg/rp" }, caps: [.Fs, .Random] }
-        Dep { name: "serotype.op", source: .Git { url: "https://github.com/dass-blood/serotype.git", tag: "v0.1.0", path: "pkg/op" }, caps: [.Fs, .Random] }
+        Dep { name: "serotype.jose", source: .Git { url: "https://github.com/dass-blood/serotype.git", tag: "v0.2.0", path: "pkg/jose" }, caps: [.Fs, .Random] }
+        Dep { name: "serotype.core", source: .Git { url: "https://github.com/dass-blood/serotype.git", tag: "v0.2.0", path: "pkg/core" }, caps: [.Fs, .Random] }
+        Dep { name: "serotype.rp", source: .Git { url: "https://github.com/dass-blood/serotype.git", tag: "v0.2.0", path: "pkg/rp" }, caps: [.Fs, .Random] }
+        Dep { name: "serotype.op", source: .Git { url: "https://github.com/dass-blood/serotype.git", tag: "v0.2.0", path: "pkg/op" }, caps: [.Fs, .Random] }
     ]
     grants: [
         Grant { via: ["serotype.jose", "tls"], caps: [.Fs] }
@@ -34,11 +34,11 @@ Package {
     name: "login"
     entry: "login.main"
     deps: [
-        Dep { name: "serotype.jose", source: .Git { url: "https://github.com/dass-blood/serotype.git", tag: "v0.1.0", path: "pkg/jose" }, caps: [.Fs, .Random] }
-        Dep { name: "serotype.core", source: .Git { url: "https://github.com/dass-blood/serotype.git", tag: "v0.1.0", path: "pkg/core" }, caps: [.Fs, .Random] }
-        Dep { name: "serotype.rp", source: .Git { url: "https://github.com/dass-blood/serotype.git", tag: "v0.1.0", path: "pkg/rp" }, caps: [.Fs, .Random] }
-        Dep { name: "serotype.op", source: .Git { url: "https://github.com/dass-blood/serotype.git", tag: "v0.1.0", path: "pkg/op" }, caps: [.Fs, .Random] }
-        Dep { name: "serotype.web", source: .Git { url: "https://github.com/dass-blood/serotype.git", tag: "v0.1.0", path: "pkg/web" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "serotype.jose", source: .Git { url: "https://github.com/dass-blood/serotype.git", tag: "v0.2.0", path: "pkg/jose" }, caps: [.Fs, .Random] }
+        Dep { name: "serotype.core", source: .Git { url: "https://github.com/dass-blood/serotype.git", tag: "v0.2.0", path: "pkg/core" }, caps: [.Fs, .Random] }
+        Dep { name: "serotype.rp", source: .Git { url: "https://github.com/dass-blood/serotype.git", tag: "v0.2.0", path: "pkg/rp" }, caps: [.Fs, .Random] }
+        Dep { name: "serotype.op", source: .Git { url: "https://github.com/dass-blood/serotype.git", tag: "v0.2.0", path: "pkg/op" }, caps: [.Fs, .Random] }
+        Dep { name: "serotype.web", source: .Git { url: "https://github.com/dass-blood/serotype.git", tag: "v0.2.0", path: "pkg/web" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     grants: [
@@ -77,7 +77,7 @@ Package {
     deps: [
         Dep {
             name: "serotype.rp"
-            source: .Git { url: "https://github.com/dass-blood/serotype.git", tag: "v0.1.0", path: "pkg/rp" }
+            source: .Git { url: "https://github.com/dass-blood/serotype.git", tag: "v0.2.0", path: "pkg/rp" }
             caps: [.Fs, .Random]
         }
     ]

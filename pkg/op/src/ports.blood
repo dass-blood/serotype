@@ -139,7 +139,7 @@ pub struct UserRecord {
 pub shareable service ClientStore {
     fn find_client(client_id: str) -> Option<RegisteredClient> fails { StoreError };
     fn save_client(client: RegisteredClient) fails { StoreError };
-    /// Also forgets the consents given to it.
+    /// `SessionStore.revoke_client_consents` goes with it.
     fn remove_client(client_id: str) fails { StoreError };
 }
 
@@ -166,7 +166,8 @@ pub shareable service GrantStore {
     /// Marks the token used. False when it already was, or is gone.
     fn use_refresh(key: str) -> bool fails { StoreError };
 
-    /// Revokes every code and token of the grant, and refuses new ones until `until`.
+    /// Revokes every code and token of the grant, and refuses new ones until `until`, or later when an
+    /// earlier call said so.
     fn revoke_grant(grant_id: str, until: i64) fails { StoreError };
     /// Revokes every grant of the session that lacks `offline_access`, in the same way.
     fn revoke_session(session_id: str, until: i64) fails { StoreError };
@@ -184,7 +185,7 @@ pub shareable service GrantStore {
     fn remove_pending(key: str) fails { StoreError };
 
     /// Records that `jti` was seen in `namespace`. False when it was seen before and has not expired:
-    /// the caller refuses the message then.
+    /// the caller refuses the message then. A store with no room left fails; it never forgets a live one.
     fn consume_jti(scope: str, jti: str, expires_at: i64, now: i64) -> bool fails { StoreError };
     /// Forgets everything that expired. Call it from time to time.
     fn prune(now: i64) fails { StoreError };
@@ -196,12 +197,19 @@ pub shareable service SessionStore {
     fn find_session(session_id: str) -> Option<Session> fails { StoreError };
     /// Adds a client to the session. False when the session is gone.
     fn join_session(session_id: str, client_id: str) -> bool fails { StoreError };
+    /// Records a new authentication of the session's own user, and nothing else: the clients that join at
+    /// the same moment must not get lost. False when the session is gone.
+    fn update_session_auth(session_id: str, auth_time: i64, acr: Option<str>, amr: Vec<str>, expires_at: i64) -> bool fails { StoreError };
     /// Removes the session and returns it; none when someone else did.
     fn end_session(session_id: str) -> Option<Session> fails { StoreError };
     fn find_consent(sub: str, client_id: str) -> Option<Consent> fails { StoreError };
     /// Replaces any earlier one.
     fn save_consent(consent: Consent) fails { StoreError };
     fn revoke_consent(sub: str, client_id: str) fails { StoreError };
+    /// Forgets what every user allowed this client, so that a new client by the same name starts anew.
+    fn revoke_client_consents(client_id: str) fails { StoreError };
+    /// Forgets the sessions that expired. Call it when `GrantStore.prune` is called.
+    fn prune_sessions(now: i64) fails { StoreError };
 }
 
 pub shareable service UserStore {

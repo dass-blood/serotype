@@ -73,8 +73,9 @@ pub fn IntrospectionResponse.to_json(r: IntrospectionResponse) -> str {
     w.finish()
 }
 
-pub fn IntrospectionResponse.parse(json: [u8]) -> IntrospectionResponse fails { OidcError } {
-    let v = json_doc(json)?
+pub fn IntrospectionResponse.parse(json: [u8]) -> IntrospectionResponse fails { OidcError } { read_introspection(json_doc(json)?)? }
+
+priv fn read_introspection(v: std.json.Value) -> IntrospectionResponse fails { OidcError } {
     let .Some(active) = bool_field(v, "active")? else { fail .Missing("active") }
     if !active { return IntrospectionResponse.inactive() }
     let r = IntrospectionResponse {
@@ -401,6 +402,7 @@ pub fn open_signed_backchannel_request<K: serotype.jose.KeySource>(form: Params,
     }
     let v = serotype.jose.jwt_verify(token, keys, policy) catch { e => fail bad_request("signed request: ${e.message()}") }
     if v.header.typ is .Some(t) && !serotype.jose.media_type_eq(t, REQUEST_OBJECT_TYP) && !serotype.jose.media_type_eq(t, "JWT") { fail bad_request("unexpected signed request type") }
+    if request_fault(v.claims, p) is .Some(why) { fail bad_request("signed request: $why") }
     let inner = params_of_claims(v.claims.all, ["iss", "aud", "exp", "nbf", "iat", "jti"]) catch { e => fail bad_request("signed request: ${e.message()}") }
     // A front-channel request object is signed with the same key and may carry a login_hint too.
     if inner.has("response_type") { fail bad_request("this is an authorization request object") }
@@ -487,13 +489,19 @@ pub fn CibaNotification.to_request(n: CibaNotification, endpoint: str, notificat
     r
 }
 
-/// Reads a notification on the client's side. The bearer token must be the one the client sent with
-/// the request; a mismatch is `invalid_token`, and nothing in the body is looked at.
+/// Reads a notification on the client's side: a JSON POST (CIBA Core §10.2) whose bearer token is the
+/// one the client sent with the request. A mismatch is `invalid_token`, and nothing in the body is
+/// looked at.
 pub fn CibaNotification.receive(req: HttpRequest, notification_token: std.Redacted<str>) -> CibaNotification fails { OAuthError } {
+    if !(req.method is .Post) { fail bad_request("expected POST") }
     let header = req.header("Authorization") catch { e => fail e.to_oauth(.InvalidRequest) }
     let value = header ?? ""
-    if value.len() <= 7 || !serotype.jose.media_type_eq(value[..6], "bearer") || value[6..7] != " " { fail OAuthError.new(.InvalidToken, "missing bearer token") }
-    verify_client_secret(std.Redacted.new(value[7..].clone()), notification_token) catch { _ => fail OAuthError.new(.InvalidToken, "wrong notification token") }
+    let space = value.find(" ") ?? value.len()
+    if space + 1 >= value.len() || !std.text.eq_ignore_ascii_case(value[..space], "Bearer") { fail OAuthError.new(.InvalidToken, "missing bearer token") }
+    verify_client_secret(std.Redacted.new(value[space + 1..].clone()), notification_token) catch { _ => fail OAuthError.new(.InvalidToken, "wrong notification token") }
+    let kind = (req.header("Content-Type") catch { e => fail e.to_oauth(.InvalidRequest) }) ?? ""
+    let end = kind.find(";") ?? kind.len()
+    if !std.text.eq_ignore_ascii_case(kind[..end].trim(), "application/json") { fail bad_request("expected a JSON body") }
     read_notification(req.body) catch { e => fail e.to_oauth(.InvalidRequest) }
 }
 

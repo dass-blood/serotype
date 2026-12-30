@@ -299,11 +299,12 @@ pub fn SecurityProfile.allowed_jws_algs(p: SecurityProfile) -> Vec<serotype.jose
     out
 }
 
-/// FAPI 2.0 Security Profile §5.3.2.1: `private_key_jwt` or mutual TLS, never a shared secret, never
-/// a public client.
+/// `Strict` has no HMAC algorithm, so `client_secret_jwt` cannot work under it. FAPI 2.0 Security
+/// Profile §5.3.2.1: `private_key_jwt` or mutual TLS, never a shared secret, never a public client.
 pub fn SecurityProfile.allows_client_auth(p: SecurityProfile, m: ClientAuthMethod) -> bool {
     match p {
-        .Standard | .Strict => true
+        .Standard => true
+        .Strict => !(m is .ClientSecretJwt)
         .Fapi2 => m is .PrivateKeyJwt | .TlsClientAuth | .SelfSignedTlsClientAuth
     }
 }

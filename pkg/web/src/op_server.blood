@@ -19,13 +19,19 @@ pub struct OpOptions {
     /// The authentication context a password reaches, as named in `acr_values_supported`.
     pub password_acr: Option<str> = .None
     /// Fetches the `jwks_uri` and `sector_identifier_uri` of clients that register themselves. The
-    /// addresses are the client's to choose, so `http.Client` must refuse private ones.
+    /// addresses are the client's to choose, so `http.Client` must refuse private ones: provide it over
+    /// `GuardedLookup`. That goes for a provider without this option too, because `OpApp.run_outbox` posts
+    /// to addresses out of registrations in any case.
     pub fetch_documents: bool = false
+    /// Where the TLS proxy in front of this server puts the client certificate it has verified. Every other
+    /// client can write that header as well, so the proxy must remove it from what comes in.
+    pub client_cert_header: ClientCertHeader = .None
     /// Starts the names of the cookies. Give each provider on one host its own.
     pub cookie_prefix: str = "serotype"
 }
 
-/// How many entries each table below holds at most. The oldest makes room for a new one.
+/// How many entries each table below holds at most. Of the waiting pages the oldest makes room for a new
+/// one; for the attempts see `count_attempt`.
 priv const MAX_ENTRIES: u64 = 10_000
 priv const MAX_QUEUED: u64 = 1_024
 
@@ -90,25 +96,37 @@ priv fn OpApp.with_state<R>(app: OpApp, f: |mut PageState| -> R) -> R { app.inne
 
 // Routes.
 
-/// Adds every route of the provider, numbered from `first_id` up, and returns the next free number. The
-/// ones that hash passwords or fetch documents run on `http.WorkerLane` when there is one.
+/// Adds every route of the provider, numbered from `first_id` up, and returns the next free number. What
+/// only reads the configuration is answered on the serving thread. Everything that asks a store, checks a
+/// password or a signature, signs, or fetches runs on `http.WorkerLane` when there is one.
+///
+/// Registration has routes only when the configuration allows it, and `check_session` only with session
+/// management.
 pub fn OpApp.add_routes(app: OpApp, mut b: http.RouterBuilder, first_id: u32) -> u32 fails { http.RouteConflict } {
     let p = app.server.config.paths
     let m = app.mount
     let id = first_id
-    for path in ["$m${p.discovery}", p.webfinger.clone(), "$m${p.jwks}", "$m${p.authorize}", "$m${p.userinfo}", "$m${p.logout}", "$m/login", "$m/consent", "$m/device", "$m/serotype.css", "$m${p.register}/{client}"] {
+    let light: Vec<str> = ["$m${p.discovery}", p.webfinger.clone(), "$m${p.jwks}", "$m/serotype.css"]
+    if app.server.config.enable_session_management { light.push("$m${p.check_session}") }
+    for path in light {
         b.add_with_plan(.Get, path, id, .Discard)?
         id += 1
     }
-    let form: http.BodyPlan = .Buffer { max_bytes: .Some(65_536) }
+    for path in [p.authorize.clone(), p.userinfo.clone(), p.logout.clone(), "/login", "/consent", "/device"] {
+        b.add_with_plan(.Get, "$m$path", id, .Worker { max_bytes: .Some(0) })?
+        id += 1
+    }
     for path in [p.authorize.clone(), p.userinfo.clone(), p.logout.clone(), p.par.clone(), p.token.clone(), p.introspect.clone(), p.revoke.clone(), p.device_authorization.clone(), p.backchannel_authentication.clone(), "/consent", "/device", "/logout/confirm"] {
-        b.add_with_plan(.Post, "$m$path", id, form)?
+        b.add_with_plan(.Post, "$m$path", id, .Worker { max_bytes: .Some(65_536) })?
         id += 1
     }
     b.add_with_plan(.Post, "$m/login", id, .Worker { max_bytes: .Some(16_384) })?
-    b.add_with_plan(.Post, "$m${p.register}", id + 1, .Worker { max_bytes: .Some(65_536) })?
+    id += 1
+    if !app.server.config.allow_dynamic_registration { return id }
+    b.add_with_plan(.Post, "$m${p.register}", id, .Worker { max_bytes: .Some(65_536) })?
+    b.add_with_plan(.Get, "$m${p.register}/{client}", id + 1, .Worker { max_bytes: .Some(0) })?
     b.add_with_plan(.Put, "$m${p.register}/{client}", id + 2, .Worker { max_bytes: .Some(65_536) })?
-    b.add_with_plan(.Delete, "$m${p.register}/{client}", id + 3, .Discard)?
+    b.add_with_plan(.Delete, "$m${p.register}/{client}", id + 3, .Worker { max_bytes: .Some(0) })?
     id + 4
 }
 
@@ -144,22 +162,33 @@ priv struct Visit {
     pub rng: serotype.core.Entropy
     /// Names this browser, whoever is signed in. Pages answer to the browser they were shown in.
     pub browser: Option<str>
+    /// The name of the session in the store: the hash of what the cookie says.
     pub session_id: Option<str>
+    /// The browser state of session management, when that is on.
+    pub opbs: Option<str>
     pub cookies: Vec<str>
 }
 
 /// Answers one request to the provider. A failure of a store or of the system's randomness is logged and
-/// becomes a 503.
+/// becomes a 503. The client certificate comes from `OpOptions.client_cert_header`, if that names one.
 pub fn OpApp.handle(app: OpApp, req: http.Request, body: http.CompletedBody) -> http.Response needs { serotype.op.Ports, std.sys.Clock, std.sys.Random, std.Log, http.Client } {
-    app.handle_with_cert(req, body, .None)
+    let .Ok(asked) = (try { core_request(req, body, app.origin, .None)? }) else { return app.unreadable() }
+    let .Ok(cert) = (try { app.options.client_cert_header.read(asked)? }) else {
+        std.Log.warn("client certificate header refused")
+        return http_response(serotype.core.OAuthError.new(.InvalidRequest, "the client certificate cannot be read").to_response())
+    }
+    asked.client_cert = cert
+    app.answer(asked)
 }
 
 /// `handle` for a connection on which the client has presented this certificate, in DER, and the TLS
-/// layer has verified that it holds the key.
+/// layer has verified that it holds the key. Headers are not asked for one.
 pub fn OpApp.handle_with_cert(app: OpApp, req: http.Request, body: http.CompletedBody, client_cert: Option<Vec<u8>>) -> http.Response needs { serotype.op.Ports, std.sys.Clock, std.sys.Random, std.Log, http.Client } {
-    let .Ok(asked) = (try { core_request(req, body, app.origin, client_cert)? }) else { return app.message(400, "This request cannot be read", "The address or a header is malformed.", .None) }
+    let .Ok(asked) = (try { core_request(req, body, app.origin, client_cert)? }) else { return app.unreadable() }
     app.answer(asked)
 }
+
+priv fn OpApp.unreadable(app: OpApp) -> http.Response { app.message(400, "This request cannot be read", "The address or a header is malformed.", .None) }
 
 /// `handle` for a request that is a plain value already.
 pub fn OpApp.answer(app: OpApp, req: serotype.core.HttpRequest) -> http.Response needs { serotype.op.Ports, std.sys.Clock, std.sys.Random, std.Log, http.Client } {
@@ -167,7 +196,14 @@ pub fn OpApp.answer(app: OpApp, req: serotype.core.HttpRequest) -> http.Response
         let rng = serotype.core.Entropy.new(std.sys.Random.bytes(32)?)?
         let now = now_secs()
         app.prune(now)?
-        let visit = Visit { browser: read_cookie(req, app.cookie_name("browser")), session_id: read_cookie(req, app.cookie_name("session")), req: req.clone(), now, rng, cookies: [] }
+        let session_id: Option<str> = .None
+        if read_cookie(req, app.cookie_name("session")) is .Some(raw) { session_id = .Some(hash_session_cookie(raw)) }
+        let visit = Visit { browser: read_cookie(req, app.cookie_name("browser")), session_id, opbs: .None, req: req.clone(), now, rng, cookies: [] }
+        if app.server.config.enable_session_management {
+            visit.opbs = read_cookie(req, app.server.config.session_state_cookie)
+            // Signed in before this was turned on, or the browser has dropped one cookie of the two.
+            if visit.opbs.is_none() && visit.session_id.is_some() { app.renew_state(mut visit) }
+        }
         let out = app.route(mut visit)?
         for line in visit.cookies { out = out.with_added_header("Set-Cookie", line) }
         return out
@@ -180,7 +216,7 @@ pub fn OpApp.answer(app: OpApp, req: serotype.core.HttpRequest) -> http.Response
     app.message(503, "Something went wrong here", "Please try again in a moment.", .None)
 }
 
-priv fn OpApp.prune(app: OpApp, now: i64) needs { serotype.op.GrantStore } fails { serotype.op.StoreError } {
+priv fn OpApp.prune(app: OpApp, now: i64) needs { serotype.op.GrantStore, serotype.op.SessionStore } fails { serotype.op.StoreError } {
     let window = app.options.attempt_window_secs.to_i64()
     let due = app.with_state { mut s =>
         if now - s.pruned_at < 60 { return false }
@@ -190,15 +226,20 @@ priv fn OpApp.prune(app: OpApp, now: i64) needs { serotype.op.GrantStore } fails
         s.ciba.retain { p => p.expires_at > now }
         true
     }
-    if due { serotype.op.GrantStore.prune(now)? }
+    if due {
+        serotype.op.GrantStore.prune(now)?
+        serotype.op.SessionStore.prune_sessions(now)?
+    }
 }
 
+/// The path of a URL below the mount. Empty for one that is elsewhere: `/open` is not below `/op`.
 priv fn path_below(url: str, mount: str) -> str {
-    let end = url.find("?") ?? url.len()
-    let from = (url.find("://") ?? 0) + 3
-    let at = url[from..end].find("/") ?? return "/"
-    let path = url[from + at..end].clone()
-    if path.starts_with(mount) { path[mount.len()..].clone() } else { path }
+    let (_, at) = authority_of(url)
+    let path = url[at..url.find("?") ?? url.len()].clone()
+    if path.is_empty() { path = "/" }
+    if !path.starts_with(mount) { return "" }
+    let rest = path[mount.len()..].clone()
+    if rest.starts_with("/") { rest } else { "" }
 }
 
 priv fn OpApp.route(app: OpApp, mut visit: Visit) -> http.Response needs { serotype.op.Ports, std.Log, http.Client } fails { serotype.op.StoreError } {
@@ -215,7 +256,7 @@ priv fn OpApp.route(app: OpApp, mut visit: Visit) -> http.Response needs { serot
         "/logout/confirm" if post => app.decide_logout(mut visit)?
         path => {
             let entropy = visit.rng.bytes()
-            let outcome = app.server.handle(visit.req, visit.session_id, visit.now, entropy)
+            let outcome = app.server.handle_with(visit.req, visit.state(), visit.now, entropy)
             if outcome is .NeedsDocuments(urls) { return app.register_with(mut visit, urls)? }
             let page = path == app.server.config.paths.authorize || path == app.server.config.paths.logout
             app.settle(mut visit, outcome, page)?
@@ -240,7 +281,7 @@ priv fn OpApp.settle(app: OpApp, mut visit: Visit, outcome: serotype.op.Outcome,
             let txn = app.keep(mut visit, .Logout(pending.clone()))
             let client_name: Option<str> = .None
             if pending.client_id is .Some(id) { client_name = .Some(name_of_client(id)?) }
-            logout_page(LogoutPage { styles: app.styles(), action: "${app.mount}/logout/confirm?txn=$txn", csrf: app.csrf(visit, "logout:$txn"), client_name, form_target: pending.redirect_to.clone() })
+            logout_page(LogoutPage { styles: app.styles(), action: "${app.mount}/logout/confirm?txn=$txn", csrf: app.csrf(visit, "logout:$txn"), client_name, form_target: pending.post_logout_redirect_uri.clone() })
         }
         .LoggedOut { response, backchannel } => {
             for message in backchannel { app.queue(message) }
@@ -295,8 +336,21 @@ priv fn OpApp.set(app: OpApp, mut visit: Visit, what: str, value: str) {
     if set_cookie(app.cookie_name(what), value, app.cookie_scope(), .None) is .Some(line) { visit.cookies.push(line) }
 }
 
+/// What `serotype.op` has to know of the cookies.
+priv fn Visit.state(visit: Visit) -> serotype.op.BrowserState { serotype.op.BrowserState { session_id: visit.session_id.clone(), opbs: visit.opbs.clone() } }
+
+/// A new browser state: clients that compare notice that something has changed. It is drawn on its own,
+/// not made from the session, because every script on this origin can read it.
+priv fn OpApp.renew_state(app: OpApp, mut visit: Visit) {
+    if !app.server.config.enable_session_management { return }
+    let state = visit.rng.token()
+    if state_cookie(app.server.config.session_state_cookie, state, app.cookie_scope(), app.options.session_ttl_secs) is .Some(line) { visit.cookies.push(line) }
+    visit.opbs = .Some(state)
+}
+
 priv fn OpApp.forget_session(app: OpApp, mut visit: Visit) {
     visit.session_id = .None
+    app.renew_state(mut visit)
     if clear_cookie(app.cookie_name("session"), app.cookie_scope()) is .Some(line) { visit.cookies.push(line) }
 }
 
@@ -377,27 +431,37 @@ priv fn name_of_user(sub: str) -> str needs { serotype.op.UserStore } fails { se
 
 // Rate limits.
 
-/// Counts an attempt before it is made, so that many at once cannot slip through. False when there were
-/// too many.
 priv fn OpApp.attempt(app: OpApp, key: str, now: i64) -> bool {
     let (most, window) = (app.options.max_attempts, app.options.attempt_window_secs.to_i64())
-    app.with_state { mut s =>
-        let seen = s.attempts.get_cloned(key) ?? Attempts { count: 0, since: now }
-        if now - seen.since >= window { seen = Attempts { count: 0, since: now } }
-        if seen.count >= most { return false }
-        if s.attempts.len() >= MAX_ENTRIES && !s.attempts.contains(key) {
-            let oldest: Option<str> = .None
-            let at: i64 = 0
-            s.attempts.for_each { k, a => if oldest.is_none() || a.since < at {
-                oldest = .Some(k.clone())
-                at = a.since
+    app.with_state { mut s => count_attempt(mut s.attempts, key, most, window, now) }
+}
+
+/// Counts an attempt before it is made, so that many at once cannot slip through. False when there were
+/// too many.
+///
+/// A full table first loses what has expired, then the entry with the fewest attempts. One that has
+/// reached the limit stays: otherwise whoever fills the table with made-up names lifts the lock on the
+/// name they are after. When nothing but such entries is left, new names are refused.
+priv fn count_attempt(mut attempts: std.SecureMap<str, Attempts>, key: str, most: u64, window: i64, now: i64) -> bool {
+    let seen = attempts.get_cloned(key) ?? Attempts { count: 0, since: now }
+    if now - seen.since >= window { seen = Attempts { count: 0, since: now } }
+    if seen.count >= most { return false }
+    if attempts.len() >= MAX_ENTRIES && !attempts.contains(key) {
+        attempts.retain { _, a => now - a.since < window }
+        if attempts.len() >= MAX_ENTRIES {
+            let least: Option<str> = .None
+            let of = Attempts { count: most, since: 0 }
+            attempts.for_each { k, a => if a.count < of.count || (a.count < most && a.count == of.count && a.since < of.since) {
+                least = .Some(k.clone())
+                of = a
             } }
-            if oldest is .Some(k) { let _ = s.attempts.remove(k) }
+            let .Some(k) = least else { return false }
+            let _ = attempts.remove(k)
         }
-        seen.count += 1
-        s.attempts.insert(key.clone(), seen)
-        true
     }
+    seen.count += 1
+    attempts.insert(key.clone(), seen)
+    true
 }
 
 priv fn OpApp.forgive(app: OpApp, key: str) { app.with_state { mut s => { let _ = s.attempts.remove(key) } } }
@@ -426,8 +490,9 @@ priv fn OpApp.sign_in(app: OpApp, mut visit: Visit) -> http.Response needs { ser
     let .Some(step) = app.waiting(visit) else { return app.expired() }
     if !(step is .Login(_) | .Device(_)) { return app.expired() }
     let name = form.get("username") ?? ""
+    if name.len() > 256 { return app.show_login(mut visit, .Some("That user name is too long."), 400)? }
     let limit = "login:${std.text.ascii_lower_str(name.trim())}"
-    if name.len() > 256 || !app.attempt(limit, visit.now) {
+    if !app.attempt(limit, visit.now) {
         std.Log.warn("sign-in refused: too many attempts")
         return app.show_login(mut visit, .Some("Too many attempts. Wait a few minutes and try again."), 429)?.with_header("Retry-After", "${app.options.attempt_window_secs}")
     }
@@ -442,7 +507,7 @@ priv fn OpApp.sign_in(app: OpApp, mut visit: Visit) -> http.Response needs { ser
     match step {
         .Login(pending) => {
             let entropy = visit.rng.bytes()
-            app.settle(mut visit, serotype.op.complete_authorization(app.server, pending, visit.session_id, visit.now, entropy), true)?
+            app.settle(mut visit, serotype.op.complete_authorization_with(app.server, pending, visit.state(), visit.now, entropy), true)?
         }
         .Device(user_code) => app.redirect(if user_code.is_empty() { "/device" } else { "/device?user_code=${serotype.core.percent_encode(user_code)}" })
         _ => app.expired()
@@ -450,13 +515,15 @@ priv fn OpApp.sign_in(app: OpApp, mut visit: Visit) -> http.Response needs { ser
 }
 
 /// Starts the user's session. The same user signing in again keeps the old one, so clients that know it
-/// still hear of its end. Another user's is ended first.
+/// still hear of its end; only the authentication in it is replaced, and a client that joins at this moment
+/// is not lost. Another user's is ended first.
 priv fn OpApp.open_session(app: OpApp, mut visit: Visit, sub: str) needs { serotype.op.Ports, std.Log } fails { serotype.op.StoreError } {
-    let session = serotype.op.Session { session_id: visit.rng.token(), sub: sub.clone(), auth_time: visit.now, acr: app.options.password_acr.clone(), amr: ["pwd"], expires_at: visit.now + app.options.session_ttl_secs.to_i64() }
+    let until = visit.now + app.options.session_ttl_secs.to_i64()
+    let amr: Vec<str> = ["pwd"]
+    app.renew_state(mut visit)
     if live_session(visit)? is .Some(old) {
         if old.sub == sub {
-            session.session_id = old.session_id.clone()
-            session.clients = old.clients.clone()
+            if serotype.op.SessionStore.update_session_auth(old.session_id, visit.now, app.options.password_acr, amr, until)? { return }
         } else {
             let entropy = visit.rng.bytes()
             match serotype.op.confirm_logout(app.server, serotype.op.PendingLogout {}, old.session_id, visit.now, entropy) {
@@ -466,9 +533,12 @@ priv fn OpApp.open_session(app: OpApp, mut visit: Visit, sub: str) needs { serot
             }
         }
     }
-    serotype.op.SessionStore.save_session(session)?
-    app.set(mut visit, "session", session.session_id)
-    visit.session_id = .Some(session.session_id.clone())
+    // The value goes to the browser and its hash into the store. Nobody has both.
+    let raw = visit.rng.token()
+    let session_id = hash_session_cookie(raw)
+    serotype.op.SessionStore.save_session(serotype.op.Session { session_id: session_id.clone(), sub: sub.clone(), auth_time: visit.now, acr: app.options.password_acr.clone(), amr, expires_at: until })?
+    app.set(mut visit, "session", raw)
+    visit.session_id = .Some(session_id)
 }
 
 // Consent.
@@ -507,7 +577,7 @@ priv fn OpApp.decide_consent(app: OpApp, mut visit: Visit) -> http.Response need
     let entropy = visit.rng.bytes()
     if !approved { return app.settle(mut visit, serotype.op.deny_authorization(app.server, pending, visit.now, entropy), true)? }
     let same = live_session(visit)? is .Some(s) && s.sub == sub
-    let outcome = if same { serotype.op.grant_consent(app.server, pending, [], visit.session_id, visit.now, entropy) } else { serotype.op.complete_authorization(app.server, pending, visit.session_id, visit.now, entropy) }
+    let outcome = if same { serotype.op.grant_consent_with(app.server, pending, [], visit.state(), visit.now, entropy) } else { serotype.op.complete_authorization_with(app.server, pending, visit.state(), visit.now, entropy) }
     app.settle(mut visit, outcome, true)?
 }
 
@@ -543,17 +613,19 @@ priv fn OpApp.show_device(app: OpApp, mut visit: Visit, typed: str, error: Optio
 /// covers the code, so nothing is approved unseen.
 priv fn OpApp.decide_device(app: OpApp, mut visit: Visit) -> http.Response needs { serotype.op.Ports, std.Log } fails { serotype.op.StoreError } {
     let .Ok(form) = (try { visit.req.form()? }) else { return app.refused() }
-    let .Some(session) = live_session(visit)? else { return app.pause(mut visit, .Device(""), "/login") }
     let user_code = form.get("user_code") ?? ""
     let decision = form.get("decision") ?? "review"
-    let shown = "device:${session.session_id}:${serotype.core.normalize_user_code(user_code)}"
-    if !app.csrf_ok(visit, form, if decision == "review" { "device:${session.session_id}" } else { shown }) { return app.refused() }
+    let here = "device:${visit.session_id ?? ""}"
+    let shown = "$here:${serotype.core.normalize_user_code(user_code)}"
+    if !app.csrf_ok(visit, form, if decision == "review" { here } else { shown }) { return app.refused() }
+    let .Some(session) = live_session(visit)? else { return app.pause(mut visit, .Device(""), "/login") }
+    let unknown = "There is no such code, or it has expired. Check what your device shows."
+    if user_code.len() > 64 { return app.show_device(mut visit, "", .Some(unknown), 400)? }
     let limit = "device:${session.sub}"
-    if user_code.len() > 64 || !app.attempt(limit, visit.now) {
+    if !app.attempt(limit, visit.now) {
         std.Log.warn("device code refused: too many attempts")
         return app.show_device(mut visit, user_code, .Some("Too many attempts. Wait a few minutes and try again."), 429)?.with_header("Retry-After", "${app.options.attempt_window_secs}")
     }
-    let unknown = "There is no such code, or it has expired. Check what your device shows."
     let .Some(found) = serotype.op.find_device_request(user_code, visit.now)? else { return app.show_device(mut visit, user_code, .Some(unknown), 400)? }
     app.forgive(limit)
     let outcome = try {
@@ -636,6 +708,9 @@ priv fn OpApp.queue(app: OpApp, message: serotype.core.HttpRequest) needs { std.
 /// Delivers logout tokens and CIBA notifications until `close`. Run it in a task of its own, or in several
 /// so that one slow client does not hold up the others. The requests must not run on the thread that
 /// serves: a client on this same server could then never answer.
+///
+/// These are POST requests to addresses that stand in registrations, and they leave whether or not
+/// `OpOptions.fetch_documents` is set. Provide `http.Client` over `GuardedLookup` here too.
 pub fn OpApp.run_outbox(app: OpApp) needs { http.Client, std.Log } {
     loop {
         let next = app.inner.with { i => try { i.outbox.recv()? } }

@@ -46,9 +46,31 @@ priv fn find_token(token: str) -> Option<FoundToken> needs { GrantStore } fails 
     .None
 }
 
+// Session management.
+
+/// `session_state` for the page at `redirect_uri` (OpenID Connect Session Management §3.2). None for an
+/// app without an origin.
+priv fn session_state_for(client: RegisteredClient, redirect_uri: str, opbs: str, mut rng: serotype.core.Entropy) -> Option<str> {
+    let url = std.url.parse(redirect_uri) catch { std.Malformed { .. } => return .None }
+    if !(url.scheme == "https" || url.scheme == "http") { return .None }
+    .Some(serotype.core.session_state(serotype.core.SessionBinding { client_id: client.client_id.clone(), origin: url.origin(), op_browser_state: opbs.clone() }, rng.token()))
+}
+
+/// The provider's side of the check (§3.3): a client's page asks whether its `session_state` still fits
+/// the browser state cookie, and hears `changed`, `unchanged` or `error`. Everyone may frame it.
+priv fn check_session_page(config: Config) -> serotype.core.HttpResponse fails { serotype.core.OidcError } {
+    let script = "addEventListener('message',async e=>{let r='error';try{const i=e.data.lastIndexOf(' '),s=e.data.slice(i+1),d=s.indexOf('.');if(i>0&&d>0){const c=document.cookie.split('; ').find(x=>x.startsWith('${config.session_state_cookie}='))||'';const h=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(e.data.slice(0,i)+' '+e.origin+' '+c.slice(${config.session_state_cookie.len() + 1})+' '+s.slice(d+1)));r=btoa(String.fromCharCode(...new Uint8Array(h))).replace(/[+]/g,'-').replace(/[/]/g,'_').replace(/=/g,'')===s.slice(0,d)?'unchanged':'changed'}}catch(x){}if(e.source)e.source.postMessage(r,e.origin)})"
+    let hash = std.enc.base64_str(std.crypto.sha256(script), .Standard)
+    let out = public_json("text/html;charset=UTF-8", "<!DOCTYPE html>\n<html>\n<head><meta charset=\"utf-8\"/><title>Session check</title></head>\n<body><script>$script</script></body>\n</html>\n")
+    out.add_header("Content-Security-Policy", "default-src 'none'; script-src 'sha256-$hash'; base-uri 'none'")?
+    out.add_header("X-Content-Type-Options", "nosniff")?
+    out
+}
+
 /// Token introspection (RFC 7662). A client learns about its own tokens, a resource server about
-/// every one, and for all others the answer is the one for a token that never existed.
-priv fn introspect(server: Server, req: serotype.core.HttpRequest, now: i64) -> serotype.core.HttpResponse needs { ClientStore, GrantStore } fails { StoreError, serotype.core.OAuthError, serotype.core.OidcError } {
+/// every one, and for all others the answer is the one for a token that never existed. It is signed for
+/// a caller that asks for that with `Accept` (RFC 9701 §4).
+priv fn introspect(server: Server, req: serotype.core.HttpRequest, now: i64, mut rng: serotype.core.Entropy) -> serotype.core.HttpResponse needs { ClientStore, GrantStore } fails { StoreError, serotype.core.OAuthError, serotype.core.OidcError } {
     let caller = authenticate_client(server, req, server.config.paths.introspect, now)?.client
     if caller.is_public() { fail refuse(.InvalidClient, "introspection needs client authentication") }
     let asked = serotype.core.TokenReference.parse(req.form()?)?
@@ -71,7 +93,26 @@ priv fn introspect(server: Server, req: serotype.core.HttpRequest, now: i64) -> 
             }
         }
     }
-    serotype.core.HttpResponse.json(200, out.to_json())
+    if !wants_signed_introspection(req) { return serotype.core.HttpResponse.json(200, out.to_json()) }
+    let m = caller.metadata
+    let alg = default_alg(server)
+    if m.introspection_signed_response_alg is .Some(name) { alg = serotype.jose.JwsAlg.parse(name) catch { e => fail jose_failure(e) } }
+    let signed = serotype.core.SignedIntrospection { issuer: server.config.issuer.clone(), audience: caller.client_id.clone(), response: out, issued_at: now }.sign(alg, response_key(server, caller, alg)?)?
+    let token = nested(caller, signed, response_encryption(m.introspection_encrypted_response_alg, m.introspection_encrypted_response_enc)?, mut rng)?
+    let resp = serotype.core.HttpResponse { status: 200, headers: [serotype.core.Header { name: "Content-Type", value: serotype.core.INTROSPECTION_MEDIA_TYPE.clone() }], body: std.bytes.of_str(token) }
+    resp.set_no_store()
+    resp
+}
+
+/// Whether an `Accept` header names the signed form. Wildcards do not: those callers expect JSON.
+priv fn wants_signed_introspection(req: serotype.core.HttpRequest) -> bool {
+    for h in req.headers {
+        if !std.text.eq_ignore_ascii_case(h.name, "Accept") { continue }
+        for range in h.value.split(",") {
+            if std.text.eq_ignore_ascii_case(range[..range.find(";") ?? range.len()].trim(), serotype.core.INTROSPECTION_MEDIA_TYPE) { return true }
+        }
+    }
+    false
 }
 
 /// The binding as a `cnf` member.

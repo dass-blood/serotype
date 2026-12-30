@@ -37,16 +37,16 @@ test "key rotation: a new kid makes the client fetch the keys again, a retired k
         let rotated = p.clone()
         rotated.server = Server.new(op_config(), KeyRing.new([ec_key(2)?, ed_key(1)?], [ec_key(1)?], [])?)?
         let (plan, tx) = serotype.rp.build_authorization_request(p.client, p.meta, serotype.rp.AuthStartOptions { response_type: .CodeIdToken }, NOW, seed(2))?
-        let .Received(params) = authorized(rotated, plan, 10)? else { fail serotype.rp.RpError.StateMismatch }
+        let .Received(params) = authorized(rotated, plan, 10)? else { fail serotype.rp.Error.StateMismatch }
         let kid = serotype.rp.token_kid(params.get("id_token") ?? "")
         assert kid.is_some() && !cache.needs_refresh(kid, NOW + 10) && cache.needs_refresh(kid, NOW + 60)
-        let missed: Result<serotype.rp.CallbackResult, serotype.rp.RpError> = try { serotype.rp.verify_authorization_callback(p.client, p.meta, cache.jwks, tx, .Received(params.clone()), NOW)? }
+        let missed: Result<serotype.rp.CallbackResult, serotype.rp.Error> = try { serotype.rp.verify_authorization_callback(p.client, p.meta, cache.jwks, tx, .Received(params.clone()), NOW)? }
         assert missed is .Err(e) && cache.needs_refresh_after(e, NOW + 60) && !cache.needs_refresh_after(e, NOW + 10)
         cache.accept_response(sent(rotated.server, serotype.rp.build_jwks_request(p.meta)?, 3), NOW + 60)?
         assert serotype.rp.verify_authorization_callback(p.client, p.meta, cache.jwks, tx, .Received(params), NOW)?.id_token.is_some() && !cache.needs_refresh(kid, NOW + 1000)
 
         // The provider takes its own old token as a hint until the old key is gone for good.
-        let .Some(old) = before.tokens.id_token else { fail serotype.rp.RpError.NonceMismatch }
+        let .Some(old) = before.tokens.id_token else { fail serotype.rp.Error.NonceMismatch }
         let url = serotype.rp.build_logout_url(p.client, p.meta, .Some(old), .None, .None)?
         let forgetful = Server.new(op_config(), KeyRing.new([ec_key(2)?], [], [])?)?
         assert answered(forgetful.handle(serotype.core.HttpRequest.get(url), .Some("session-alice"), NOW, seed(4))).status == 400
@@ -146,7 +146,7 @@ test "a DPoP proof is used up at every endpoint" {
         let tokens = login(p, serotype.rp.AuthStartOptions {}, 100)?.tokens
         let req = serotype.rp.build_userinfo_request(p.client, p.meta, tokens.access_token, .None, NOW, seed(1))?
         assert sent(p.server, req, 2).status == 200
-        let replayed: Result<serotype.core.StandardClaims, serotype.rp.RpError> = try { serotype.rp.verify_userinfo_response(p.client, p.meta, p.jwks, "alice-1", sent(p.server, req, 3), NOW)? }
+        let replayed: Result<serotype.core.StandardClaims, serotype.rp.Error> = try { serotype.rp.verify_userinfo_response(p.client, p.meta, p.jwks, "alice-1", sent(p.server, req, 3), NOW)? }
         assert replayed is .Err(.Provider(e)) && e.code is .InvalidDpopProof
         // The same proof as another client's, or for another method, does not fit.
         let grant = serotype.rp.build_client_credentials_request(p.client, p.meta, [], .None, NOW, seed(4))?
@@ -169,6 +169,7 @@ test "the store in memory forgets what has expired and nothing else" {
         GrantStore.prune(NOW + 3600)?
         assert GrantStore.find_access(key)?.is_none() && GrantStore.find_refresh(refresh_key)?.is_some()
         GrantStore.prune(NOW + 2_592_000)?
+        SessionStore.prune_sessions(NOW + 2_592_000)?
         assert GrantStore.find_refresh(refresh_key)?.is_none() && SessionStore.find_session("session-alice")?.is_none() && ClientStore.find_client("c1")?.is_some()
         assert GrantStore.consume_jti("a", "j", NOW + 10, NOW)? && !GrantStore.consume_jti("a", "j", NOW + 10, NOW)? && GrantStore.consume_jti("b", "j", NOW + 10, NOW)? && GrantStore.consume_jti("a", "j", NOW + 20, NOW + 10)?
     }

@@ -26,7 +26,7 @@ pub fn base64url_encode(bytes: [u8]) -> str {
 
 /// Decodes `text`, refusing `=` padding, whitespace, characters outside the alphabet, a length of
 /// 1 modulo 4, and non-zero trailing bits.
-pub fn base64url_decode(text: [u8]) -> Vec<u8> fails { JoseError } {
+pub fn base64url_decode(text: [u8]) -> Vec<u8> fails { Error } {
     if text.len() % 4 == 1 { fail .MalformedBase64 }
     let out: Vec<u8> = Vec.with_capacity(text.len() / 4 * 3 + 2)
     let acc: u32 = 0

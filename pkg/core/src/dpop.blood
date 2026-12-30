@@ -80,6 +80,8 @@ pub struct DpopPolicy {
     /// The request the proof came with.
     pub method: HttpMethod
     pub url: str
+    /// Other URLs of the same endpoint, such as its mutual TLS alias (RFC 8705 §5).
+    pub url_aliases: Vec<str> = []
     pub now_epoch: i64
     /// How old and how far in the future `iat` may be. Their sum is how long a `jti` must be
     /// remembered.
@@ -120,7 +122,7 @@ pub fn verify_dpop_proof(proof: str, p: DpopPolicy) -> VerifiedDpop fails { OAut
         let max: u64 = 16_384
         let header = serotype.jose.jws_unverified_header(proof, max)?
         // Refused in there already if it holds a private or symmetric key.
-        let .Some(key) = header.jwk else { fail serotype.jose.JoseError.InvalidHeader("jwk") }
+        let .Some(key) = header.jwk else { fail serotype.jose.Error.InvalidHeader("jwk") }
         let bare = key.to_public()?
         bare.kid = .None
         let policy = serotype.jose.JwsPolicy { allowed_algs: algs, required_typ: .Some(DPOP_TYP), max_len: max }
@@ -131,7 +133,12 @@ pub fn verify_dpop_proof(proof: str, p: DpopPolicy) -> VerifiedDpop fails { OAut
     if jti.is_empty() || jti.len() > 512 { fail bad_proof("missing jti") }
     if !(proof_field(claims.all, "htm")? is .Some(m) && m == p.method.name()) { fail bad_proof("htm does not match the request") }
     let .Some(htu) = proof_field(claims.all, "htu")? else { fail bad_proof("missing htu") }
-    let same = try { normalize_htu(htu)? == normalize_htu(p.url)? } catch { _ => fail bad_proof("htu is not a URL") }
+    let same = try {
+        let named = normalize_htu(htu)?
+        let known = named == normalize_htu(p.url)?
+        for alias in p.url_aliases { known = known || named == normalize_htu(alias)? };
+        known
+    } catch { _ => fail bad_proof("htu is not a URL") }
     if !same { fail bad_proof("htu does not match the request") }
     let .Some(iat) = claims.iat else { fail bad_proof("missing iat") }
     if iat > std.i64.saturating_add(p.now_epoch, p.future_skew_secs) { fail bad_proof("DPoP proof is from the future") }

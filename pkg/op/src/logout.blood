@@ -6,8 +6,15 @@ namespace serotype.op
 pub struct PendingLogout {
     /// The client that asked, to name on the page.
     pub client_id: Option<str> = .None
-    /// Where to go afterwards. Checked against the registration, with `state` already in it.
-    pub redirect_to: Option<str> = .None
+    /// Where to go afterwards, as the client asked. It was registered then, and is checked again when the
+    /// user has confirmed.
+    pub post_logout_redirect_uri: Option<str> = .None
+    pub state: Option<str> = .None
+}
+
+/// The address to return to with `state` in it, while the client still has it registered.
+priv fn onward(client: RegisteredClient, pending: PendingLogout) -> Option<str> {
+    serotype.core.LogoutRequest { post_logout_redirect_uri: pending.post_logout_redirect_uri.clone(), state: pending.state.clone() }.redirect(client.metadata.post_logout_redirect_uris)
 }
 
 /// The end session endpoint, GET and POST. A request that proves with an `id_token_hint` that it comes
@@ -22,18 +29,21 @@ priv fn logout(server: Server, req: serotype.core.HttpRequest, session_id: Optio
         if client.is_none() { fail bad_request("unknown client") }
     }
     let pending = PendingLogout {}
+    let redirect_to: Option<str> = .None
     let hint: Option<serotype.jose.JwtClaims> = .None
     if client is .Some(known) {
         pending.client_id = .Some(known.client_id.clone())
-        if asked.id_token_hint is .Some(token) { hint = .Some(check_hint(server, known, token)?) }
+        if asked.id_token_hint is .Some(token) { hint = .Some(check_hint(server, known, token, now)?) }
         if asked.post_logout_redirect_uri.is_some() {
-            pending.redirect_to = asked.redirect(known.metadata.post_logout_redirect_uris)
-            if pending.redirect_to.is_none() { fail bad_request("post_logout_redirect_uri is not registered for this client") }
+            pending.post_logout_redirect_uri = asked.post_logout_redirect_uri.clone()
+            pending.state = asked.state.clone()
+            redirect_to = onward(known, pending)
+            if redirect_to.is_none() { fail bad_request("post_logout_redirect_uri is not registered for this client") }
         }
     } else if asked.id_token_hint.is_some() { fail bad_request("id_token_hint names no client") }
-    let .Some(session) = live_session(session_id, now)? else { return .LoggedOut { response: signed_out(pending.redirect_to, [])?, backchannel: [] } }
+    let .Some(session) = live_session(session_id, now)? else { return .LoggedOut { response: signed_out(redirect_to, [])?, backchannel: [] } }
     if !(client is .Some(known) && hint is .Some(claims) && names_session(server.config, known, claims, session)?) { return .NeedsLogoutConfirmation(pending) }
-    finish_logout(server, pending, session, now, mut rng)?
+    finish_logout(server, redirect_to, session, now, mut rng)?
 }
 
 /// The client an ID Token was issued to, unverified: only to know whose registration to check it with.
@@ -55,20 +65,22 @@ priv fn names_session(config: Config, client: RegisteredClient, claims: serotype
 /// Ends the session for good: after the user confirmed, or with `PendingLogout {}` whenever the provider
 /// has a reason of its own.
 pub fn confirm_logout(server: Server, pending: PendingLogout, session_id: str, now: i64, entropy: [u8]) -> Outcome needs { Ports } {
-    settle(server, .Logout(pending.clone()), .Some(session_id.clone()), now, entropy)
+    settle(server, .Logout(pending.clone()), BrowserState { session_id: .Some(session_id.clone()) }, now, entropy)
 }
 
 priv fn confirmed_logout(server: Server, pending: PendingLogout, session_id: Option<str>, now: i64, mut rng: serotype.core.Entropy) -> Outcome needs { Ports } fails { StoreError, serotype.core.OidcError } {
-    let .Some(session) = SessionStore.find_session(session_id ?? "")? else { return .LoggedOut { response: signed_out(pending.redirect_to, [])?, backchannel: [] } }
-    finish_logout(server, pending, session, now, mut rng)?
+    // An address the client no longer has gets no redirect, but the user is signed out all the same.
+    let redirect_to: Option<str> = if pending.client_id is .Some(id) && ClientStore.find_client(id)? is .Some(client) { onward(client, pending) } else { .None }
+    let .Some(session) = SessionStore.find_session(session_id ?? "")? else { return .LoggedOut { response: signed_out(redirect_to, [])?, backchannel: [] } }
+    finish_logout(server, redirect_to, session, now, mut rng)?
 }
 
 /// Removes the session first, then its tokens, then makes the messages: a client that is told finds
 /// nothing left to use.
-priv fn finish_logout(server: Server, pending: PendingLogout, session: Session, now: i64, mut rng: serotype.core.Entropy) -> Outcome needs { Ports } fails { StoreError, serotype.core.OidcError } {
+priv fn finish_logout(server: Server, redirect_to: Option<str>, session: Session, now: i64, mut rng: serotype.core.Entropy) -> Outcome needs { Ports } fails { StoreError, serotype.core.OidcError } {
     let c = server.config
     // The stored one: a client may have joined since the session was read.
-    let .Some(ended) = SessionStore.end_session(session.session_id)? else { return .LoggedOut { response: signed_out(pending.redirect_to, [])?, backchannel: [] } }
+    let .Some(ended) = SessionStore.end_session(session.session_id)? else { return .LoggedOut { response: signed_out(redirect_to, [])?, backchannel: [] } }
     GrantStore.revoke_session(ended.session_id, grant_horizon(c, now))?
     let frames: Vec<str> = []
     let backchannel: Vec<serotype.core.HttpRequest> = []
@@ -83,13 +95,13 @@ priv fn finish_logout(server: Server, pending: PendingLogout, session: Session, 
         if m.backchannel_logout_uri is .Some(uri) {
             let token = serotype.core.LogoutToken { issuer: c.issuer.clone(), client_id: id.clone(), sub: .Some(client_subject(client, c, ended.sub)?), sid: .Some(sid), jti: rng.token(), issued_at: now }
             let alg = client.id_token_alg
-            let key = if alg.is_symmetric() { serotype.core.client_secret_key(client_secret(client)?)? } else { server.keys.signing_key(alg)? }
+            let key = response_key(server, client, alg)?
             let form = serotype.core.Params.new()
             form.add("logout_token", token.sign(alg, key)?)
             backchannel.push(serotype.core.HttpRequest.post_form(uri, form))
         }
     }
-    .LoggedOut { response: signed_out(pending.redirect_to, frames)?, backchannel }
+    .LoggedOut { response: signed_out(redirect_to, frames)?, backchannel }
 }
 
 /// The last page: straight back to the client when nothing has to load first, otherwise the clients'

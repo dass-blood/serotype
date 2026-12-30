@@ -5,14 +5,14 @@ priv fn allow(algs: Vec<JwsAlg>) -> JwsPolicy { JwsPolicy { allowed_algs: algs.c
 priv fn allow_all() -> JwsPolicy { allow(JWS_ALGS.to_vec()) }
 
 /// A compact token with an arbitrary header text and a signature that would be right for it.
-priv fn forged(header: str, payload: str, secret: [u8]) -> str fails { JoseError } {
+priv fn forged(header: str, payload: str, secret: [u8]) -> str fails { Error } {
     let input = "${base64url_encode(std.bytes.of_str(header))}.${base64url_encode(std.bytes.of_str(payload))}"
     "$input.${base64url_encode(hmac_sign(.Sha256, secret, input)?)}"
 }
 
 priv const SECRET: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
-priv fn key_for(alg: JwsAlg) -> Jwk fails { JoseError } {
+priv fn key_for(alg: JwsAlg) -> Jwk fails { Error } {
     let e = Vec.filled<u8>(32, 0x44)
     if alg.is_symmetric() { return Jwk.from_oct(SECRET)? }
     if alg.is_rsa() { return Jwk.from_pem(PEM_RSA2048)? }
@@ -45,7 +45,7 @@ test "JWS: RFC 8037 A.4 reproduces byte for byte" {
 }
 
 /// Round-trips the RSA algorithms or all the others, and refuses every tampered part.
-priv fn check_every_jws(rsa: bool) fails { JoseError } {
+priv fn check_every_jws(rsa: bool) fails { Error } {
     for alg in JWS_ALGS {
         if alg.is_rsa() != rsa { continue }
         let key = key_for(alg)?
@@ -249,4 +249,27 @@ test "keys: weak HMAC keys and restricted keys are refused" {
     assert (try { jws_sign_compact(JwsHeader { alg: .RS256 }, "x", ps_only)? }) is .Err(.KeyMismatch(_))
     let rs = jws_sign_compact(JwsHeader { alg: .RS256 }, "x", key_for(.RS256)?)?
     assert (try { jws_verify_compact(rs, ps_only, allow_all())? }) is .Err(.KeyMismatch(_))
+}
+
+test "typ: multibyte text at the prefix boundary is compared, not cut" {
+    // Byte 12, where `application/` would end, falls inside a character.
+    for t in ["applicationé/x", "applicatio€/jwt", "aaaaaaaaaa😀zz", "aéééééééé"] {
+        assert !media_type_eq(t, "JWT") && !media_type_eq("JWT", t) && media_type_eq(t, t)
+        let token = forged("{\"alg\":\"HS256\",\"typ\":\"$t\"}", "{}", SECRET)?
+        let p = allow([.HS256])
+        p.required_typ = .Some("dpop+jwt")
+        assert (try { jws_verify_compact(token, Jwk.from_oct(SECRET)?, p)? }) is .Err(.InvalidType(_))
+    }
+    assert media_type_eq("application/é", "é")
+}
+
+test "crit: a producer cannot name a registered parameter" {
+    // `epk` belongs to JWE, so it is not a field here and only the `crit` rule can object.
+    let h = JwsHeader { alg: .HS256, crit: ["epk"], extra: [ExtraParam { name: "epk", value: .Bool(true) }] }
+    assert (try { jws_sign_compact(h, "x", Jwk.from_oct(SECRET)?)? }) is .Err(.InvalidCrit(_))
+}
+
+test "b64: an unsigned token cannot claim an unencoded payload" {
+    let h = JwsHeader { alg: .None, b64: .Some(false), crit: ["b64"] }
+    assert (try { jws_unsigned_compact(h, "x")? }) is .Err(.UnencodedPayload)
 }

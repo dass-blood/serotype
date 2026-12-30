@@ -96,8 +96,14 @@ pub fn encrypt_request_object(signed: str, header: serotype.jose.JweHeader, reci
     try { serotype.jose.jwt_encrypt(header, signed, recipient, entropy)? } catch { e => fail .Jose(e) }
 }
 
-/// The provider's decryption keys and what it accepts in the encryption layer.
-pub struct Decryption { pub keys: serotype.jose.Jwks, pub policy: serotype.jose.JwePolicy }
+/// The receiver's decryption keys and what it accepts in the encryption layer.
+pub struct Decryption {
+    pub keys: serotype.jose.Jwks
+    pub policy: serotype.jose.JwePolicy
+    /// Refuses a token that is only signed. For a relying party that registered an encryption algorithm.
+    /// A provider leaves it clear: a client may always send a plain request object (OpenID Connect DCR §2).
+    pub require_encryption: bool = false
+}
 
 pub struct RequestObjectPolicy {
     pub client_id: str
@@ -112,6 +118,8 @@ pub struct RequestObjectPolicy {
     pub require_nbf: bool = false
     /// Requires `typ: oauth-authz-req+jwt` instead of also accepting `JWT` or nothing.
     pub require_typ: bool = false
+    /// How far ahead `exp` may be. It bounds how long a used request must be remembered.
+    pub max_lifetime_secs: i64 = 3600
     /// OpenID Connect Core §6.1 lets parameters outside the object fill gaps. RFC 9101 §5 forbids it, and
     /// so does this default: only signed parameters count.
     pub combine_outer: bool = false
@@ -146,12 +154,7 @@ pub fn open_request_object<K: serotype.jose.KeySource>(token: str, keys: K, oute
     let c = v.claims
     if c.iss is .Some(iss) && iss != p.client_id { fail bad_request_object("iss is not the client") }
     if !c.aud.is_empty() && !c.aud.contains(p.issuer) { fail bad_request_object("aud is not this issuer") }
-    if p.require_nbf {
-        let .Some(nbf) = c.nbf else { fail bad_request_object("missing nbf") }
-        let .Some(exp) = c.exp else { fail bad_request_object("missing exp") }
-        if std.i64.saturating_sub(p.now_epoch, nbf) > 3600 + p.clock_skew_secs { fail bad_request_object("nbf is too old") }
-        if std.i64.saturating_sub(exp, nbf) > 3600 { fail bad_request_object("lifetime is too long") }
-    }
+    if request_fault(c, p) is .Some(why) { fail bad_request_object(why) }
     let inner = params_of_claims(c.all, ["iss", "aud", "exp", "nbf", "iat", "jti", "sub"]) catch { e => fail bad_request_object("request object: ${e.message()}") }
     if inner.has("request") || inner.has("request_uri") { fail bad_request_object("nested request object") }
     let .Some(client_id) = inner.get("client_id") else { fail bad_request_object("missing client_id") }
@@ -168,13 +171,26 @@ pub fn open_request_object<K: serotype.jose.KeySource>(token: str, keys: K, oute
     VerifiedRequest { params: inner, jti: c.jti, expires_at: c.exp }
 }
 
+/// What is wrong with the dates or the `jti` of a signed request, for both kinds of it.
+priv fn request_fault(c: serotype.jose.JwtClaims, p: RequestObjectPolicy) -> Option<str> {
+    if c.jti is .Some(id) && id.is_empty() { return .Some("empty jti") }
+    if c.exp is .Some(exp) && std.i64.saturating_sub(exp, p.now_epoch) > std.i64.saturating_add(p.max_lifetime_secs, p.clock_skew_secs) { return .Some("exp is too far ahead") }
+    if !p.require_nbf { return .None }
+    let .Some(nbf) = c.nbf else { return .Some("missing nbf") }
+    let .Some(exp) = c.exp else { return .Some("missing exp") }
+    if std.i64.saturating_sub(p.now_epoch, nbf) > std.i64.saturating_add(3600, p.clock_skew_secs) { return .Some("nbf is too old") }
+    if std.i64.saturating_sub(exp, nbf) > 3600 { return .Some("lifetime is too long") }
+    .None
+}
+
 /// Verifies a JWT that may be nested in a JWE, by the number of its parts.
-priv fn open_jwt<K: serotype.jose.KeySource>(token: str, keys: K, policy: serotype.jose.JwtValidationPolicy, decryption: Option<Decryption>) -> serotype.jose.VerifiedJwt fails { serotype.jose.JoseError } {
+priv fn open_jwt<K: serotype.jose.KeySource>(token: str, keys: K, policy: serotype.jose.JwtValidationPolicy, decryption: Option<Decryption>) -> serotype.jose.VerifiedJwt fails { serotype.jose.Error } {
     let dots: u64 = 0
     for c in std.bytes.of_str(token) {
         if c == '.' { dots += 1 }
     }
     if dots == 4 && decryption is .Some(d) { return serotype.jose.jwt_decrypt_verify(token, d.keys, d.policy, keys, policy)?.inner }
+    if decryption is .Some(d) && d.require_encryption { fail .NotEncrypted }
     serotype.jose.jwt_verify(token, keys, policy)?
 }
 
@@ -275,6 +291,8 @@ pub fn open_jarm<K: serotype.jose.KeySource>(token: str, keys: K, p: JarmPolicy,
         expected_issuer: .Some(p.issuer.clone()), expected_audience: .Some(p.client_id.clone()),
     }
     let v = open_jwt(token, keys, policy, decryption) catch { e => fail .Jose(e) }
+    // The same key signs ID Tokens, logout tokens and access tokens, and each of those says what it is.
+    if v.header.typ is .Some(t) && !serotype.jose.media_type_eq(t, "JWT") { fail .Jose(serotype.jose.Error.InvalidType("JWT")) }
     params_of_claims(v.claims.all, ["iss", "aud", "exp", "iat", "nbf", "jti"])?
 }
 
@@ -310,7 +328,8 @@ pub fn form_post_html(redirect_uri: str, params: Params) -> str fails { OidcErro
 
 /// The authorization response as HTTP, by the mode in force. For the `.jwt` modes `params` is just
 /// `response`, holding the JWT of `JarmResponse.sign`. The form page comes with a policy that lets
-/// its one script run and nothing else.
+/// its one script run and nothing else, and may not be framed. It has no `form-action`: browsers apply
+/// that to the redirects after the POST too, which are the client's business.
 pub fn authorization_response(redirect_uri: str, mode: ResponseMode, params: Params) -> HttpResponse fails { OidcError } {
     if mode.is_jwt() && !(params.items.len() == 1 && params.has("response")) { fail .Invalid("JARM response parameters") }
     match mode {
@@ -319,7 +338,9 @@ pub fn authorization_response(redirect_uri: str, mode: ResponseMode, params: Par
         .FormPost | .FormPostJwt => {
             let r = HttpResponse { status: 200, headers: [Header { name: "Content-Type", value: "text/html;charset=UTF-8" }], body: std.bytes.of_str(form_post_html(redirect_uri, params)?) }
             let hash = std.enc.base64_str(std.crypto.sha256(SUBMIT_SCRIPT), .Standard)
-            r.add_header("Content-Security-Policy", "default-src 'none'; script-src 'sha256-$hash'; base-uri 'none'")?
+            r.add_header("Content-Security-Policy", "default-src 'none'; script-src 'sha256-$hash'; base-uri 'none'; frame-ancestors 'none'")?
+            r.add_header("X-Frame-Options", "DENY")?
+            r.add_header("X-Content-Type-Options", "nosniff")?
             r.add_header("Referrer-Policy", "no-referrer")?
             r.set_no_store()
             r

@@ -50,8 +50,10 @@ jobs:
         if: github.ref_type == 'tag'
         shell: bash
         run: |
-          for manifest in pkg/*/package.blood examples/demo_server/package.blood; do
-            if ! grep -qF "version: \"${GITHUB_REF_NAME#v}\"" "$manifest"; then
+          version=${GITHUB_REF_NAME#v}
+          for manifest in pkg/*/package.blood examples/demo_server/package.blood tests/conformance/package.blood; do
+            # The version of the package, not that of a dependency further in.
+            if ! grep -q "^    version: \"${version//./\\.}\"" "$manifest"; then
               echo "::error file=$manifest::$GITHUB_REF_NAME does not match the version in $manifest"
               exit 1
             fi
@@ -132,13 +134,18 @@ jobs:
       - name: Verify the archives
         working-directory: dist
         run: sha256sum --strict -c SHA256SUMS.txt
-      # A second attempt finds the release of the first, maybe still a draft, and completes it.
+      # `gh release create` uploads to a draft and publishes it last. A second attempt completes such a
+      # draft. What is published stays as it is: people may have checked those files already.
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            if [ "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)" != true ]; then
+              echo "::error::$GITHUB_REF_NAME is published already. Its files are not replaced; release a new version."
+              exit 1
+            fi
             gh release upload "$GITHUB_REF_NAME" dist/* --clobber
             gh release edit "$GITHUB_REF_NAME" --draft=false
           else

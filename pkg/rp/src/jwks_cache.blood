@@ -36,9 +36,10 @@ pub fn JwksCache.needs_refresh(c: JwksCache, kid: Option<str>, now: i64) -> bool
 }
 
 /// Whether a failed verification may be due to keys this cache does not have yet: fetch them and
-/// verify the same response again, once. It also covers encrypted tokens, whose `kid` is not visible.
-pub fn JwksCache.needs_refresh_after(c: JwksCache, error: RpError, now: i64) -> bool {
-    if !(error is .Core(.Jose(.NoMatchingKey))) { return false }
+/// verify the same response again, once. It also covers encrypted tokens, whose `kid` is not visible,
+/// and a provider that rotates keys without a `kid`, where the old key only fails to verify.
+pub fn JwksCache.needs_refresh_after(c: JwksCache, error: Error, now: i64) -> bool {
+    if !(error is .Core(.Jose(.NoMatchingKey | .BadSignature))) { return false }
     if elapsed(c.attempted_at, now) is .Some(n) { n >= c.min_refresh_interval_secs } else { true }
 }
 

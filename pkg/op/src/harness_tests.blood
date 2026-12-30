@@ -15,15 +15,15 @@ priv fn seed(n: u64) -> Vec<u8> {
     out
 }
 
-priv fn ec_key(n: u64) -> serotype.jose.Jwk fails { serotype.jose.JoseError } { serotype.jose.Jwk.generate(.P256, seed(1000 + n))?.with_thumbprint_kid() }
+priv fn ec_key(n: u64) -> serotype.jose.Jwk fails { serotype.jose.Error } { serotype.jose.Jwk.generate(.P256, seed(1000 + n))?.with_thumbprint_kid() }
 
-priv fn ed_key(n: u64) -> serotype.jose.Jwk fails { serotype.jose.JoseError } { serotype.jose.Jwk.generate(.Ed25519, seed(2000 + n))?.with_thumbprint_kid() }
+priv fn ed_key(n: u64) -> serotype.jose.Jwk fails { serotype.jose.Error } { serotype.jose.Jwk.generate(.Ed25519, seed(2000 + n))?.with_thumbprint_kid() }
 
-priv fn op_keys() -> KeyRing fails { serotype.jose.JoseError, serotype.core.OidcError } { KeyRing.new([ec_key(1)?, ed_key(1)?], [], [serotype.jose.Jwk.generate(.P256, seed(3001))?])? }
+priv fn op_keys() -> KeyRing fails { serotype.jose.Error, serotype.core.OidcError } { KeyRing.new([ec_key(1)?, ed_key(1)?], [], [serotype.jose.Jwk.generate(.P256, seed(3001))?])? }
 
 priv fn op_config() -> Config { Config.new(ISSUER, std.Redacted.new(Vec.filled<u8>(32, 5)), map_key()) }
 
-priv fn op_server(config: Config) -> Server fails { serotype.jose.JoseError, serotype.core.OidcError } { Server.new(config.clone(), op_keys()?)? }
+priv fn op_server(config: Config) -> Server fails { serotype.jose.Error, serotype.core.OidcError } { Server.new(config.clone(), op_keys()?)? }
 
 /// Metadata of a client that may use everything a test does not say otherwise about.
 priv fn client_metadata() -> serotype.core.ClientMetadata {
@@ -62,11 +62,11 @@ priv struct Pair { server: Server, client: serotype.rp.Config, meta: serotype.co
 
 /// Registers a client with `metadata`, signs Alice in, and lets the client discover the provider over
 /// the wire.
-priv fn pair(config: Config, metadata: serotype.core.ClientMetadata) -> Pair needs { Ports } fails { StoreError, serotype.jose.JoseError, serotype.core.OidcError, serotype.core.OAuthError, serotype.rp.RpError } { pair_named(config, metadata, "c1")? }
+priv fn pair(config: Config, metadata: serotype.core.ClientMetadata) -> Pair needs { Ports } fails { StoreError, serotype.jose.Error, serotype.core.OidcError, serotype.core.OAuthError, serotype.rp.Error } { pair_named(config, metadata, "c1")? }
 
 priv const SECRET: str = "a secret of more than sixty-four characters, which is what HS512 needs to work"
 
-priv fn pair_named(config: Config, metadata: serotype.core.ClientMetadata, client_id: str) -> Pair needs { Ports } fails { StoreError, serotype.jose.JoseError, serotype.core.OidcError, serotype.core.OAuthError, serotype.rp.RpError } {
+priv fn pair_named(config: Config, metadata: serotype.core.ClientMetadata, client_id: str) -> Pair needs { Ports } fails { StoreError, serotype.jose.Error, serotype.core.OidcError, serotype.core.OAuthError, serotype.rp.Error } {
     let server = op_server(config)?
     let secret: Option<std.Redacted<str>> = if needs_secret(metadata) { .Some(std.Redacted.new(SECRET.clone())) } else { .None }
     let registered = RegisteredClient.new(server, client_id, secret, metadata)?
@@ -119,7 +119,7 @@ priv fn unescaped(text: str) -> str { text.replace("&lt;", "<").replace("&gt;", 
 
 /// Takes the client's plan to the provider as Alice's browser would, pushing first when the plan says
 /// so.
-priv fn browse(p: Pair, plan: serotype.rp.AuthRequestPlan, n: u64) -> Outcome needs { Ports } fails { serotype.rp.RpError } {
+priv fn browse(p: Pair, plan: serotype.rp.AuthRequestPlan, n: u64) -> Outcome needs { Ports } fails { serotype.rp.Error } {
     let url = match plan {
         .Redirect(url) => url.clone()
         .Push(request) => serotype.rp.finish_par_response(p.client, p.meta, sent(p.server, request, n + 5000))?
@@ -128,7 +128,7 @@ priv fn browse(p: Pair, plan: serotype.rp.AuthRequestPlan, n: u64) -> Outcome ne
 }
 
 /// The same with consent given on the way, down to what the client's callback receives.
-priv fn authorized(p: Pair, plan: serotype.rp.AuthRequestPlan, n: u64) -> serotype.rp.AuthCallback needs { Ports } fails { serotype.rp.RpError, serotype.core.OidcError, serotype.core.OAuthError } {
+priv fn authorized(p: Pair, plan: serotype.rp.AuthRequestPlan, n: u64) -> serotype.rp.AuthCallback needs { Ports } fails { serotype.rp.Error, serotype.core.OidcError, serotype.core.OAuthError } {
     let out = browse(p, plan, n)?
     if out is .NeedsConsent(pending) { return delivered(answered(grant_consent(p.server, pending, [], .Some("session-alice"), NOW, seed(n + 1))))? }
     delivered(answered(out))?
@@ -137,7 +137,7 @@ priv fn authorized(p: Pair, plan: serotype.rp.AuthRequestPlan, n: u64) -> seroty
 /// A finished login: what the callback and the token endpoint gave the client.
 priv struct Login { tx: serotype.rp.AuthTransaction, front: serotype.rp.CallbackResult, tokens: serotype.rp.TokenExchangeResult }
 
-priv fn login(p: Pair, options: serotype.rp.AuthStartOptions, n: u64) -> Login needs { Ports } fails { serotype.rp.RpError, serotype.core.OidcError, serotype.core.OAuthError } {
+priv fn login(p: Pair, options: serotype.rp.AuthStartOptions, n: u64) -> Login needs { Ports } fails { serotype.rp.Error, serotype.core.OidcError, serotype.core.OAuthError } {
     let (plan, tx) = serotype.rp.build_authorization_request(p.client, p.meta, options, NOW, seed(n))?
     let front = serotype.rp.verify_authorization_callback(p.client, p.meta, p.jwks, tx, authorized(p, plan, n + 10)?, NOW)?
     let tokens = exchanged(p, tx, front, n + 20)?
@@ -145,7 +145,7 @@ priv fn login(p: Pair, options: serotype.rp.AuthStartOptions, n: u64) -> Login n
 }
 
 /// Redeems the code of a callback, answering a demand for a DPoP nonce once.
-priv fn exchanged(p: Pair, tx: serotype.rp.AuthTransaction, front: serotype.rp.CallbackResult, n: u64) -> serotype.rp.TokenExchangeResult needs { Ports } fails { serotype.rp.RpError } {
+priv fn exchanged(p: Pair, tx: serotype.rp.AuthTransaction, front: serotype.rp.CallbackResult, n: u64) -> serotype.rp.TokenExchangeResult needs { Ports } fails { serotype.rp.Error } {
     let code = front.code.clone() ?? ""
     let sub: Option<str> = match front.id_token {
         .Some(t) => .Some(t.sub.clone())
@@ -153,7 +153,7 @@ priv fn exchanged(p: Pair, tx: serotype.rp.AuthTransaction, front: serotype.rp.C
     }
     let first = sent(p.server, with_cert(p, serotype.rp.build_token_exchange_request(p.client, p.meta, tx, code, .None, NOW, seed(n))?), n + 1)
     serotype.rp.verify_token_response(p.client, p.meta, p.jwks, tx, first, sub, NOW) catch {
-        serotype.rp.RpError.UseDpopNonce(nonce) => {
+        serotype.rp.Error.UseDpopNonce(nonce) => {
             let again = serotype.rp.build_token_exchange_request(p.client, p.meta, tx, code, .Some(nonce.clone()), NOW, seed(n + 2))?
             serotype.rp.verify_token_response(p.client, p.meta, p.jwks, tx, sent(p.server, with_cert(p, again), n + 3), sub, NOW)?
         }
@@ -170,7 +170,7 @@ priv fn with_cert(p: Pair, req: serotype.core.HttpRequest) -> serotype.core.Http
     out
 }
 
-priv fn user_claims(p: Pair, tokens: serotype.rp.TokenExchangeResult, n: u64) -> serotype.core.StandardClaims needs { Ports } fails { serotype.rp.RpError } {
+priv fn user_claims(p: Pair, tokens: serotype.rp.TokenExchangeResult, n: u64) -> serotype.core.StandardClaims needs { Ports } fails { serotype.rp.Error } {
     let sub = if tokens.id_token is .Some(t) { t.sub.clone() } else { "" }
     let req = serotype.rp.build_userinfo_request(p.client, p.meta, tokens.access_token, tokens.dpop_nonce, NOW, seed(n))?
     serotype.rp.verify_userinfo_response(p.client, p.meta, p.jwks, sub, sent(p.server, with_cert(p, req), n + 1), NOW)?

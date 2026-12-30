@@ -52,17 +52,19 @@ pub fn LogoutRequest.redirect(r: LogoutRequest, registered: Vec<str>) -> Option<
     .Some(append_query(uri, p))
 }
 
-/// Checks an `id_token_hint`: signature and issuer, but not expiry, since the session outlives its ID
-/// Token. With `client_id`, the token must have been issued to that client.
+/// Checks an `id_token_hint`: signature, issuer and the claims every ID Token has, but not expiry, since
+/// the session outlives its ID Token. A signed UserInfo response, which has no dates, and a logout
+/// token, which has `events`, are no ID Tokens. With `client_id`, the token must have been issued to that client.
 pub fn verify_id_token_hint<K: serotype.jose.KeySource>(token: str, keys: K, issuer: str, client_id: Option<str>, allowed_algs: Vec<serotype.jose.JwsAlg>) -> serotype.jose.JwtClaims fails { OAuthError } {
     let policy = serotype.jose.JwsPolicy { allowed_algs: allowed_algs.clone() }
     let claims = try {
         let v = serotype.jose.jws_verify_compact(token, keys, policy)?
         // A logout token names the same subject but is not an ID Token.
-        if v.header.typ is .Some(t) && !serotype.jose.media_type_eq(t, "JWT") { fail serotype.jose.JoseError.InvalidType("JWT") }
+        if v.header.typ is .Some(t) && !serotype.jose.media_type_eq(t, "JWT") { fail serotype.jose.Error.InvalidType("JWT") }
         serotype.jose.JwtClaims.parse(v.payload)?
     } catch { e => fail bad_request("id_token_hint: ${e.message()}") }
     if !(claims.iss is .Some(iss) && same_issuer(iss, issuer)) { fail bad_request("id_token_hint is from another issuer") }
+    if !(claims.sub is .Some(sub) && !sub.is_empty()) || claims.exp.is_none() || claims.iat.is_none() || claims.all.get_view("events").is_some() { fail bad_request("id_token_hint is not an ID Token") }
     if client_id is .Some(id) && !claims.aud.contains(id) { fail bad_request("id_token_hint is for another client") }
     claims
 }
@@ -172,6 +174,9 @@ pub fn verify_logout_token<K: serotype.jose.KeySource>(token: str, keys: K, p: L
     if !events.is_object() || !(event is .Some(e) && e.is_object()) { fail .Invalid("events") }
     let sid = str_field(c.all, "sid")?
     if c.sub.is_none() && sid.is_none() { fail .Missing("sub or sid") }
+    // An empty one names no session, and must not be taken for the absence that widens the logout.
+    if c.sub is .Some(sub) && sub.is_empty() { fail .Invalid("sub") }
+    if sid is .Some(id) && id.is_empty() { fail .Invalid("sid") }
     let .Some(jti) = c.jti else { fail .Missing("jti") }
     if jti.is_empty() { fail .Missing("jti") }
     let .Some(issued_at) = c.iat else { fail .Missing("iat") }

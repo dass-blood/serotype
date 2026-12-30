@@ -29,6 +29,10 @@ pub struct ClientMetadata {
     pub request_object_signing_alg: Option<str> = .None
     pub request_object_encryption_alg: Option<str> = .None
     pub request_object_encryption_enc: Option<str> = .None
+    /// How a resource server registered as a client wants introspection answers (RFC 9701 §6).
+    pub introspection_signed_response_alg: Option<str> = .None
+    pub introspection_encrypted_response_alg: Option<str> = .None
+    pub introspection_encrypted_response_enc: Option<str> = .None
     pub token_endpoint_auth_method: Option<str> = .None
     pub token_endpoint_auth_signing_alg: Option<str> = .None
     pub default_max_age: Option<u64> = .None
@@ -68,7 +72,7 @@ pub struct ClientMetadata {
 }
 
 /// The members with a field of their own.
-priv const CLIENT_MEMBERS: [str; 56] = [
+priv const CLIENT_MEMBERS: [str; 59] = [
     "redirect_uris", "response_types", "grant_types",
     "application_type", "contacts", "client_name",
     "logo_uri", "client_uri", "policy_uri",
@@ -87,7 +91,8 @@ priv const CLIENT_MEMBERS: [str; 56] = [
     "tls_client_certificate_bound_access_tokens", "tls_client_auth_subject_dn", "tls_client_auth_san_dns",
     "tls_client_auth_san_uri", "tls_client_auth_san_ip", "tls_client_auth_san_email",
     "backchannel_token_delivery_mode", "backchannel_client_notification_endpoint", "backchannel_authentication_request_signing_alg",
-    "backchannel_user_code_parameter", "authorization_details_types",
+    "backchannel_user_code_parameter", "authorization_details_types", "introspection_signed_response_alg",
+    "introspection_encrypted_response_alg", "introspection_encrypted_response_enc",
 ]
 
 /// What only the server assigns. In a request these are dropped, not kept as extras.
@@ -130,6 +135,9 @@ priv fn write_client(mut w: serotype.jose.JsonWriter, m: ClientMetadata) {
     w.opt_str("request_object_signing_alg", m.request_object_signing_alg)
     w.opt_str("request_object_encryption_alg", m.request_object_encryption_alg)
     w.opt_str("request_object_encryption_enc", m.request_object_encryption_enc)
+    w.opt_str("introspection_signed_response_alg", m.introspection_signed_response_alg)
+    w.opt_str("introspection_encrypted_response_alg", m.introspection_encrypted_response_alg)
+    w.opt_str("introspection_encrypted_response_enc", m.introspection_encrypted_response_enc)
     w.opt_str("token_endpoint_auth_method", m.token_endpoint_auth_method)
     w.opt_str("token_endpoint_auth_signing_alg", m.token_endpoint_auth_signing_alg)
     w.opt_uint("default_max_age", m.default_max_age)
@@ -206,6 +214,9 @@ priv fn read_client(v: std.json.Value) -> ClientMetadata fails { OidcError } {
     m.request_object_signing_alg = str_field(v, "request_object_signing_alg")?
     m.request_object_encryption_alg = str_field(v, "request_object_encryption_alg")?
     m.request_object_encryption_enc = str_field(v, "request_object_encryption_enc")?
+    m.introspection_signed_response_alg = str_field(v, "introspection_signed_response_alg")?
+    m.introspection_encrypted_response_alg = str_field(v, "introspection_encrypted_response_alg")?
+    m.introspection_encrypted_response_enc = str_field(v, "introspection_encrypted_response_enc")?
     m.token_endpoint_auth_method = str_field(v, "token_endpoint_auth_method")?
     m.token_endpoint_auth_signing_alg = str_field(v, "token_endpoint_auth_signing_alg")?
     m.default_max_age = uint_field(v, "default_max_age")?
@@ -384,7 +395,11 @@ priv fn check_client(m: ClientMetadata, p: RegistrationPolicy) fails { OidcError
         .Some(s) => SubjectType.parse(s)?
         .None => .Public
     }
-    if subject is .Pairwise && !m.redirect_uris.is_empty() { let _ = sector_identifier(m.sector_identifier_uri, m.redirect_uris)? }
+    // CIBA and the device flow name a user without ever redirecting; their sector must come from the
+    // sector identifier URI then (CIBA Core §4).
+    let grants = m.effective_grant_types()
+    let names_user = !m.redirect_uris.is_empty() || m.backchannel_token_delivery_mode.is_some() || grants.contains(GrantType.Ciba.name()) || grants.contains(GrantType.DeviceCode.name())
+    if subject is .Pairwise && names_user { let _ = sector_identifier(m.sector_identifier_uri, m.redirect_uris)? }
 }
 
 priv fn check_client_urls(m: ClientMetadata, loopback: bool) fails { OidcError } {
@@ -395,16 +410,14 @@ priv fn check_client_urls(m: ClientMetadata, loopback: bool) fails { OidcError }
     check_endpoint(m.frontchannel_logout_uri, "frontchannel_logout_uri", loopback)?
     // These end up as links and images on the consent page.
     for (url, name) in [(m.logo_uri.clone(), "logo_uri"), (m.client_uri.clone(), "client_uri"), (m.policy_uri.clone(), "policy_uri"), (m.tos_uri.clone(), "tos_uri")] {
-        if url is .Some(text) {
-            let u = strict_url(text, name)?
-            if !(u.scheme == "https" || u.scheme == "http") { fail .BadUrl(name.clone()) }
-        }
+        check_page(url, name)?
     }
     // A fragment is allowed here: it carries the hash of the request object (OpenID Connect Core §6.2).
     for uri in m.request_uris { secure_url(uri, "request_uris", loopback)? }
     for uri in m.post_logout_redirect_uris {
         if uri.contains("#") { fail .BadUrl("post_logout_redirect_uris") }
-        if m.is_native() && !uri.starts_with("http") { check_private_scheme(uri) catch { _ => fail .BadUrl("post_logout_redirect_uris") } } else { secure_url(uri, "post_logout_redirect_uris", loopback || m.is_native())? }
+        let web = uri.starts_with("https://") || uri.starts_with("http://")
+        if m.is_native() && !web { check_private_scheme(uri) catch { _ => fail .BadUrl("post_logout_redirect_uris") } } else { secure_url(uri, "post_logout_redirect_uris", loopback || m.is_native())? }
     }
     // Front-Channel Logout §2: scheme, host and port must be those of a redirect URI.
     if m.frontchannel_logout_uri is .Some(text) {
@@ -425,9 +438,7 @@ priv fn check_client_keys(m: ClientMetadata) fails { OidcError } {
     if !keys.is_array() || keys.len() == 0 { fail .Invalid("jwks") }
     for i in 0..keys.len() {
         // Read from the JSON itself: a key this package cannot use may still be a leaked secret.
-        if keys.at_view(i) is .Some(k) {
-            if k.get_view("d") is .Some(_) || k.get_view("k") is .Some(_) { fail .Invalid("jwks: private or symmetric key") }
-        }
+        if keys.at_view(i) is .Some(k) && serotype.jose.jwk_value_is_private(k) { fail .Invalid("jwks: private or symmetric key") }
     }
     if m.keys()?.keys.is_empty() { fail .Unsupported("every key of jwks") }
 }
@@ -472,12 +483,13 @@ priv fn check_client_algs(m: ClientMetadata, profile: SecurityProfile) fails { O
     let shares_secret = m.auth_method()?.uses_shared_secret()
     for (value, member) in [
         (m.id_token_signed_response_alg.clone(), "id_token_signed_response_alg"), (m.userinfo_signed_response_alg.clone(), "userinfo_signed_response_alg"),
+        (m.introspection_signed_response_alg.clone(), "introspection_signed_response_alg"),
         (m.request_object_signing_alg.clone(), "request_object_signing_alg"), (m.authorization_signed_response_alg.clone(), "authorization_signed_response_alg"),
     ] {
         let .Some(name) = value else { continue }
         if name == "none" {
             // OpenID Connect DCR §2: only where TLS alone already authenticates the sender.
-            if !(profile is .Standard) || member == "authorization_signed_response_alg" { fail .Invalid(member.clone()) }
+            if !(profile is .Standard) || member == "authorization_signed_response_alg" || member == "introspection_signed_response_alg" { fail .Invalid(member.clone()) }
             if member == "id_token_signed_response_alg" {
                 for t in m.effective_response_types() {
                     if t != "code" { fail .Invalid(member.clone()) }
@@ -495,6 +507,7 @@ priv fn check_client_algs(m: ClientMetadata, profile: SecurityProfile) fails { O
     check_encryption(m, m.id_token_encrypted_response_alg, m.id_token_encrypted_response_enc, "id_token_encrypted_response")?
     check_encryption(m, m.userinfo_encrypted_response_alg, m.userinfo_encrypted_response_enc, "userinfo_encrypted_response")?
     check_encryption(m, m.authorization_encrypted_response_alg, m.authorization_encrypted_response_enc, "authorization_encrypted_response")?
+    check_encryption(m, m.introspection_encrypted_response_alg, m.introspection_encrypted_response_enc, "introspection_encrypted_response")?
     if m.authorization_encrypted_response_alg.is_some() && m.authorization_signed_response_alg == .Some("none") { fail .Invalid("authorization_encrypted_response_alg") }
     // Request objects are encrypted to the provider, so the client's keys do not matter.
     if m.request_object_encryption_alg is .Some(alg) { known_jwe(alg, "request_object_encryption_alg")? }

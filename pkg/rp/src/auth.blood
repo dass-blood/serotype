@@ -52,12 +52,14 @@ pub enum AuthRequestPlan {
 /// Builds an authorization request: plain, signed (RFC 9101), pushed (RFC 9126) or both, as the
 /// options, the security profile and the provider together demand. `entropy` is at least 32 fresh
 /// random bytes.
-pub fn build_authorization_request(config: Config, meta: serotype.core.ProviderMetadata, options: AuthStartOptions, now: i64, entropy: [u8]) -> (AuthRequestPlan, AuthTransaction) fails { RpError } {
+pub fn build_authorization_request(config: Config, meta: serotype.core.ProviderMetadata, options: AuthStartOptions, now: i64, entropy: [u8]) -> (AuthRequestPlan, AuthTransaction) fails { Error } {
     config.validate()?
     let rng = serotype.core.Entropy.new(entropy) catch { e => fail core_error(e) }
     let kind = options.response_type
     if !config.security_profile.allows_response_type(kind) { fail .NotAllowed("response_type ${kind.name()} under this security profile") }
     if !meta.supports_response_type(kind) { fail .NotAllowed("the provider does not support response_type ${kind.name()}") }
+    // Nobody can prove a key in the front channel, so that token would be a bearer token.
+    if kind.has_token() && config.dpop_key.is_some() { fail .NotAllowed("response_type ${kind.name()} with a DPoP key") }
     let mode = serotype.core.effective_mode(kind, options.response_mode) catch { e => fail local_error(e) }
     if options.response_mode is .Some(m) && !meta.supports_mode(m) { fail .NotAllowed("the provider does not support response_mode ${m.name()}") }
     let pkce = kind.has_code() && ((options.use_pkce ?? config.use_pkce) || config.security_profile.requires_pkce_s256())
@@ -74,13 +76,13 @@ pub fn build_authorization_request(config: Config, meta: serotype.core.ProviderM
     if (options.use_jar ?? config.use_jar) || meta.require_signed_request_object == .Some(true) { params = signed_params(config, meta, options, params, now, mut rng)? }
     if (options.use_par ?? config.use_par) || config.security_profile.requires_par() || meta.require_pushed_authorization_requests == .Some(true) {
         let url = endpoint(config, meta, "pushed_authorization_request_endpoint", meta.pushed_authorization_request_endpoint)?
-        return (AuthRequestPlan.Push(authenticated_post(config, meta, url, params, now, mut rng)?), tx)
+        return (AuthRequestPlan.Push(authenticated_post(config, meta, url, assertion_algs(meta, []), params, now, mut rng)?), tx)
     }
     let .Some(url) = meta.authorization_endpoint else { fail .NotAllowed("the provider has no authorization_endpoint") };
     (AuthRequestPlan.Redirect(serotype.core.append_query(url, params)), tx)
 }
 
-priv fn authorization_params(config: Config, options: AuthStartOptions, tx: AuthTransaction) -> serotype.core.Params fails { RpError } {
+priv fn authorization_params(config: Config, options: AuthStartOptions, tx: AuthTransaction) -> serotype.core.Params fails { Error } {
     let p = serotype.core.Params.new()
     p.add("client_id", config.client_id)
     p.add("response_type", tx.response_type.name())
@@ -115,10 +117,9 @@ priv fn authorization_params(config: Config, options: AuthStartOptions, tx: Auth
 
 /// Moves every parameter into a signed request object. `client_id`, and the `response_type` and
 /// `scope` OpenID Connect Core §6.1 wants to see, stay outside as well.
-priv fn signed_params(config: Config, meta: serotype.core.ProviderMetadata, options: AuthStartOptions, params: serotype.core.Params, now: i64, mut rng: serotype.core.Entropy) -> serotype.core.Params fails { RpError } {
+priv fn signed_params(config: Config, meta: serotype.core.ProviderMetadata, options: AuthStartOptions, params: serotype.core.Params, now: i64, mut rng: serotype.core.Entropy) -> serotype.core.Params fails { Error } {
     let .Some(key) = config.client_signing_key else { fail missing("client_signing_key") }
-    let alg = config.jar_alg ?? signing_alg(config, key, meta.request_object_signing_alg_values_supported)?
-    if !config.security_profile.allowed_jws_algs().contains(alg) { fail .NotAllowed("request object algorithm ${alg.name()}") }
+    let alg = request_object_alg(config, key, meta.request_object_signing_alg_values_supported)?
     let object = serotype.core.RequestObject { client_id: config.client_id.clone(), audience: meta.issuer.clone(), params: params.clone(), now_epoch: now, jti: .Some(rng.token()) }
     let jwt = object.sign(alg, key) catch { e => fail core_error(e) }
     if options.jar_encrypt_key is .Some(recipient) {
@@ -132,8 +133,8 @@ priv fn signed_params(config: Config, meta: serotype.core.ProviderMetadata, opti
 }
 
 /// The way to encrypt to `key`: key agreement for curves, OAEP with SHA-256 for RSA.
-priv fn encryption_alg(key: serotype.jose.Jwk, advertised: Vec<str>) -> serotype.jose.JweAlg fails { RpError } {
-    let preferred: Vec<serotype.jose.JweAlg> = [.EcdhEsA256KW, .EcdhEs, .EcdhEsA128KW, .RsaOaep256, .RsaOaep]
+priv fn encryption_alg(key: serotype.jose.Jwk, advertised: Vec<str>) -> serotype.jose.JweAlg fails { Error } {
+    let preferred: Vec<serotype.jose.JweAlg> = [.EcdhEsA256KW, .EcdhEs, .EcdhEsA192KW, .EcdhEsA128KW, .RsaOaep256, .RsaOaep]
     for a in preferred {
         if key.can_encrypt(a, .A256GCM) && (advertised.is_empty() || advertised.contains(a.name())) { return a }
     }
@@ -141,7 +142,7 @@ priv fn encryption_alg(key: serotype.jose.Jwk, advertised: Vec<str>) -> serotype
 }
 
 /// Reads the answer to a pushed request and returns where to send the browser.
-pub fn finish_par_response(config: Config, meta: serotype.core.ProviderMetadata, resp: serotype.core.HttpResponse) -> str fails { RpError } {
+pub fn finish_par_response(config: Config, meta: serotype.core.ProviderMetadata, resp: serotype.core.HttpResponse) -> str fails { Error } {
     check_success(resp)?
     let pushed = serotype.core.ParResponse.parse(resp.body) catch { e => fail core_error(e) }
     let .Some(url) = meta.authorization_endpoint else { fail .NotAllowed("the provider has no authorization_endpoint") }
@@ -168,10 +169,12 @@ pub struct CallbackResult {
     pub scope: Option<str> = .None
     /// From the front channel. Its `sub` goes into `verify_token_response`.
     pub id_token: Option<VerifiedIdToken> = .None
+    /// For polling the provider's `check_session_iframe` (OpenID Connect Session Management §3.1).
+    pub session_state: Option<str> = .None
 }
 
 /// The parameters of a response, taken only from where the requested response mode puts them.
-priv fn callback_params(tx: AuthTransaction, callback: AuthCallback) -> serotype.core.Params fails { RpError } {
+priv fn callback_params(tx: AuthTransaction, callback: AuthCallback) -> serotype.core.Params fails { Error } {
     match callback {
         .Received(params) => params.clone()
         .Request(request) => {
@@ -188,7 +191,7 @@ priv fn callback_params(tx: AuthTransaction, callback: AuthCallback) -> serotype
 
 /// Judges an authorization response, in the order that lets nothing unauthenticated through: its
 /// signature when it is a JWT, `state`, the issuer, then the outcome, and last the tokens.
-pub fn verify_authorization_callback(config: Config, meta: serotype.core.ProviderMetadata, jwks: serotype.jose.Jwks, tx: AuthTransaction, callback: AuthCallback, now: i64) -> CallbackResult fails { RpError } {
+pub fn verify_authorization_callback(config: Config, meta: serotype.core.ProviderMetadata, jwks: serotype.jose.Jwks, tx: AuthTransaction, callback: AuthCallback, now: i64) -> CallbackResult fails { Error } {
     if !serotype.core.same_issuer(tx.issuer, meta.issuer) { fail .Core(.IssuerMismatch) }
     let params = callback_params(tx, callback)?
     if tx.response_mode.is_jwt() {
@@ -204,12 +207,13 @@ pub fn verify_authorization_callback(config: Config, meta: serotype.core.Provide
         if !tx.response_mode.is_jwt() { serotype.core.check_response_issuer(params, meta.issuer, meta.authorization_response_iss_parameter_supported == .Some(true))? }
         serotype.core.response_outcome(params)?
     } catch { e => fail core_error(e) }
-    let out = CallbackResult { scope: params.get("scope") }
+    let out = CallbackResult { scope: params.get("scope"), session_state: params.get("session_state") }
     if tx.response_type.has_code() {
         out.code = params.get("code")
         if out.code.is_none() { fail missing("code") }
     }
     if tx.response_type.has_token() {
+        if config.dpop_key.is_some() { fail .KeyBindingMismatch }
         let .Some(token) = params.get("access_token") else { fail missing("access_token") }
         if !(params.get("token_type") is .Some(kind) && std.text.eq_ignore_ascii_case(kind, "Bearer")) { fail invalid("token_type") }
         out.access_token = .Some(std.Redacted.new(token))

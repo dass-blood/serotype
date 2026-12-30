@@ -15,6 +15,9 @@ test "client secret encryption key: OpenID Connect Core §10.2 lengths" {
     let digest = std.slice.to_vec(std.crypto.sha256("a client secret that is long enough"))
     let wrap = client_secret_encryption_key(s, .A128KW, .A256GCM)?
     assert wrap.thumbprint_sha256() == serotype.jose.Jwk.from_oct(digest.view_of()[..16])?.thumbprint_sha256()
+    let wide = std.slice.to_vec(std.crypto.sha384("a client secret that is long enough"))
+    assert client_secret_encryption_key(s, .Dir, .A192CBC_HS384)?.thumbprint_sha256() == serotype.jose.Jwk.from_oct(wide)?.thumbprint_sha256()
+    assert client_secret_encryption_key(s, .A192KW, .A256GCM)?.thumbprint_sha256() == serotype.jose.Jwk.from_oct(digest.view_of()[..24])?.thumbprint_sha256()
     for enc in serotype.jose.JWE_ENCS {
         let key = client_secret_encryption_key(s, .Dir, enc)?
         let jwe = serotype.jose.jwe_encrypt_compact(serotype.jose.JweHeader { alg: .Dir, enc }, b"hi", key, Vec.filled<u8>(32, 9))?

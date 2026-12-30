@@ -16,10 +16,10 @@ Package {
     name: "signin"
     entry: "signin.main"
     deps: [
-        Dep { name: "serotype.jose", source: .Git { url: "https://github.com/dass-blood/serotype.git", tag: "v0.1.0", path: "pkg/jose" }, caps: [.Fs, .Random] }
-        Dep { name: "serotype.core", source: .Git { url: "https://github.com/dass-blood/serotype.git", tag: "v0.1.0", path: "pkg/core" }, caps: [.Fs, .Random] }
-        Dep { name: "serotype.rp", source: .Git { url: "https://github.com/dass-blood/serotype.git", tag: "v0.1.0", path: "pkg/rp" }, caps: [.Fs, .Random] }
-        Dep { name: "serotype.op", source: .Git { url: "https://github.com/dass-blood/serotype.git", tag: "v0.1.0", path: "pkg/op" }, caps: [.Fs, .Random] }
+        Dep { name: "serotype.jose", source: .Git { url: "https://github.com/dass-blood/serotype.git", tag: "v0.2.0", path: "pkg/jose" }, caps: [.Fs, .Random] }
+        Dep { name: "serotype.core", source: .Git { url: "https://github.com/dass-blood/serotype.git", tag: "v0.2.0", path: "pkg/core" }, caps: [.Fs, .Random] }
+        Dep { name: "serotype.rp", source: .Git { url: "https://github.com/dass-blood/serotype.git", tag: "v0.2.0", path: "pkg/rp" }, caps: [.Fs, .Random] }
+        Dep { name: "serotype.op", source: .Git { url: "https://github.com/dass-blood/serotype.git", tag: "v0.2.0", path: "pkg/op" }, caps: [.Fs, .Random] }
     ]
     grants: [
         Grant { via: ["serotype.jose", "tls"], caps: [.Fs] }
@@ -38,7 +38,7 @@ namespace signin
 priv const ISSUER: str = "https://op.example"
 priv const CALLBACK: str = "https://shop.example/callback"
 
-pub fn main() fails { std.sys.IoError, std.os.Errno, serotype.jose.JoseError, serotype.core.OidcError, serotype.core.OAuthError, serotype.op.StoreError, serotype.rp.RpError } {
+pub fn main() fails { std.sys.IoError, std.os.Errno, serotype.jose.Error, serotype.core.OidcError, serotype.core.OAuthError, serotype.op.StoreError, serotype.rp.Error } {
     provide { std.sys.Host } { run()? }
 }
 
@@ -50,7 +50,7 @@ priv fn send(server: serotype.op.Server, req: serotype.core.HttpRequest) -> sero
     outcome.response() ?? serotype.core.HttpResponse { status: 500 }
 }
 
-priv fn run() needs { std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno, serotype.jose.JoseError, serotype.core.OidcError, serotype.core.OAuthError, serotype.op.StoreError, serotype.rp.RpError } {
+priv fn run() needs { std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno, serotype.jose.Error, serotype.core.OidcError, serotype.core.OAuthError, serotype.op.StoreError, serotype.rp.Error } {
     let map_key = std.crypto.SipKey.random()?
 
     // The provider: a signing key, a user and a client.
@@ -78,7 +78,7 @@ priv fn run() needs { std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std
         // It sends the browser to the provider with state, nonce and an S256 challenge.
         let options = serotype.rp.AuthStartOptions { scopes: ["openid", "profile"] }
         let (plan, tx) = serotype.rp.build_authorization_request(rp, meta, options, now(), std.sys.Random.bytes(32)?)?
-        let .Redirect(url) = plan else { fail serotype.rp.RpError.NotAllowed("expected a redirect") }
+        let .Redirect(url) = plan else { fail serotype.rp.Error.NotAllowed("expected a redirect") }
 
         // The provider's login page would create this session after checking a password.
         serotype.op.SessionStore.save_session(serotype.op.Session { session_id: "s-1", sub: "user-1", auth_time: now(), amr: ["pwd"], expires_at: now() + 3600 })?
@@ -94,7 +94,7 @@ priv fn run() needs { std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std
         let front = serotype.rp.verify_authorization_callback(rp, meta, cache.jwks, tx, .Request(callback), now())?
         let asked = serotype.rp.build_token_exchange_request(rp, meta, tx, front.code ?? "", .None, now(), std.sys.Random.bytes(32)?)?
         let tokens = serotype.rp.verify_token_response(rp, meta, cache.jwks, tx, send(server, asked)?, .None, now())?
-        let .Some(id_token) = tokens.id_token else { fail serotype.rp.RpError.NotAllowed("no ID Token") }
+        let .Some(id_token) = tokens.id_token else { fail serotype.rp.Error.NotAllowed("no ID Token") }
 
         let question = serotype.rp.build_userinfo_request(rp, meta, tokens.access_token, .None, now(), std.sys.Random.bytes(32)?)?
         let user = serotype.rp.verify_userinfo_response(rp, meta, cache.jwks, id_token.sub, send(server, question)?, now())?

@@ -16,7 +16,7 @@ pub fn media_type_eq(a: str, b: str) -> bool {
 
 priv fn short_media_type(t: str) -> str {
     let prefix = "application/"
-    if t.len() > prefix.len() && std.text.eq_ignore_ascii_case(t[..prefix.len()], prefix) && !t[prefix.len()..].contains("/") {
+    if t.len() > prefix.len() && t.is_char_boundary(prefix.len()) && std.text.eq_ignore_ascii_case(t[..prefix.len()], prefix) && !t[prefix.len()..].contains("/") {
         return t[prefix.len()..].clone()
     }
     t.clone()
@@ -30,7 +30,7 @@ priv const REGISTERED_PARAMS: [str; 20] = [
 
 /// RFC 7515 §4.1.11: `crit` is a non-empty array of distinct extension names, each present in the
 /// header, none of them a registered parameter, and all of them understood by the application.
-priv fn checked_crit(header: std.json.Value, understood: Vec<str>, b64_understood: bool) -> Vec<str> fails { JoseError } {
+priv fn checked_crit(header: std.json.Value, understood: Vec<str>, b64_understood: bool) -> Vec<str> fails { Error } {
     if !(header.get_view("crit") is .Some(_)) { return [] }
     let names = try { member_strs(header, "crit")? ?? [] } catch { BadMember { .. } => fail .InvalidCrit("not an array of strings") }
     if names.is_empty() { fail .InvalidCrit("empty") }
@@ -64,7 +64,7 @@ priv fn extra_params(header: std.json.Value, known: [str]) -> Vec<ExtraParam> {
 }
 
 /// Writes custom parameters, refusing a name the header already writes itself or a repeated one.
-priv fn write_extras(mut w: JsonWriter, extra: Vec<ExtraParam>, known: [str]) fails { JoseError } {
+priv fn write_extras(mut w: JsonWriter, extra: Vec<ExtraParam>, known: [str]) fails { Error } {
     for i in 0..extra.len() {
         if is_known(extra[i].name, known) { fail .InvalidHeader(extra[i].name.clone()) }
         for j in 0..i {
@@ -75,7 +75,7 @@ priv fn write_extras(mut w: JsonWriter, extra: Vec<ExtraParam>, known: [str]) fa
 }
 
 /// Whether a header being written satisfies the producer's side of `crit`.
-priv fn check_own_crit(crit: Vec<str>, extra: Vec<ExtraParam>, has_b64: bool) fails { JoseError } {
+priv fn check_own_crit(crit: Vec<str>, extra: Vec<ExtraParam>, has_b64: bool) fails { Error } {
     for i in 0..crit.len() {
         for j in 0..i {
             if crit[i] == crit[j] { fail .InvalidCrit("duplicate name") }
@@ -85,11 +85,12 @@ priv fn check_own_crit(crit: Vec<str>, extra: Vec<ExtraParam>, has_b64: bool) fa
             if x.name == crit[i] { present = true }
         }
         if !present { fail .InvalidCrit("names an absent parameter") }
+        if is_known(crit[i], REGISTERED_PARAMS) { fail .InvalidCrit("names a registered parameter") }
     }
 }
 
 /// The parts of a compact serialization, which must number exactly `count`.
-priv fn split_compact(token: str, count: u64, max_len: u64) -> Vec<str> fails { JoseError } {
+priv fn split_compact(token: str, count: u64, max_len: u64) -> Vec<str> fails { Error } {
     if token.len() > max_len { fail .TokenTooLarge }
     let dots: u64 = 0
     for c in std.bytes.of_str(token) {
@@ -102,7 +103,7 @@ priv fn split_compact(token: str, count: u64, max_len: u64) -> Vec<str> fails { 
 }
 
 /// Decodes a protected header: strict base64url around one strict JSON object.
-priv fn protected_header(segment: str) -> std.json.Value fails { JoseError } {
+priv fn protected_header(segment: str) -> std.json.Value fails { Error } {
     if segment.is_empty() { fail .MalformedToken("empty protected header") }
     json_object(base64url_decode(segment)?)?
 }
@@ -112,9 +113,9 @@ priv fn protected_header(segment: str) -> std.json.Value fails { JoseError } {
 /// Something a token can be checked against: one `Jwk` or a whole `Jwks`.
 pub trait KeySource {
     /// Keys to try for a signature. Fails when there is none.
-    fn verification_keys(keys: Self, kid: Option<str>, alg: JwsAlg) -> Vec<Jwk> fails { JoseError }
+    fn verification_keys(keys: Self, kid: Option<str>, alg: JwsAlg) -> Vec<Jwk> fails { Error }
     /// Private keys to try for a decryption. Fails when there is none.
-    fn decryption_keys(keys: Self, kid: Option<str>, alg: JweAlg, enc: JweEnc) -> Vec<Jwk> fails { JoseError }
+    fn decryption_keys(keys: Self, kid: Option<str>, alg: JweAlg, enc: JweEnc) -> Vec<Jwk> fails { Error }
 }
 
 /// Whether both sides name a key and the names differ. A key given explicitly is used even when only
@@ -122,7 +123,7 @@ pub trait KeySource {
 priv fn kid_conflict(k: Jwk, kid: Option<str>) -> bool { kid is .Some(want) && k.kid is .Some(have) && have != want }
 
 impl KeySource for Jwk {
-    fn verification_keys(keys: Self, kid: Option<str>, alg: JwsAlg) -> Vec<Jwk> fails { JoseError } {
+    fn verification_keys(keys: Self, kid: Option<str>, alg: JwsAlg) -> Vec<Jwk> fails { Error } {
         if !keys.can_verify(alg) { fail .KeyMismatch(alg.name()) }
         if kid_conflict(keys, kid) { fail .NoMatchingKey }
         let out: Vec<Jwk> = []
@@ -130,7 +131,7 @@ impl KeySource for Jwk {
         out
     }
 
-    fn decryption_keys(keys: Self, kid: Option<str>, alg: JweAlg, enc: JweEnc) -> Vec<Jwk> fails { JoseError } {
+    fn decryption_keys(keys: Self, kid: Option<str>, alg: JweAlg, enc: JweEnc) -> Vec<Jwk> fails { Error } {
         if !keys.fits_jwe(alg) { fail .KeyMismatch(alg.name()) }
         if !keys.is_private() { fail .PrivateKeyRequired }
         if !keys.can_decrypt(alg, enc) { fail .KeyMismatch(alg.name()) }
@@ -142,13 +143,13 @@ impl KeySource for Jwk {
 }
 
 impl KeySource for Jwks {
-    fn verification_keys(keys: Self, kid: Option<str>, alg: JwsAlg) -> Vec<Jwk> fails { JoseError } {
+    fn verification_keys(keys: Self, kid: Option<str>, alg: JwsAlg) -> Vec<Jwk> fails { Error } {
         let out = keys.find_verification_keys(kid, alg)
         if out.is_empty() { fail .NoMatchingKey }
         out
     }
 
-    fn decryption_keys(keys: Self, kid: Option<str>, alg: JweAlg, enc: JweEnc) -> Vec<Jwk> fails { JoseError } {
+    fn decryption_keys(keys: Self, kid: Option<str>, alg: JweAlg, enc: JweEnc) -> Vec<Jwk> fails { Error } {
         let out: Vec<Jwk> = []
         for k in keys.keys {
             let named = match kid {

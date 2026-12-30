@@ -3,7 +3,7 @@
 // values, and never sends one itself.
 Package {
     name: "serotype.rp"
-    version: "0.1.0"
+    version: "0.2.0"
     caps: [.Fs, .Random]
     deps: [
         Dep { name: "serotype.jose", caps: [.Fs, .Random] }

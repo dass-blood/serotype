@@ -1,0 +1,348 @@
+/// The optional parts of `serotype.op`, end to end: refresh token rotation, mutual TLS aliases, signed
+/// introspection, JWT access tokens, session management, and the 192-bit and RSA algorithms.
+namespace serotype.conformance
+
+/// `req` over a connection with this client certificate.
+priv fn over(cert: str, req: serotype.core.HttpRequest) -> serotype.core.HttpRequest {
+    let out = req.clone()
+    out.client_cert = .Some(std.bytes.of_str(cert))
+    out
+}
+
+priv fn refresh_grant(token: str) -> serotype.core.Params { form_of([("grant_type", "refresh_token"), ("refresh_token", token.clone())]) }
+
+/// `redeemed`, but the whole answer to `approved`, for clients that authenticate in some other way.
+priv fn code_of(p: Pair, params: serotype.core.Params, n: u64) -> str needs { serotype.op.Ports } fails { serotype.core.OidcError, serotype.core.OAuthError } { approved(p.server, params, n)?.get("code") ?? "" }
+
+test "FAPI 2.0: a refresh token is not replaced, and works again when an answer got lost" {
+    // FAPI 2.0 Security Profile §5.3.2.1 (9)
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let p = fapi_pair()?
+        let done = login(p, serotype.rp.AuthStartOptions {}, 100)?
+        let .Some(refresh) = done.tokens.refresh_token else { fail stop("no refresh token") }
+        let seen: Vec<std.Redacted<str>> = []
+        for n in [200u64, 210, 220] {
+            let r = sent(p.server, serotype.rp.build_refresh_token_request(p.client, p.meta, refresh, [], .None, NOW, seed(n))?, n + 1)
+            assert r.status == 200 && text(json_of(r)?, "refresh_token") == "" && text(json_of(r)?, "token_type") == "DPoP"
+            let next = serotype.rp.verify_refresh_token_response(p.client, p.meta, p.jwks, id_of(done)?, r, NOW)?
+            seen.push(next.access_token)
+        }
+        for i in 0..seen.len() { assert active(p, seen[i], 300 + i * 10)? }
+        // Its binding still holds, and so does its end.
+        let bearer = asserted("$ISSUER/token", refresh_grant(refresh.expose().to_owned()), .ES256, ec_key(60)?, "r-1")?
+        assert sent(p.server, bearer, 400).status == 400
+        let late = NOW + 2_592_000
+        assert error_of(answered(p.server.handle(serotype.rp.build_refresh_token_request(p.client, p.meta, refresh, [], .None, late, seed(410))?, .None, late, seed(411)))) == "invalid_grant"
+        // Revoking it ends everything it gave out.
+        assert sent(p.server, serotype.rp.build_revocation_request(p.client, p.meta, serotype.core.TokenReference { token: refresh.clone() }, NOW, seed(420))?, 421).status == 200
+        assert error_of(sent(p.server, serotype.rp.build_refresh_token_request(p.client, p.meta, refresh, [], .None, NOW, seed(430))?, 431)) == "invalid_grant" && !active(p, seen[2], 440)?
+    }
+}
+
+test "refresh token rotation: who gets a new token under each policy" {
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let n: u64 = 0
+        for (policy, public, bound, replaced) in [
+            (serotype.op.RefreshTokenRotation.Always, false, true, true), (.PublicOrUnboundOnly, false, true, false), (.PublicOrUnboundOnly, false, false, true),
+            (.PublicOrUnboundOnly, true, true, true), (.Never, false, false, false),
+        ] {
+            n += 100
+            let config = op_config()
+            config.refresh_token_rotation = .Some(policy)
+            let metadata = client_metadata()
+            if public {
+                metadata.token_endpoint_auth_method = .Some("none")
+                metadata.grant_types = ["authorization_code", "refresh_token"]
+                metadata.response_types = ["code"]
+                metadata.backchannel_token_delivery_mode = .None
+            }
+            let p = pair(config, metadata)?
+            if bound { p.client.dpop_key = .Some(ec_key(40)?) }
+            let old = login(p, serotype.rp.AuthStartOptions {}, n)?.tokens.refresh_token ?? std.Redacted.new("")
+            let first = sent(p.server, serotype.rp.build_refresh_token_request(p.client, p.meta, old, [], .None, NOW, seed(n + 50))?, n + 51)
+            assert first.status == 200 && (text(json_of(first)?, "refresh_token") != "") == replaced
+            // The old one again: a thief under rotation, the client itself without.
+            let again = sent(p.server, serotype.rp.build_refresh_token_request(p.client, p.meta, old, [], .None, NOW, seed(n + 60))?, n + 61)
+            assert if replaced { error_of(again) == "invalid_grant" } else { again.status == 200 }
+        }
+    }
+}
+
+test "Mutual TLS: a DPoP key does not stand in for the certificate a refresh token is bound to" {
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let p = fapi_pair()?
+        let key = ec_key(60)?
+        let pushed = json_of(sent(p.server, over(CERT, asserted("$ISSUER/par", plain_request(), .ES256, key, "m-1")?), 1))?
+        let code = code_of(p, form_of([("client_id", "c1"), ("request_uri", text(pushed, "request_uri"))]), 2)?
+        let got = json_of(sent(p.server, over(CERT, asserted("$ISSUER/token", code_grant(code, VERIFIER), .ES256, key, "m-2")?), 5))?
+        assert text(got, "token_type") == "Bearer"
+        let refresh = refresh_grant(text(got, "refresh_token"))
+        // The thief has the client's key and the token, but not its certificate.
+        let thief = asserted("$ISSUER/token", refresh, .ES256, key, "m-3")?
+        thief.add_header("DPoP", proof(ec_key(99)?, "POST", "$ISSUER/token", "p-1", [])?)?
+        assert error_of(sent(p.server, thief, 6)) == "invalid_grant"
+        // With the certificate a DPoP key may join. The new token is bound to both.
+        let both = over(CERT, asserted("$ISSUER/token", refresh, .ES256, key, "m-4")?)
+        both.add_header("DPoP", proof(ec_key(98)?, "POST", "$ISSUER/token", "p-2", [])?)?
+        let joined_token = text(json_of(sent(p.server, both, 7))?, "access_token")
+        let cnf = text(json_of(sent(p.server, over(CERT, asserted("$ISSUER/introspect", form_of([("token", joined_token)]), .ES256, key, "m-5")?), 8))?, "cnf")
+        assert cnf.contains("\"jkt\"") && cnf.contains("\"x5t#S256\"")
+    }
+}
+
+test "Mutual TLS: a client that promised certificate-bound tokens gets no others, proof or not" {
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let metadata = client_metadata()
+        metadata.tls_client_certificate_bound_access_tokens = .Some(true)
+        let p = pair(op_config(), metadata)?
+        let code = code_of(p, plain_request(), 1)?
+        assert error_of(redeemed_with(p, code, proof(ec_key(40)?, "POST", "$ISSUER/token", "p-1", [])?, 5)?) == "invalid_request"
+        let req = serotype.core.HttpRequest.post_form("$ISSUER/token", code_grant(code, VERIFIER))
+        req.add_header("Authorization", serotype.core.client_secret_basic("c1", std.Redacted.new(SECRET.clone())))?
+        let got = json_of(sent(p.server, over(CERT, req), 6))?
+        assert text(got, "token_type") == "Bearer" && userinfo(p, text(got, "access_token"), 7)?.status == 401
+    }
+}
+
+test "Mutual TLS: a public client's tokens are bound to its certificate" {
+    // RFC 8705 §3 and §4
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let metadata = client_metadata()
+        metadata.token_endpoint_auth_method = .Some("none")
+        metadata.grant_types = ["authorization_code", "refresh_token"]
+        metadata.response_types = ["code"]
+        metadata.backchannel_token_delivery_mode = .None
+        metadata.tls_client_certificate_bound_access_tokens = .Some(true)
+        let p = pair(op_config(), metadata)?
+        let form = changed(code_grant(code_of(p, plain_request(), 1)?, VERIFIER), "client_id", "c1")
+        assert sent(p.server, serotype.core.HttpRequest.post_form("$ISSUER/token", form), 5).status == 400
+        let r = sent(p.server, over(CERT, serotype.core.HttpRequest.post_form("$ISSUER/token", form)), 6)
+        let got = json_of(r)?
+        assert r.status == 200
+        let ask = serotype.core.HttpRequest.get("$ISSUER/userinfo")
+        ask.add_header("Authorization", "Bearer ${text(got, "access_token")}")?
+        assert sent(p.server, over(CERT, ask), 7).status == 200 && sent(p.server, ask, 8).status == 401 && sent(p.server, over("another certificate", ask), 9).status == 401
+        let again = serotype.core.HttpRequest.post_form("$ISSUER/token", changed(refresh_grant(text(got, "refresh_token")), "client_id", "c1"))
+        assert error_of(sent(p.server, over("another certificate", again), 10)) == "invalid_grant" && sent(p.server, over(CERT, again), 11).status == 200
+        // A certificate proves nothing about who a public client is.
+        assert error_of(sent(p.server, over(CERT, serotype.core.HttpRequest.post_form("$ISSUER/introspect", form_of([("client_id", "c1"), ("token", "x")]))), 12)) == "invalid_client"
+    }
+}
+
+test "Mutual TLS: aliases are published, and good for proofs and assertions" {
+    // RFC 8705 §5
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let config = op_config()
+        config.mtls_origin = .Some("https://mtls.op.example")
+        let key = ec_key(30)?
+        let metadata = with_client_keys(client_metadata(), [key.clone()])?
+        metadata.token_endpoint_auth_method = .Some("private_key_jwt")
+        let p = pair(config, metadata)?
+        let aliases = json_of(sent(p.server, serotype.core.HttpRequest.get("$ISSUER/.well-known/openid-configuration"), 1))?.get("mtls_endpoint_aliases")?
+        for (name, path) in [("token_endpoint", "/token"), ("userinfo_endpoint", "/userinfo"), ("introspection_endpoint", "/introspect"), ("revocation_endpoint", "/revoke"), ("pushed_authorization_request_endpoint", "/par"), ("device_authorization_endpoint", "/device_authorization"), ("backchannel_authentication_endpoint", "/bc-authorize")] { assert text(aliases, name) == "https://mtls.op.example$path" }
+        assert text(aliases, "authorization_endpoint") == ""
+
+        let n: u64 = 10
+        for (host, status) in [("https://mtls.op.example", 200u16), (ISSUER.clone(), 200), ("https://evil.example", 401)] {
+            n += 1
+            let assertion = serotype.jose.jwt_sign(serotype.jose.JwsHeader { alg: .ES256, kid: key.kid.clone() }, assertion_claims("a-$n").replace("\"aud\":\"$ISSUER\"", "\"aud\":\"$host/token\""), key)?
+            assert with_assertion(p, assertion, n).status == status
+        }
+        for (host, ok) in [("https://mtls.op.example", true), (ISSUER.clone(), true), ("https://evil.example", false)] {
+            n += 1
+            let req = asserted("$host/token", form_of([("grant_type", "client_credentials")]), .ES256, key, "a-$n")?
+            req.add_header("DPoP", proof(ec_key(40)?, "POST", "$host/token", "p-$n", [])?)?
+            assert if ok { sent(p.server, req, n).status == 200 } else { error_of(sent(p.server, req, n)) == "invalid_dpop_proof" }
+        }
+        // Without the option there are none.
+        assert json_of(sent(op_server(op_config())?, serotype.core.HttpRequest.get("$ISSUER/.well-known/openid-configuration"), 2))?.get_view("mtls_endpoint_aliases").is_none()
+    }
+}
+
+/// Asks about `token` with this `Accept`.
+priv fn asked_about(p: Pair, token: str, accept: str, n: u64) -> serotype.core.HttpResponse needs { serotype.op.Ports } fails { serotype.core.OidcError } {
+    let req = serotype.core.HttpRequest.post_form("$ISSUER/introspect", form_of([("token", token.clone())]))
+    req.headers.retain { h => !std.text.eq_ignore_ascii_case(h.name, "Accept") }
+    if accept != "" { req.add_header("Accept", accept)? }
+    req.add_header("Authorization", serotype.core.client_secret_basic(p.client.client_id, p.client.client_secret ?? std.Redacted.new("")))?
+    sent(p.server, req, n)
+}
+
+test "signed introspection: for those that ask, by the algorithm they registered, encrypted if they did" {
+    // RFC 9701 §4, §5 and §6
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let p = pair(op_config(), client_metadata())?
+        let token = text(granted(p, changed(plain_request(), "scope", "openid email"), 1)?, "access_token")
+        for accept in ["", "application/json", "*/*", "application/jwt"] { assert text(json_of(asked_about(p, token, accept, 10)?)?, "active") == "true" }
+        let r = asked_about(p, token, "application/json;q=0.5, Application/Token-Introspection+JWT", 11)?
+        assert r.status == 200 && r.is_no_store() && r.header("Content-Type")? == .Some("application/token-introspection+jwt")
+        let jwt = body_text(r)
+        let (head, claims) = (header_of(jwt)?, claims_of(jwt)?)
+        assert text(head, "typ") == "token-introspection+jwt" && text(head, "alg") == "RS256" && names(claims) == "aud iat iss token_introspection"
+        assert text(claims, "iss") == ISSUER && text(claims, "aud") == "c1" && text(claims.get("token_introspection")?, "sub") == "alice-1" && text(claims.get("token_introspection")?, "scope") == "openid email"
+        // It passes neither for an ID Token nor for an access token (§8.1).
+        assert redirected_error(asked(p.server, changed(plain_request(), "id_token_hint", jwt), 12))? == "invalid_request" && userinfo(p, jwt, 13)?.status == 401
+        assert (try { serotype.rp.verify_jwt_access_token(p.client, p.meta, p.jwks, jwt, "c1", .None, .None, NOW)? }) is .Err(_)
+
+        let ask = serotype.rp.build_signed_introspection_request(p.client, p.meta, serotype.core.TokenReference { token: std.Redacted.new(token.clone()) }, NOW, seed(20))?
+        let answer = sent(p.server, ask, 21)
+        assert serotype.rp.verify_signed_introspection_response(p.client, p.meta, p.jwks, answer, NOW)?.active
+        // An answer for somebody else, an old one, and one that is not signed.
+        let other = p.client.clone()
+        other.client_id = "c2"
+        assert (try { serotype.rp.verify_signed_introspection_response(other, p.meta, p.jwks, answer, NOW)? }) is .Err(_)
+        assert (try { serotype.rp.verify_signed_introspection_response(p.client, p.meta, p.jwks, answer, NOW + 3600)? }) is .Err(_)
+        let unsigned = asked_about(p, token, "", 22)?
+        assert (try { serotype.rp.verify_signed_introspection_response(p.client, p.meta, p.jwks, unsigned, NOW)? }) is .Err(_)
+        // What does not exist is answered in the same form.
+        let nothing = claims_of(body_text(asked_about(p, "unknown", serotype.core.INTROSPECTION_MEDIA_TYPE, 23)?))?
+        assert text(nothing, "token_introspection") == "{\"active\":false}"
+
+        let sealing = serotype.jose.Jwk.generate(.P256, seed(50))?.with_kid("enc-1").with_use(.Enc)
+        let metadata = with_client_keys(client_metadata(), [sealing.clone()])?
+        metadata.introspection_signed_response_alg = .Some("ES256")
+        metadata.introspection_encrypted_response_alg = .Some("ECDH-ES+A192KW")
+        metadata.introspection_encrypted_response_enc = .Some("A192CBC-HS384")
+        let q = pair_named(op_config(), metadata, "c2")?
+        q.client.client_decryption_keys = [sealing]
+        let own = text(json_of(posted(q, "/token", form_of([("grant_type", "client_credentials"), ("scope", "profile")]), NOW, 30)?)?, "access_token")
+        let sealed = asked_about(q, own, serotype.core.INTROSPECTION_MEDIA_TYPE, 31)?
+        assert text(header_of(body_text(sealed))?, "enc") == "A192CBC-HS384" && body_text(sealed).split(".").len() == 5
+        assert serotype.rp.verify_signed_introspection_response(q.client, q.meta, q.jwks, sealed, NOW)?.client_id == .Some("c2")
+    }
+}
+
+test "JWT access tokens: what they say, and that the store still rules over them" {
+    // RFC 9068 §2 and §4
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let config = op_config()
+        config.access_token_format = .Jwt
+        config.access_token_audiences = ["https://api.example"]
+        let p = pair(config, client_metadata())?
+        let got = granted(p, changed(plain_request(), "scope", "openid email"), 1)?
+        let token = text(got, "access_token")
+        let (head, claims) = (header_of(token)?, claims_of(token)?)
+        assert text(head, "typ") == "at+jwt" && text(head, "alg") == "RS256" && text(head, "kid") == (rsa_key()?.kid ?? "?")
+        for (name, value) in [("iss", ISSUER.clone()), ("sub", "alice-1"), ("aud", "https://api.example"), ("client_id", "c1"), ("scope", "openid email"), ("iat", "$NOW"), ("exp", "${NOW + 3600}"), ("auth_time", "${NOW - 100}"), ("cnf", "")] { assert text(claims, name) == value }
+        assert text(claims, "jti") != "" && text(claims, "email") == ""
+        assert text(claims_of(text(got, "id_token"))?, "at_hash") == left_half(token)
+
+        // A resource server that checks by itself.
+        let read = serotype.rp.verify_jwt_access_token(p.client, p.meta, p.jwks, token, "https://api.example", .None, .None, NOW)?
+        assert read.subject == "alice-1" && read.client_id == "c1" && read.scope == .Some("openid email")
+        for (audience, at) in [("https://other.example", NOW), ("c1", NOW), ("https://api.example", NOW + 3700)] { assert (try { serotype.rp.verify_jwt_access_token(p.client, p.meta, p.jwks, token, audience, .None, .None, at)? }) is .Err(e) && e.code is .InvalidToken }
+        // An ID Token is no access token, and the other way round.
+        assert (try { serotype.rp.verify_jwt_access_token(p.client, p.meta, p.jwks, text(got, "id_token"), "c1", .None, .None, NOW)? }) is .Err(_)
+        assert redirected_error(asked(p.server, changed(plain_request(), "id_token_hint", token), 20))? == "invalid_request" && userinfo(p, text(got, "id_token"), 21)?.status == 401
+
+        // The provider's own endpoints treat it like a handle: a changed one is unknown, a revoked one dead.
+        assert userinfo(p, token, 22)?.status == 200 && active(p, std.Redacted.new(token.clone()), 23)? && userinfo(p, "${token}A", 25)?.status == 401
+        assert posted(p, "/revoke", form_of([("token", token.clone())]), NOW, 26)?.status == 200
+        assert userinfo(p, token, 27)?.status == 401 && !active(p, std.Redacted.new(token), 28)?
+
+        // Without a user the client is the subject; without audiences the provider is the audience.
+        let plain = op_config()
+        plain.access_token_format = .Jwt
+        let q = pair(plain, client_metadata())?
+        let own = claims_of(text(json_of(posted(q, "/token", form_of([("grant_type", "client_credentials"), ("scope", "profile")]), NOW, 30)?)?, "access_token"))?
+        assert text(own, "sub") == "c1" && text(own, "client_id") == "c1" && text(own, "aud") == ISSUER && text(own, "auth_time") == ""
+    }
+}
+
+test "JWT access tokens: bound to a key or a certificate, a resource server sees it" {
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let config = op_config()
+        config.access_token_format = .Jwt
+        let p = pair(config, client_metadata())?
+        let key = ec_key(40)?
+        let token = text(json_of(redeemed_with(p, code_of(p, plain_request(), 1)?, proof(key, "POST", "$ISSUER/token", "p-1", [])?, 5)?)?, "access_token")
+        let jkt = key.thumbprint_sha256()
+        assert text(claims_of(token)?, "cnf") == "{\"jkt\":\"$jkt\"}"
+        assert serotype.rp.verify_jwt_access_token(p.client, p.meta, p.jwks, token, ISSUER, .Some(jkt.clone()), .None, NOW)?.jkt == .Some(jkt)
+        for held in [Option<str>.None, .Some(ec_key(41)?.thumbprint_sha256())] { assert (try { serotype.rp.verify_jwt_access_token(p.client, p.meta, p.jwks, token, ISSUER, held, .None, NOW)? }) is .Err(_) }
+
+        let metadata = client_metadata()
+        metadata.tls_client_certificate_bound_access_tokens = .Some(true)
+        let q = pair_named(config, metadata, "c2")?
+        let req = serotype.core.HttpRequest.post_form("$ISSUER/token", form_of([("grant_type", "client_credentials"), ("scope", "profile")]))
+        req.add_header("Authorization", serotype.core.client_secret_basic("c2", std.Redacted.new(SECRET.clone())))?
+        let bound = text(json_of(sent(q.server, over(CERT, req), 10))?, "access_token")
+        assert serotype.rp.verify_jwt_access_token(q.client, q.meta, q.jwks, bound, ISSUER, .None, .Some(std.bytes.of_str(CERT)), NOW)?.x5t_s256.is_some()
+        for cert in [Option<Vec<u8>>.None, .Some(std.bytes.of_str("another certificate"))] { assert (try { serotype.rp.verify_jwt_access_token(q.client, q.meta, q.jwks, bound, ISSUER, .None, cert, NOW)? }) is .Err(_) }
+    }
+}
+
+test "Session OP: session_state and check_session_iframe, only when switched on" {
+    // Session Management §2, §3.2 and §3.3
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let config = op_config()
+        config.enable_session_management = true
+        let p = pair(config, client_metadata())?
+        assert p.meta.check_session_iframe == .Some("$ISSUER/check_session")
+        let browser = serotype.op.BrowserState { session_id: .Some("session-alice"), opbs: .Some("opbs-1") }
+        let (plan, tx) = serotype.rp.build_authorization_request(p.client, p.meta, serotype.rp.AuthStartOptions {}, NOW, seed(1))?
+        let .Redirect(url) = plan else { fail stop("no redirect") }
+        let .NeedsConsent(pending) = p.server.handle_with(serotype.core.HttpRequest.get(url), browser, NOW, seed(2)) else { fail stop("no consent page") }
+        let back = delivered(answered(serotype.op.grant_consent_with(p.server, pending, [], browser, NOW, seed(3))))?
+        let .Some(state) = serotype.rp.verify_authorization_callback(p.client, p.meta, p.jwks, tx, back, NOW)?.session_state else { fail stop("no session_state") }
+        let bound = serotype.core.SessionBinding { client_id: "c1", origin: "https://rp.example", op_browser_state: "opbs-1" }
+        assert serotype.core.verify_session_state(bound, state) && !serotype.core.verify_session_state(serotype.core.SessionBinding { op_browser_state: "opbs-2", ..bound }, state)
+        // A new salt each time, and nothing at all for a browser without the cookie.
+        let second = params_of(delivered(answered(p.server.handle_with(serotype.core.HttpRequest.get(serotype.core.append_query("$ISSUER/authorize", plain_request())), browser, NOW, seed(4))))?)?
+        assert second.get("session_state") is .Some(other) && other != state && !approved(p.server, plain_request(), 5)?.has("session_state")
+
+        let page = sent(p.server, serotype.core.HttpRequest.get("$ISSUER/check_session"), 6)
+        let csp = page.header("Content-Security-Policy")? ?? ""
+        // Every client frames it, so it must not forbid that.
+        assert page.status == 200 && (page.header("Content-Type")? ?? "").starts_with("text/html") && csp.contains("script-src 'sha256-") && !csp.contains("frame-ancestors") && page.header("X-Frame-Options")?.is_none()
+        assert body_text(page).contains("'opbs='") && !body_text(page).contains("opbs-1")
+
+        let q = pair(op_config(), client_metadata())?
+        let quiet = params_of(delivered(answered(q.server.handle_with(serotype.core.HttpRequest.get(serotype.core.append_query("$ISSUER/authorize", plain_request())), browser, NOW, seed(7))))?)?
+        assert q.meta.check_session_iframe.is_none() && quiet.has("code") && !quiet.has("session_state") && sent(q.server, serotype.core.HttpRequest.get("$ISSUER/check_session"), 8).status == 404
+    }
+}
+
+test "encryption with 192-bit keys and with RSA, from provider to client" {
+    // RFC 7518 §4.4, §4.6 and §5.2.4; OpenID Connect Core §10.2 for the client secret as a key
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let curve = serotype.jose.Jwk.generate(.P256, seed(50))?.with_kid("enc-1").with_use(.Enc)
+        let rsa = serotype.jose.Jwk.from_pem(PEM_RSA2048)?.with_kid("enc-2").with_use(.Enc)
+        let n: u64 = 0
+        for (alg, enc) in [("A192KW", "A128GCM"), ("A192KW", "A192CBC-HS384"), ("dir", "A192CBC-HS384"), ("ECDH-ES", "A192CBC-HS384"), ("ECDH-ES+A192KW", "A256GCM"), ("RSA-OAEP", "A192CBC-HS384"), ("RSA-OAEP-256", "A256GCM")] {
+            n += 100
+            let metadata = with_client_keys(client_metadata(), [curve.clone(), rsa.clone()])?
+            metadata.id_token_signed_response_alg = .Some(if n % 200 == 0 { "RS256" } else { "PS256" })
+            metadata.id_token_encrypted_response_alg = .Some(alg.clone())
+            metadata.id_token_encrypted_response_enc = .Some(enc.clone())
+            metadata.userinfo_encrypted_response_alg = .Some(alg.clone())
+            metadata.userinfo_encrypted_response_enc = .Some(enc.clone())
+            let p = pair(op_config(), metadata)?
+            assert p.meta.id_token_encryption_alg_values_supported.contains(alg) && p.meta.id_token_encryption_enc_values_supported.contains(enc)
+            p.client.client_decryption_keys = [curve.clone(), rsa.clone()]
+            p.client.allowed_id_token_algs = [.RS256, .PS256]
+            p.client.require_encrypted_id_token = true
+            p.client.require_encrypted_userinfo = true
+            let done = login(p, serotype.rp.AuthStartOptions { scopes: ["openid", "email"] }, n)?
+            assert id_of(done)?.sub == "alice-1" && user_claims(p, done.tokens, n + 50)?.email == .Some("alice@example.com")
+        }
+    }
+}
+
+test "RSA: blinded signatures are the ones of the plain algorithm" {
+    // RSASSA-PKCS1-v1_5 has one signature per message: blinding, seeded or not, must not show in it.
+    let key = rsa_key()?
+    let public = key.to_public()?
+    // The key without its primes takes another way to the same signature.
+    let whole = serotype.jose.json_object(std.bytes.of_str(key.to_private_json()))?
+    let w = serotype.jose.JsonWriter.new()
+    for name in ["kty", "n", "e", "d"] { w.str(name, text(whole, name)) }
+    let bare = serotype.jose.Jwk.parse(std.bytes.of_str(w.finish()))?
+    for message in ["", "a", "serotype", "日本語"] {
+        let header = serotype.jose.JwsHeader { alg: .RS256 }
+        let token = serotype.jose.jws_sign_compact(header, std.bytes.of_str(message), key)?
+        assert token == serotype.jose.jws_sign_compact(header, std.bytes.of_str(message), key)?
+        assert serotype.jose.jws_sign_compact(header, std.bytes.of_str(message), bare)? == token
+        for alg in [serotype.jose.JwsAlg.RS384, .RS512, .PS256, .PS384, .PS512] { assert passes(serotype.jose.jws_sign_compact(serotype.jose.JwsHeader { alg }, std.bytes.of_str(message), key)?, public, serotype.jose.JwsPolicy { allowed_algs: [alg] }) }
+    }
+}

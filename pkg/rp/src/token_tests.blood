@@ -9,7 +9,7 @@ test "every way to authenticate" {
     for method in serotype.core.CLIENT_AUTH_METHODS {
         c.auth_method = method
         let r = try { build_token_exchange_request(c, meta, started_tx(AuthStartOptions {})?, "code-1", .None, NOW, seed(1))? }
-        let .Ok(req) = r else { fail RpError.NotAllowed(method.name()) }
+        let .Ok(req) = r else { fail Error.NotAllowed(method.name()) }
         let form = req.form()?
         assert form.get("grant_type") == .Some("authorization_code") && form.get("code") == .Some("code-1") && form.has("code_verifier") && form.get("redirect_uri") == .Some(REDIRECT)
         let mtls = method is .TlsClientAuth | .SelfSignedTlsClientAuth
@@ -58,7 +58,7 @@ test "errors: from the body, from the challenge, or only a status" {
     nonce.add_header("DPoP-Nonce", "n-1")?
     assert (try { check_success(nonce)? }) is .Err(.UseDpopNonce(n)) && n == "n-1"
     assert (try { check_success(json(302, ""))? }) is .Err(.Http(302)) && (try { check_success(json(204, ""))? }) is .Ok(_)
-    assert why<()>(.Err(.Http(500))) == "unexpected HTTP status 500" && "${RpError.StateMismatch}" == "state mismatch"
+    assert why<()>(.Err(.Http(500))) == "unexpected HTTP status 500" && "${Error.StateMismatch}" == "state mismatch"
 }
 
 test "a refreshed ID Token must continue the first one" {
@@ -138,4 +138,134 @@ test "registration requests" {
     assert bare.client_id == "c9" && (try { build_registration_read_request(bare)? }) is .Err(.Core(.Missing(_)))
     assert (try { accept_registration_response(json(201, "{\"redirect_uris\":[]}"))? }) is .Err(_)
     assert (try { accept_registration_delete_response(json(204, ""))? }) is .Ok(_) && (try { accept_registration_delete_response(json(401, ""))? }) is .Err(.Http(401))
+}
+
+priv fn challenged(headers: Vec<str>) -> serotype.core.HttpResponse {
+    let r = serotype.core.HttpResponse { status: 401 }
+    for h in headers { r.headers.push(serotype.core.Header { name: "WWW-Authenticate", value: h.clone() }) }
+    r
+}
+
+test "challenges: several to a header, tokens and quoted strings" {
+    for (value, code, description) in [
+        ("Bearer error=invalid_token", "invalid_token", ""), ("Bearer error = \"invalid_token\" , error_description=\"a, b=\\\"c\\\"\"", "invalid_token", "a, b=\"c\""),
+        ("Basic realm=\"error=\\\"fake\\\"\", Bearer ERROR=\"insufficient_scope\"", "insufficient_scope", ""), ("Negotiate YWJj==, Bearer error=\"invalid_token\"", "invalid_token", ""),
+        ("Bearer realm=\"é, 日本\",error=\"invalid_token\",error_description=\"périmé\"", "invalid_token", "périmé"),
+    ] {
+        let e = challenge_error(challenged([value.clone()]))
+        assert e is .Some(x) && x.code.name() == code && (x.description ?? "") == description
+    }
+    // The name inside a value, a longer name, an open string and text of any width are not errors.
+    for value in ["Bearer realm=\"x error=\\\"a\\\"\"", "Bearer realm=\", error=invalid_token\"", "Bearer my_error=\"no\"", "Bearer error=\"open", "éerror=\"x\"", "Bearer é=\"x\", error=\"y\"", "", ",,", "error=\"x\"", "Bearer", "Bearer error="] { assert challenge_error(challenged([value.clone()])).is_none() }
+}
+
+test "challenges: the demand for a DPoP nonce is found wherever it is" {
+    let cases: Vec<Vec<str>> = [
+        ["DPoP error=\"use_dpop_nonce\", error_description=\"é\""], ["Bearer error=\"invalid_token\", DPoP algs=\"ES256\", error=use_dpop_nonce"], ["Bearer error=\"invalid_token\"", "dpop error=\"use_dpop_nonce\""],
+    ]
+    for headers in cases {
+        let r = challenged(headers)
+        // A body with an older error does not hide it.
+        r.body = std.bytes.of_str("{\"error\":\"invalid_token\"}")
+        assert (try { check_success(r)? }) is .Err(.Core(.Missing(_)))
+        r.add_header("DPoP-Nonce", "n-2")?
+        assert (try { check_success(r)? }) is .Err(.UseDpopNonce(n)) && n == "n-2"
+    }
+}
+
+test "UserInfo: no weaker form than the one that was registered" {
+    let keys = op_jwks()?
+    let c = client()
+    let mine = serotype.jose.Jwk.generate(.P256, seed(3))?
+    c.client_decryption_keys = [mine.clone()]
+    let header = serotype.jose.JweHeader { alg: .EcdhEs, enc: .A256GCM }
+    let token = id_token([("exp", "")])?
+    let claims = json(200, "{\"sub\":\"alice\"}")
+    let signed_only = serotype.core.HttpResponse { status: 200, headers: [serotype.core.Header { name: "Content-Type", value: "application/jwt" }], body: std.bytes.of_str(token) }
+    let sealed_only = signed_only.clone()
+    sealed_only.body = std.bytes.of_str(serotype.jose.jwe_encrypt_compact(header, claims.body, mine.to_public()?, seed(4))?)
+    let both = signed_only.clone()
+    both.body = std.bytes.of_str(serotype.jose.jwt_encrypt(serotype.jose.JweHeader { cty: .Some("JWT"), ..header }, token, mine.to_public()?, seed(5))?)
+    for (sign, seal, allowed) in [(false, false, [true, true, true, true]), (true, false, [false, true, false, true]), (false, true, [false, false, true, true]), (true, true, [false, false, false, true])] {
+        c.require_signed_userinfo = sign
+        c.require_encrypted_userinfo = seal
+        let forms: Vec<serotype.core.HttpResponse> = [claims.clone(), signed_only.clone(), sealed_only.clone(), both.clone()]
+        for i in 0..4 {
+            let r = try { verify_userinfo_response(c, provider(), keys, "alice", forms[i], NOW)? }
+            assert if allowed[i] { r is .Ok(_) } else { r is .Err(.NotAllowed(_)) }
+        }
+    }
+    // Another kind of token under the same key is not UserInfo.
+    for (typ, good) in [("JWT", true), ("at+jwt", false), ("logout+jwt", false)] {
+        signed_only.body = std.bytes.of_str(serotype.jose.jwt_sign(serotype.jose.JwsHeader { alg: .ES256, typ: .Some(typ.clone()) }, claims_with([]), op_key()?)?)
+        assert (try { verify_userinfo_response(client(), provider(), keys, "alice", signed_only, NOW)? }) is .Ok(_) == good
+    }
+}
+
+test "tokens answer their own transaction and provider only" {
+    let keys = op_jwks()?
+    let tx = started_tx(AuthStartOptions {})?
+    let resp = tokens_with(id_token([("nonce", quoted(tx.nonce.clone() ?? ""))])?)
+    tx.issuer = "https://other.example"
+    assert (try { verify_token_response(client(), provider(), keys, tx, resp, .None, NOW)? }) is .Err(.Core(.IssuerMismatch))
+    let first = verify_id_token(client(), provider(), keys, id_token([("aud", "[\"c1\",\"c2\"]"), ("azp", "\"c1\"")])?, IdTokenRules {}, NOW)?
+    for (aud, same) in [("[\"c2\",\"c1\"]", true), ("[\"c1\"]", false), ("[\"c1\",\"c2\",\"c3\"]", false), ("[\"c1\",\"c1\"]", false)] {
+        let next = tokens_with(id_token([("aud", aud.clone()), ("azp", "\"c1\"")])?)
+        assert (try { verify_refresh_token_response(client(), provider(), keys, first, next, NOW)? }) is .Ok(_) == same
+    }
+    first.claims.iss = .Some("https://other.example")
+    assert (try { verify_refresh_token_response(client(), provider(), keys, first, tokens_with(""), NOW)? }) is .Err(.Core(.IssuerMismatch))
+}
+
+test "client assertions use what the endpoint itself advertises" {
+    let c = client()
+    c.auth_method = .PrivateKeyJwt
+    c.client_signing_key = .Some(serotype.jose.Jwk.generate(.P256, seed(3))?)
+    let m = provider()
+    m.token_endpoint_auth_signing_alg_values_supported = ["RS256"]
+    let token = serotype.core.TokenReference { token: std.Redacted.new("t") }
+    assert (try { build_introspection_request(c, m, token, NOW, seed(1))? }) is .Err(.NotAllowed(_)) && (try { build_revocation_request(c, m, token, NOW, seed(1))? }) is .Err(.NotAllowed(_))
+    m.introspection_endpoint_auth_signing_alg_values_supported = ["ES256"]
+    assert (try { build_introspection_request(c, m, token, NOW, seed(1))? }) is .Ok(_) && (try { build_revocation_request(c, m, token, NOW, seed(1))? }) is .Err(.NotAllowed(_))
+    m.revocation_endpoint_auth_signing_alg_values_supported = ["ES256"]
+    assert (try { build_revocation_request(c, m, token, NOW, seed(1))? }) is .Ok(_)
+}
+
+test "CIBA: a signed request stays within the security profile" {
+    let c = client()
+    c.use_jar = true
+    c.client_signing_key = .Some(ec_key(3)?)
+    let ask = serotype.core.BackchannelAuthRequest { scope: "openid", hint: .LoginHint("alice") }
+    assert build_ciba_request(c, provider(), ask, NOW, seed(1))?.form()?.has("request")
+    c.jar_alg = .Some(.HS256)
+    c.security_profile = .Strict
+    assert (try { build_ciba_request(c, provider(), ask, NOW, seed(1))? }) is .Err(.NotAllowed(_))
+}
+
+priv fn signed_answer(audience: str) -> Vec<u8> fails { serotype.core.OidcError, serotype.jose.Error } {
+    let response = serotype.core.IntrospectionResponse { active: true, sub: .Some("alice") }
+    std.bytes.of_str(serotype.core.SignedIntrospection { issuer: ISSUER, audience: audience.clone(), response, issued_at: NOW }.sign(.ES256, op_key()?)?)
+}
+
+test "signed introspection: asked for, and nothing less accepted" {
+    let keys = op_jwks()?
+    let req = build_signed_introspection_request(client(), provider(), serotype.core.TokenReference { token: std.Redacted.new("t") }, NOW, seed(1))?
+    assert req.header("Accept")? == .Some("application/token-introspection+jwt") && req.url == "$ISSUER/introspect"
+    let resp = serotype.core.HttpResponse { status: 200, headers: [serotype.core.Header { name: "Content-Type", value: "application/token-introspection+jwt" }] }
+    resp.body = signed_answer("c1")?
+    assert verify_signed_introspection_response(client(), provider(), keys, resp, NOW)?.sub == .Some("alice")
+    assert (try { verify_signed_introspection_response(client(), provider(), keys, resp, NOW + 1000)? }) is .Err(_)
+    resp.body = signed_answer("c2")?
+    assert (try { verify_signed_introspection_response(client(), provider(), keys, resp, NOW)? }) is .Err(_)
+    assert (try { verify_signed_introspection_response(client(), provider(), keys, json(200, "{\"active\":true}"), NOW)? }) is .Err(.Core(.Invalid(_)))
+}
+
+test "a JWT access token at this client as a resource server" {
+    let keys = op_jwks()?
+    let t = serotype.core.JwtAccessToken { issuer: ISSUER, subject: "alice", audience: ["https://api.example"], client_id: "c2", jti: "j", issued_at: NOW, expires_at: NOW + 60, jkt: .Some("k1") }
+    let token = t.sign(.ES256, op_key()?)?
+    assert verify_jwt_access_token(client(), provider(), keys, token, "https://api.example", .Some("k1"), .None, NOW)?.subject == "alice"
+    for (audience, jkt, now) in [("https://other.example", Option.Some("k1"), NOW), ("https://api.example", Option<str>.None, NOW), ("https://api.example", .Some("k2"), NOW), ("https://api.example", .Some("k1"), NOW + 121)] {
+        assert (try { verify_jwt_access_token(client(), provider(), keys, token, audience, jkt, .None, now)? }) is .Err(e) && e.code is .InvalidToken
+    }
 }

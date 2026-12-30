@@ -5,7 +5,7 @@
 // message in.
 Package {
     name: "serotype.core"
-    version: "0.1.0"
+    version: "0.2.0"
     caps: [.Fs, .Random]
     deps: [
         Dep { name: "serotype.jose", caps: [.Fs, .Random] }

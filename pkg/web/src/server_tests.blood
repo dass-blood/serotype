@@ -3,7 +3,7 @@ namespace serotype.web
 
 test "server: code flow from the first redirect to the last token" {
     provide { Wire, http.ClientFetch(LOCAL), serotype.op.Ports.Memory(new_state()?) } {
-        serving("/op", OpOptions {}) { app =>
+        serving("/op", OpOptions {}, |mut _config| {}) { app =>
             let c = client(app, "shop", |mut m| { m.scope = .Some("openid profile email") })?
             let meta = fetch_discovery(c, app.server.config.issuer)?
             assert meta.token_endpoint == .Some("${app.server.config.issuer}/token")
@@ -46,7 +46,7 @@ test "server: code flow from the first redirect to the last token" {
 
 test "server: a pushed request with DPoP, and the nonce the server insists on" {
     provide { Wire, http.ClientFetch(LOCAL), serotype.op.Ports.Memory(new_state()?) } {
-        serving("", OpOptions {}) { app =>
+        serving("", OpOptions {}, |mut _config| {}) { app =>
             let c = client(app, "bank", |mut m| { m.dpop_bound_access_tokens = .Some(true) })?
             c.dpop_key = .Some(signing_key(30)?)
             let meta = fetch_discovery(c, app.server.config.issuer)?
@@ -69,7 +69,7 @@ test "server: a pushed request with DPoP, and the nonce the server insists on" {
 
 test "server: a sign-in form answers to its own browser only" {
     provide { Wire, http.ClientFetch(LOCAL), serotype.op.Ports.Memory(new_state()?) } {
-        serving("/op", OpOptions { max_attempts: 3 }) { app =>
+        serving("/op", OpOptions { max_attempts: 3 }, |mut _config| {}) { app =>
             let c = client(app, "shop", |mut _m| {})?
             let meta = fetch_discovery(c, app.server.config.issuer)?
             let (url, _) = start_authorization(c, meta, serotype.rp.AuthStartOptions {}, now_secs(), seed(40))?
@@ -104,7 +104,7 @@ test "server: a sign-in form answers to its own browser only" {
 
 test "server: consent belongs to the user who saw it" {
     provide { Wire, http.ClientFetch(LOCAL), serotype.op.Ports.Memory(new_state()?) } {
-        serving("/op", OpOptions {}) { app =>
+        serving("/op", OpOptions {}, |mut _config| {}) { app =>
             let c = client(app, "shop", |mut _m| {})?
             let meta = fetch_discovery(c, app.server.config.issuer)?
             let b = new_browser(app.server.config.issuer)
@@ -126,7 +126,7 @@ test "server: consent belongs to the user who saw it" {
 
 test "server: errors that must not be redirected become a page" {
     provide { Wire, http.ClientFetch(LOCAL), serotype.op.Ports.Memory(new_state()?) } {
-        serving("/op", OpOptions {}) { app =>
+        serving("/op", OpOptions {}, |mut _config| {}) { app =>
             let _ = client(app, "shop", |mut _m| {})?
             let b = new_browser(app.server.config.issuer)
             for bad in ["client_id=shop&redirect_uri=https%3A%2F%2Fevil.example%2Fcb", "client_id=%22%3E%3Cscript%3E&redirect_uri=http%3A%2F%2F127.0.0.1%3A9%2Fcb"] {
@@ -145,7 +145,7 @@ test "server: errors that must not be redirected become a page" {
 
 test "server: a device is connected by the page that names it" {
     provide { Wire, http.ClientFetch(LOCAL), serotype.op.Ports.Memory(new_state()?) } {
-        serving("/op", OpOptions { max_attempts: 3 }) { app =>
+        serving("/op", OpOptions { max_attempts: 3 }, |mut _config| {}) { app =>
             let c = client(app, "tv", |mut _m| {})?
             let meta = fetch_discovery(c, app.server.config.issuer)?
             let cache = serotype.rp.JwksCache.new()
@@ -180,7 +180,7 @@ test "server: a device is connected by the page that names it" {
 
 test "server: signing out asks first, then ends the session" {
     provide { Wire, http.ClientFetch(LOCAL), serotype.op.Ports.Memory(new_state()?) } {
-        serving("/op", OpOptions {}) { app =>
+        serving("/op", OpOptions {}, |mut _config| {}) { app =>
             let c = client(app, "shop", |mut m| { m.backchannel_logout_uri = .Some("${app.server.config.issuer}/nowhere") })?
             let meta = fetch_discovery(c, app.server.config.issuer)?
             let cache = serotype.rp.JwksCache.new()
@@ -211,7 +211,7 @@ test "server: signing out asks first, then ends the session" {
 
 test "server: CIBA waits for the application's own approval" {
     provide { Wire, http.ClientFetch(LOCAL), serotype.op.Ports.Memory(new_state()?) } {
-        serving("/op", OpOptions {}) { app =>
+        serving("/op", OpOptions {}, |mut _config| {}) { app =>
             let c = client(app, "desk", |mut _m| {})?
             let meta = fetch_discovery(c, app.server.config.issuer)?
             let cache = serotype.rp.JwksCache.new()
@@ -230,7 +230,7 @@ test "server: CIBA waits for the application's own approval" {
 
 test "server: clients register themselves, and documents are fetched only when that is allowed" {
     provide { Wire, http.ClientFetch(LOCAL), serotype.op.Ports.Memory(new_state()?) } {
-        serving("/op", OpOptions {}) { app =>
+        serving("/op", OpOptions {}, |mut _config| {}) { app =>
             let c = client(app, "shop", |mut _m| {})?
             let meta = fetch_discovery(c, app.server.config.issuer)?
             let m = serotype.core.ClientMetadata { redirect_uris: ["http://127.0.0.1:9/new"], client_name: .Some("New") }
@@ -239,7 +239,7 @@ test "server: clients register themselves, and documents are fetched only when t
             // This provider's own keys stand in for a client's.
             m.jwks_uri = meta.jwks_uri.clone()
             m.token_endpoint_auth_method = .Some("private_key_jwt")
-            let refused = try { register_client(c, meta, m, .None)?.client_id == "" } catch { serotype.rp.RpError.Provider(e) => e.code is .InvalidClientMetadata, _ => ? }
+            let refused = try { register_client(c, meta, m, .None)?.client_id == "" } catch { serotype.rp.Error.Provider(e) => e.code is .InvalidClientMetadata, _ => ? }
             assert refused
             let other = op_app(app.server.config.issuer, OpOptions { fetch_documents: true })?
             defer other.release()
@@ -254,7 +254,7 @@ test "server: a certificate the HTTP client cannot show is an error before anyth
         let c = serotype.rp.Config.new("bank", "http://127.0.0.1:9/cb", map_key())
         c.auth_method = .TlsClientAuth
         let meta = serotype.core.ProviderMetadata { issuer: "https://op.example", introspection_endpoint: .Some("https://op.example/introspect") }
-        let refused = try { introspect_token(c, meta, serotype.core.TokenReference { token: std.Redacted.new("t") }, 1000, seed(1))?; false } catch { serotype.rp.RpError.NotAllowed(_) => true, _ => ? }
+        let refused = try { introspect_token(c, meta, serotype.core.TokenReference { token: std.Redacted.new("t") }, 1000, seed(1))?; false } catch { serotype.rp.Error.NotAllowed(_) => true, _ => ? }
         assert refused
     }
 }

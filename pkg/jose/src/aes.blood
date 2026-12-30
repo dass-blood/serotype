@@ -87,9 +87,9 @@ impl Show for AesKey {
     fn show(_x: Self, mut s: str) { s.push("<REDACTED>") }
 }
 
-/// Expands a 16- or 32-byte key (FIPS 197 §5.2).
-pub fn AesKey.new(key: [u8]) -> AesKey fails { JoseError } {
-    if key.len() != 16 && key.len() != 32 { fail .InvalidKey("AES keys are 16 or 32 bytes") }
+/// Expands a 16-, 24- or 32-byte key (FIPS 197 §5.2).
+pub fn AesKey.new(key: [u8]) -> AesKey fails { Error } {
+    if key.len() != 16 && key.len() != 24 && key.len() != 32 { fail .InvalidKey("AES keys are 16, 24 or 32 bytes") }
     let nk = key.len() / 4
     let rounds = nk + 6
     let w: [u32; 60] = [0; 60]

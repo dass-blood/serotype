@@ -46,7 +46,7 @@ test "PAR: a reference for one client, for one minute, for one use" {
 }
 
 /// The claims of a request object: `params` with what RFC 9101 adds, changed by `changes` as raw JSON.
-priv fn request_object(params: serotype.core.Params, jti: str, changes: [(str, str)], key: serotype.jose.Jwk) -> str fails { serotype.jose.JoseError } {
+priv fn request_object(params: serotype.core.Params, jti: str, changes: [(str, str)], key: serotype.jose.Jwk) -> str fails { serotype.jose.Error } {
     let all: Vec<(str, str)> = [("iss", "\"c1\""), ("aud", "\"$ISSUER\""), ("exp", "${NOW + 60}"), ("nbf", "$NOW"), ("iat", "$NOW"), ("jti", "\"$jti\"")]
     for x in params.items { all.push((x.name.clone(), "\"${x.value}\"")) }
     for (name, value) in changes {
@@ -113,7 +113,7 @@ test "JARM: the four modes carry a signed response and nothing in the open" {
 }
 
 /// A DPoP proof with these claims, changed by `changes`.
-priv fn proof(key: serotype.jose.Jwk, method: str, url: str, jti: str, changes: [(str, str)]) -> str fails { serotype.jose.JoseError } {
+priv fn proof(key: serotype.jose.Jwk, method: str, url: str, jti: str, changes: [(str, str)]) -> str fails { serotype.jose.Error } {
     let all: Vec<(str, str)> = [("htm", "\"$method\""), ("htu", "\"$url\""), ("jti", "\"$jti\""), ("iat", "$NOW")]
     for (name, value) in changes {
         all.retain { x => x.0 != name }
@@ -272,7 +272,7 @@ test "Introspection and revocation: what is said, to whom, and when it ends" {
 }
 
 /// A client that keeps every rule of FAPI 2.0, and the provider that demands them.
-priv fn fapi_pair() -> Pair needs { serotype.op.Ports } fails { serotype.op.StoreError, serotype.jose.JoseError, serotype.core.OidcError, serotype.core.OAuthError, serotype.rp.RpError } {
+priv fn fapi_pair() -> Pair needs { serotype.op.Ports } fails { serotype.op.StoreError, serotype.jose.Error, serotype.core.OidcError, serotype.core.OAuthError, serotype.rp.Error } {
     let config = op_config()
     config.security_profile = .Fapi2
     let key = ec_key(60)?
@@ -284,7 +284,7 @@ priv fn fapi_pair() -> Pair needs { serotype.op.Ports } fails { serotype.op.Stor
 }
 
 /// `form` with a signed assertion for the client itself.
-priv fn asserted(url: str, form: serotype.core.Params, alg: serotype.jose.JwsAlg, key: serotype.jose.Jwk, jti: str) -> serotype.core.HttpRequest fails { serotype.jose.JoseError } {
+priv fn asserted(url: str, form: serotype.core.Params, alg: serotype.jose.JwsAlg, key: serotype.jose.Jwk, jti: str) -> serotype.core.HttpRequest fails { serotype.jose.Error } {
     let claims = "{\"iss\":\"c1\",\"sub\":\"c1\",\"aud\":\"$ISSUER\",\"jti\":\"$jti\",\"iat\":$NOW,\"exp\":${NOW + 60}}"
     let out = changed(changed(form, "client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"), "client_assertion", serotype.jose.jwt_sign(serotype.jose.JwsHeader { alg, kid: key.kid.clone() }, claims, key)?)
     serotype.core.HttpRequest.post_form(url, out)

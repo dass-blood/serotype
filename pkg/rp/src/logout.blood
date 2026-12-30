@@ -3,7 +3,7 @@ namespace serotype.rp
 
 /// Where to send the browser to end the session at the provider too (RP-Initiated Logout §2).
 /// `post_logout_redirect_uri` must be registered, and `state` comes back with it.
-pub fn build_logout_url(config: Config, meta: serotype.core.ProviderMetadata, id_token: Option<VerifiedIdToken>, post_logout_redirect_uri: Option<str>, state: Option<str>) -> str fails { RpError } {
+pub fn build_logout_url(config: Config, meta: serotype.core.ProviderMetadata, id_token: Option<VerifiedIdToken>, post_logout_redirect_uri: Option<str>, state: Option<str>) -> str fails { Error } {
     let .Some(url) = meta.end_session_endpoint else { fail .NotAllowed("the provider has no end_session_endpoint") }
     let hint: Option<str> = match id_token {
         .Some(t) => .Some(t.token.clone())
@@ -15,15 +15,15 @@ pub fn build_logout_url(config: Config, meta: serotype.core.ProviderMetadata, id
 /// Judges a request to the `frontchannel_logout_uri` against the session this browser has here.
 /// True: end it. False: the request is about another session, and nothing may happen.
 /// `session_required` is what the client registered as `frontchannel_logout_session_required`.
-pub fn verify_frontchannel_logout(meta: serotype.core.ProviderMetadata, session: VerifiedIdToken, req: serotype.core.HttpRequest, session_required: bool) -> bool fails { RpError } {
+pub fn verify_frontchannel_logout(meta: serotype.core.ProviderMetadata, session: VerifiedIdToken, req: serotype.core.HttpRequest, session_required: bool) -> bool fails { Error } {
     if !(req.method is .Get) { fail invalid("method") }
     let params = req.query() catch { e => fail local_error(e) }
     if params.get("iss") is .Some(iss) && !serotype.core.same_issuer(iss, meta.issuer) { fail .Core(.IssuerMismatch) }
     if session_required && !params.has("sid") { fail missing("sid") }
     let current = serotype.core.SessionRef { issuer: meta.issuer.clone(), sid: session.sid.clone() ?? "" }
-    // Without a sid of our own, a request that names one cannot be about this session.
-    if session.sid.is_none() && params.has("sid") { return false }
-    serotype.core.frontchannel_logout_applies(params, current) catch { e => fail local_error(e) }
+    let applies = serotype.core.frontchannel_logout_applies(params, current) catch { e => fail local_error(e) }
+    // Without a sid of our own, a well-formed request that names one cannot be about this session.
+    applies && (session.sid.is_some() || !params.has("sid"))
 }
 
 /// The sessions a logout token ends: the one named `sid`, or all of `sub` when there is no `sid`.
@@ -31,7 +31,7 @@ pub struct LogoutSubject { pub sub: Option<str>, pub sid: Option<str> }
 
 /// Handles a request to the `backchannel_logout_uri` (Back-Channel Logout §2.5 and §2.6). It records
 /// the token's `jti` in `seen`, so a repeated token is refused. Answer with `logout_response`.
-pub fn verify_backchannel_logout(config: Config, meta: serotype.core.ProviderMetadata, jwks: serotype.jose.Jwks, mut seen: JtiReplayCache, req: serotype.core.HttpRequest, now: i64) -> LogoutSubject fails { RpError } {
+pub fn verify_backchannel_logout(config: Config, meta: serotype.core.ProviderMetadata, jwks: serotype.jose.Jwks, mut seen: JtiReplayCache, req: serotype.core.HttpRequest, now: i64) -> LogoutSubject fails { Error } {
     if !(req.method is .Post) { fail invalid("method") }
     let form = req.form() catch { e => fail local_error(e) }
     let .Some(token) = form.get("logout_token") else { fail missing("logout_token") }
@@ -46,7 +46,7 @@ pub fn verify_backchannel_logout(config: Config, meta: serotype.core.ProviderMet
 }
 
 /// The answer to a back-channel logout: 200 once the sessions are gone, otherwise 400 (§2.8).
-pub fn logout_response(error: Option<RpError>) -> serotype.core.HttpResponse {
+pub fn logout_response(error: Option<Error>) -> serotype.core.HttpResponse {
     match error {
         .Some(e) => serotype.core.backchannel_logout_response(.Some(serotype.core.OAuthError.new(.InvalidRequest, e.message())))
         .None => serotype.core.backchannel_logout_response(.None)

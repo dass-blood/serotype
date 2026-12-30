@@ -14,7 +14,7 @@ pub enum ClientAuth {
     /// `client_secret_jwt` or `private_key_jwt`; the client's registration says which. `client_id` is
     /// read from the unverified assertion.
     Assertion { client_id: str, assertion: std.Redacted<str> }
-    /// A client certificate and no other credential. `thumbprint` is its `x5t#S256`.
+    /// A client certificate and no other credential: mutual TLS, or a public client binding its tokens. `thumbprint` is its `x5t#S256`.
     Tls { client_id: str, thumbprint: str }
 }
 
@@ -28,14 +28,16 @@ pub fn ClientAuth.client_id(a: ClientAuth) -> str {
     }
 }
 
-/// Whether the request used the method the client registered. A client may not pick a weaker one.
+/// Whether the request used the method the client registered. A client may not pick a weaker one. A
+/// public client may still present a certificate, not to authenticate but to bind its tokens to it
+/// (RFC 8705 §4).
 pub fn ClientAuth.matches(a: ClientAuth, registered: ClientAuthMethod) -> bool {
     match a {
         .None(_) => registered is .None
         .SecretBasic { .. } => registered is .ClientSecretBasic
         .SecretPost { .. } => registered is .ClientSecretPost
         .Assertion { .. } => registered is .ClientSecretJwt | .PrivateKeyJwt
-        .Tls { .. } => registered is .TlsClientAuth | .SelfSignedTlsClientAuth
+        .Tls { .. } => registered is .None | .TlsClientAuth | .SelfSignedTlsClientAuth
     }
 }
 
@@ -169,12 +171,15 @@ pub fn client_secret_encryption_key(secret: std.Redacted<str>, alg: serotype.jos
     if secret.expose().is_empty() { fail .Missing("client_secret") }
     let len: u64 = match alg {
         .A128KW => 16
+        .A192KW => 24
         .A256KW => 32
         .Dir => enc.key_len()
         _ => fail .Unsupported("asymmetric encryption with a client secret")
     }
     let text = std.bytes.of_str(secret.expose())
-    let digest = if len <= 32 { std.slice.to_vec(std.crypto.sha256(text)) } else { std.slice.to_vec(std.crypto.sha512(text)) }
+    let digest = if len <= 32 { std.slice.to_vec(std.crypto.sha256(text)) } else if len <= 48 { std.slice.to_vec(std.crypto.sha384(text)) } else { std.slice.to_vec(std.crypto.sha512(text)) }
+    defer std.mem.volatile_zero(mut text)
+    defer std.mem.volatile_zero(mut digest)
     try { serotype.jose.Jwk.from_oct(digest.view_of()[..len])? } catch { e => fail .Jose(e) }
 }
 

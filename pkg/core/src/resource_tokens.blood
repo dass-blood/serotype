@@ -1,0 +1,179 @@
+/// The JWTs an authorization server makes for resource servers: signed introspection answers (RFC 9701)
+/// and JWT access tokens (RFC 9068).
+namespace serotype.core
+
+// Signed introspection (RFC 9701).
+
+pub const INTROSPECTION_TYP: str = "token-introspection+jwt"
+
+/// What a resource server sends in `Accept` to ask for the signed form, and its `Content-Type`.
+pub const INTROSPECTION_MEDIA_TYPE: str = "application/token-introspection+jwt"
+
+pub struct SignedIntrospection {
+    pub issuer: str
+    /// The resource server that asked.
+    pub audience: str
+    pub response: IntrospectionResponse
+    pub issued_at: i64
+}
+
+/// The answer as a JWT. It has neither `sub` nor `exp` of its own, so it cannot pass as an access token
+/// (RFC 9701 §5).
+pub fn SignedIntrospection.sign(s: SignedIntrospection, alg: serotype.jose.JwsAlg, key: serotype.jose.Jwk) -> str fails { OidcError } {
+    let w = serotype.jose.JsonWriter.new()
+    w.str("iss", s.issuer)
+    w.str("aud", s.audience)
+    w.int("iat", s.issued_at)
+    w.raw("token_introspection", s.response.to_json())
+    try { serotype.jose.jwt_sign(serotype.jose.JwsHeader { alg, typ: .Some(INTROSPECTION_TYP), kid: key.kid.clone() }, w.finish(), key)? } catch { e => fail .Jose(e) }
+}
+
+pub struct IntrospectionPolicy {
+    pub issuer: str
+    /// This resource server, as the authorization server knows it.
+    pub audience: str
+    pub allowed_algs: Vec<serotype.jose.JwsAlg>
+    pub now_epoch: i64
+    pub clock_skew_secs: i64 = 60
+    /// Bounds the age of `iat`: an old answer may speak for a token that was revoked since.
+    pub max_age_secs: i64 = 300
+}
+
+/// Verifies a signed, or signed and encrypted, introspection answer. Check
+/// `IntrospectionResponse.is_usable` and the token's binding next, as for a plain one.
+pub fn verify_signed_introspection<K: serotype.jose.KeySource>(token: str, keys: K, p: IntrospectionPolicy, decryption: Option<Decryption>) -> IntrospectionResponse fails { OidcError } {
+    let policy = serotype.jose.JwtValidationPolicy {
+        allowed_algs: p.allowed_algs.clone(), now_epoch: p.now_epoch, clock_skew_secs: p.clock_skew_secs, require_exp: false,
+        expected_issuer: .Some(p.issuer.clone()), expected_audience: .Some(p.audience.clone()), max_age_secs: .Some(p.max_age_secs),
+        required_typ: .Some(INTROSPECTION_TYP),
+    }
+    let c = (open_jwt(token, keys, policy, decryption) catch { e => fail .Jose(e) }).claims
+    let .Some(answer) = c.all.get_view("token_introspection") else { fail .Missing("token_introspection") }
+    if !answer.is_object() { fail .Invalid("token_introspection") }
+    read_introspection(answer)?
+}
+
+// JWT access tokens (RFC 9068).
+
+pub const ACCESS_TOKEN_TYP: str = "at+jwt"
+
+/// The claims of a JWT access token (RFC 9068 §2.2).
+pub struct JwtAccessToken {
+    pub issuer: str
+    /// The user, or the client itself when no user is involved.
+    pub subject: str
+    pub audience: Vec<str>
+    pub client_id: str
+    pub scope: Option<str> = .None
+    pub jti: str
+    pub issued_at: i64
+    pub expires_at: i64
+    /// `cnf.jkt`, the DPoP key the token is bound to (RFC 9449 §6.1).
+    pub jkt: Option<str> = .None
+    /// `cnf.x5t#S256`, the certificate it is bound to (RFC 8705 §3.1).
+    pub x5t_s256: Option<str> = .None
+    pub auth_time: Option<i64> = .None
+    pub acr: Option<str> = .None
+    pub amr: Vec<str> = []
+    /// Every other claim, `authorization_details` among them.
+    pub extra: Vec<serotype.jose.ExtraParam> = []
+}
+
+priv const ACCESS_TOKEN_CLAIMS: [str; 12] = ["iss", "sub", "aud", "client_id", "scope", "jti", "iat", "exp", "cnf", "auth_time", "acr", "amr"]
+
+priv fn is_access_token_claim(name: str) -> bool {
+    for k in ACCESS_TOKEN_CLAIMS {
+        if k == name { return true }
+    }
+    false
+}
+
+pub fn JwtAccessToken.sign(t: JwtAccessToken, alg: serotype.jose.JwsAlg, key: serotype.jose.Jwk) -> str fails { OidcError } {
+    if t.subject.is_empty() { fail .Missing("sub") }
+    if t.audience.is_empty() { fail .Missing("aud") }
+    if t.jti.is_empty() { fail .Missing("jti") }
+    let w = serotype.jose.JsonWriter.new()
+    w.str("iss", t.issuer)
+    w.str("sub", t.subject)
+    if t.audience.len() == 1 { w.str("aud", t.audience[0]) } else { w.strs("aud", t.audience) }
+    w.str("client_id", t.client_id)
+    w.opt_str("scope", t.scope)
+    w.str("jti", t.jti)
+    w.int("iat", t.issued_at)
+    w.int("exp", t.expires_at)
+    if t.jkt.is_some() || t.x5t_s256.is_some() {
+        let cnf = serotype.jose.JsonWriter.new()
+        cnf.opt_str("jkt", t.jkt)
+        cnf.opt_str("x5t#S256", t.x5t_s256)
+        w.raw("cnf", cnf.finish())
+    }
+    w.opt_int("auth_time", t.auth_time)
+    w.opt_str("acr", t.acr)
+    w.some_strs("amr", t.amr)
+    for x in t.extra {
+        if is_access_token_claim(x.name) { fail .Invalid(x.name.clone()) }
+        w.value(x.name, x.value)
+    }
+    try { serotype.jose.jwt_sign(serotype.jose.JwsHeader { alg, typ: .Some(ACCESS_TOKEN_TYP), kid: key.kid.clone() }, w.finish(), key)? } catch { e => fail .Jose(e) }
+}
+
+pub struct AccessTokenPolicy {
+    pub issuer: str
+    /// This resource server's own identifier. A token for another one must not work here.
+    pub audience: str
+    pub allowed_algs: Vec<serotype.jose.JwsAlg>
+    pub now_epoch: i64
+    pub clock_skew_secs: i64 = 60
+}
+
+priv fn bad_token(why: str) -> OAuthError { OAuthError.new(.InvalidToken, why) }
+
+/// Validates a JWT access token at a resource server (RFC 9068 §4). Every failure is `invalid_token`.
+///
+/// A valid token is not yet a usable one: `JwtAccessToken.check_sender` must pass too, and the scope
+/// must cover the request. Nothing here can see a revocation; only introspection can.
+pub fn verify_jwt_access_token<K: serotype.jose.KeySource>(token: str, keys: K, p: AccessTokenPolicy) -> JwtAccessToken fails { OAuthError } {
+    let policy = serotype.jose.JwtValidationPolicy {
+        allowed_algs: p.allowed_algs.clone(), now_epoch: p.now_epoch, clock_skew_secs: p.clock_skew_secs,
+        expected_issuer: .Some(p.issuer.clone()), expected_audience: .Some(p.audience.clone()), required_typ: .Some(ACCESS_TOKEN_TYP),
+        required_claims: ["sub", "client_id", "iat", "jti"],
+    }
+    let c = (serotype.jose.jwt_verify(token, keys, policy) catch { e => fail bad_token("access token: ${e.message()}") }).claims
+    read_access_token(c) catch { e => fail bad_token("access token: ${e.message()}") }
+}
+
+priv fn read_access_token(c: serotype.jose.JwtClaims) -> JwtAccessToken fails { OidcError } {
+    let v = c.all
+    let t = JwtAccessToken {
+        issuer: c.iss.clone() ?? "", subject: c.sub.clone() ?? "", audience: c.aud.clone(), client_id: str_field(v, "client_id")? ?? "", scope: str_field(v, "scope")?,
+        jti: c.jti.clone() ?? "", issued_at: c.iat ?? 0, expires_at: c.exp ?? 0,
+        auth_time: date_field(v, "auth_time")?, acr: str_field(v, "acr")?, amr: list_field(v, "amr")?,
+    }
+    if t.subject.is_empty() { fail .Missing("sub") }
+    if t.client_id.is_empty() { fail .Missing("client_id") }
+    if t.jti.is_empty() { fail .Missing("jti") }
+    if v.get_view("cnf") is .Some(cnf) {
+        if !cnf.is_object() { fail .Invalid("cnf") }
+        t.jkt = str_field(cnf, "jkt")?
+        t.x5t_s256 = str_field(cnf, "x5t#S256")?
+        // Bound to something this package cannot check: not a bearer token.
+        if t.jkt.is_none() && t.x5t_s256.is_none() { fail .Unsupported("confirmation method") }
+    }
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !is_access_token_claim(keys[i]) { t.extra.push(serotype.jose.ExtraParam { name: keys[i].clone(), value: values[i].clone() }) }
+        }
+    }
+    t
+}
+
+/// Whether the caller holds what the token is bound to: `jkt` is the key of the verified DPoP proof of
+/// this request, `client_cert` the certificate of this connection. An unbound token passes only without
+/// a proof, because a DPoP request with a bearer token is a downgrade (RFC 9449 §7.2).
+pub fn JwtAccessToken.check_sender(t: JwtAccessToken, jkt: Option<str>, client_cert: Option<Vec<u8>>) fails { OAuthError } {
+    if t.jkt != jkt { fail bad_token("DPoP binding mismatch") }
+    if t.x5t_s256 is .Some(want) {
+        let held = client_cert is .Some(der) && std.crypto.ct_eq(std.bytes.of_str(want), std.bytes.of_str(cert_thumbprint(der)))
+        if !held { fail bad_token("certificate binding mismatch") }
+    }
+}

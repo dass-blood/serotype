@@ -34,7 +34,7 @@ priv fn add_next_nonce(config: Config, mut out: serotype.core.HttpResponse, now:
 priv fn issue_tokens(server: Server, client: RegisteredClient, grant: GrantContext, binding: TokenBinding, parts: IdTokenParts, now: i64, mut rng: serotype.core.Entropy) -> IssuedTokens needs { GrantStore, UserStore } fails { StoreError, serotype.core.OAuthError, serotype.core.OidcError } {
     let c = server.config
     let _ = user_of(grant)?
-    let access_token = issue_access_token(c, grant, binding, now, mut rng)?
+    let access_token = issue_access_token(server, client, grant, binding, now, mut rng)?
     let refresh_token: Option<str> = if has_grant(client, .RefreshToken) { .Some(issue_refresh_token(grant, binding, now, after(now, c.refresh_token_ttl_secs), mut rng)?) } else { .None }
     let all = parts.clone()
     all.access_token = .Some(access_token.clone())
@@ -72,8 +72,8 @@ priv fn redeem_code(server: Server, caller: Caller, form: serotype.core.Params, 
     issue_tokens(server, caller.client, code.grant, binding, IdTokenParts { nonce: code.nonce.clone() }, now, mut rng)?
 }
 
-/// RFC 6749 §6 with rotation (RFC 9700 §4.14.2): each refresh token works once, and using one again
-/// revokes the whole family.
+/// RFC 6749 §6. With rotation (RFC 9700 §4.14.2) each refresh token works once, and using one again
+/// revokes the whole family. Without, it stays as it is until it expires.
 priv fn refresh(server: Server, caller: Caller, form: serotype.core.Params, binding: TokenBinding, now: i64, mut rng: serotype.core.Entropy) -> IssuedTokens needs { GrantStore, UserStore } fails { StoreError, serotype.core.OAuthError, serotype.core.OidcError } {
     let c = server.config
     let key = handle_key(form.require("refresh_token")?)
@@ -85,6 +85,9 @@ priv fn refresh(server: Server, caller: Caller, form: serotype.core.Params, bind
     }
     if now >= old.expires_at { fail bad_grant("the refresh token is unknown, revoked or expired") }
     check_refresh_binding(caller, old.binding, binding)?
+    // What was bound to a certificate stays bound to one, also when a DPoP key joins it.
+    let bound = binding.clone()
+    if old.binding.x5t_s256.is_some() { bound.x5t_s256 = caller.x5t_s256.clone() }
     let scopes = old.grant.scopes.clone()
     if form.get("scope") is .Some(text) {
         scopes = serotype.core.parse_scope(text)?
@@ -93,34 +96,45 @@ priv fn refresh(server: Server, caller: Caller, form: serotype.core.Params, bind
         }
     }
     let _ = user_of(old.grant)?
-    if !GrantStore.use_refresh(key)? {
+    let rotate = rotates(c, caller.client, old.binding)
+    if rotate && !GrantStore.use_refresh(key)? {
         GrantStore.revoke_grant(old.grant.grant_id, grant_horizon(c, now))?
         fail bad_grant("the refresh token was used before")
     }
     let narrowed = GrantContext { scopes: scopes.clone(), ..old.grant.clone() }
-    let access_token = issue_access_token(c, narrowed, binding, now, mut rng)?
+    let access_token = issue_access_token(server, caller.client, narrowed, bound, now, mut rng)?
     // The new refresh token keeps the full scope and the old end date.
-    let refresh_token = issue_refresh_token(old.grant, binding, now, old.expires_at, mut rng)?
+    let refresh_token: Option<str> = if rotate { .Some(issue_refresh_token(old.grant, bound, now, old.expires_at, mut rng)?) } else { .None }
     // OpenID Connect Core §12.2: the same authentication, and no nonce.
     let id_token: Option<str> = if scopes.contains("openid") { .Some(issue_id_token(server, caller.client, narrowed, IdTokenParts { access_token: .Some(access_token.clone()) }, now, mut rng)?) } else { .None }
-    IssuedTokens { access_token, binding: binding.clone(), expires_in: c.access_token_ttl_secs, refresh_token: .Some(refresh_token), id_token, scopes }
+    IssuedTokens { access_token, binding: bound, expires_in: c.access_token_ttl_secs, refresh_token, id_token, scopes }
+}
+
+/// Whether this use of a refresh token replaces it.
+priv fn rotates(config: Config, client: RegisteredClient, binding: TokenBinding) -> bool {
+    match config.rotation() {
+        .Always => true
+        .PublicOrUnboundOnly => client.is_public() || (binding.jkt.is_none() && binding.x5t_s256.is_none())
+        .Never => false
+    }
 }
 
 /// A public client must prove the very key its refresh token is bound to. A confidential one has
 /// proved who it is, and may move to a new key but not to bearer tokens (RFC 9449 §5, RFC 8705 §4).
+/// Each binding counts by itself: a DPoP key, which anyone can make, does not replace a certificate.
 priv fn check_refresh_binding(caller: Caller, old: TokenBinding, new: TokenBinding) fails { serotype.core.OAuthError } {
     if old.jkt.is_some() && (new.jkt.is_none() || (caller.client.is_public() && new.jkt != old.jkt)) { fail bad_grant("the refresh token is bound to a DPoP key") }
-    if old.x5t_s256.is_some() && new.jkt.is_none() && (new.x5t_s256.is_none() || (caller.client.is_public() && new.x5t_s256 != old.x5t_s256)) { fail bad_grant("the refresh token is bound to a client certificate") }
+    if old.x5t_s256.is_some() && (caller.x5t_s256.is_none() || (caller.client.is_public() && caller.x5t_s256 != old.x5t_s256)) { fail bad_grant("the refresh token is bound to a client certificate") }
 }
 
 /// RFC 6749 §4.4: a token for the client itself, so no user, no `openid` and no refresh token.
-priv fn client_credentials(server: Server, caller: Caller, form: serotype.core.Params, binding: TokenBinding, now: i64, mut rng: serotype.core.Entropy) -> IssuedTokens needs { GrantStore } fails { StoreError, serotype.core.OAuthError } {
+priv fn client_credentials(server: Server, caller: Caller, form: serotype.core.Params, binding: TokenBinding, now: i64, mut rng: serotype.core.Entropy) -> IssuedTokens needs { GrantStore } fails { StoreError, serotype.core.OAuthError, serotype.core.OidcError } {
     let c = server.config
     if caller.client.is_public() { fail refuse(.UnauthorizedClient, "a public client has no credentials") }
     let scopes = client_scopes(caller.client, c, form.get("scope") ?? "")?
     if scopes.contains("openid") || scopes.contains("offline_access") { fail refuse(.InvalidScope, "there is no user to identify") }
     let grant = GrantContext { grant_id: rng.token(), client_id: caller.client.client_id.clone(), scopes: scopes.clone() }
-    let access_token = issue_access_token(c, grant, binding, now, mut rng)?
+    let access_token = issue_access_token(server, caller.client, grant, binding, now, mut rng)?
     IssuedTokens { access_token, binding: binding.clone(), expires_in: c.access_token_ttl_secs, scopes }
 }
 

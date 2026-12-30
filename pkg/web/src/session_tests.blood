@@ -1,0 +1,225 @@
+/// The user's session, what scripts may see of it, the limits on guessing, and the routes.
+namespace serotype.web
+
+/// A cookie of the browser, as it would send it.
+priv fn cookie_of(b: Browser, name: str) -> Option<str> {
+    let .Some(line) = b.jar.cookie_header("127.0.0.1", "/", false, 1000) else { return .None }
+    let req = serotype.core.HttpRequest.get("http://127.0.0.1/")
+    if (try { req.add_header("Cookie", line)? }) is .Err(_) { return .None }
+    read_cookie(req, name)
+}
+
+/// The `Set-Cookie` line for one cookie. Empty without one.
+priv fn cookie_line(p: Page, name: str) -> str {
+    for h in p.headers.entries() {
+        let line = std.text.from_utf8_lossy(h.value)
+        if std.text.eq_ignore_ascii_case(h.name, "Set-Cookie") && line.starts_with("$name=") { return line }
+    }
+    ""
+}
+
+priv fn managed(issuer: str) -> OpApp fails { serotype.jose.Error, serotype.core.OidcError } {
+    let app = op_app(issuer, OpOptions {})?
+    app.server.config.enable_session_management = true
+    app
+}
+
+/// Whether the client's `session_state` belongs to this browser state.
+priv fn fits(page: Page, opbs: str) -> bool fails { serotype.core.OAuthError } {
+    serotype.core.verify_session_state(serotype.core.SessionBinding { client_id: "shop", origin: "http://127.0.0.1:9", op_browser_state: opbs.clone() }, query_of(page.header("Location"), "session_state")?)
+}
+
+/// What a `Set-Cookie` line sets `opbs` to.
+priv fn state_of(line: str) -> str { line[5..line.find(";") ?? line.len()].clone() }
+
+test "session: the store knows the hash of the cookie and nothing more" {
+    provide { Wire, http.ClientFetch(LOCAL), serotype.op.Ports.Memory(new_state()?) } {
+        serving("", OpOptions {}, |mut _config| {}) { app =>
+            let c = client(app, "shop", |mut _m| {})?
+            let meta = fetch_discovery(c, app.server.config.issuer)?
+            let now = now_secs()
+            let b = new_browser(app.server.config.issuer)
+            let (url, _) = start_authorization(c, meta, serotype.rp.AuthStartOptions {}, now, seed(200))?
+            let _ = b.authorize(url, "alice")?
+            let raw = cookie_of(b, "serotype-session") ?? ""
+            let name = hash_session_cookie(raw)
+            assert raw.len() >= 43 && name != raw && name == serotype.jose.base64url_encode(std.crypto.sha256(raw))
+            assert serotype.op.SessionStore.find_session(raw)?.is_none()
+            assert serotype.op.SessionStore.find_session(name)? is .Some(s) && s.sub == "alice-1" && s.clients.len() == 1
+
+            // Whoever reads the table has nothing to put into a cookie.
+            let thief = new_browser(app.server.config.issuer)
+            let _ = thief.jar.store_set_cookie("127.0.0.1", "/", false, "serotype-session=$name; Path=/", 1000)
+            assert thief.get("/device")?.status == 303
+            let _ = thief.jar.store_set_cookie("127.0.0.1", "/", false, "serotype-session=$raw; Path=/", 1000)
+            assert thief.get("/device")?.status == 200
+
+            // Signing in again renews the session. The cookie and the clients in it stay.
+            assert serotype.op.SessionStore.update_session_auth(name, now - 1000, .None, ["old"], now + 5)?
+            let (fresh, _) = start_authorization(c, meta, serotype.rp.AuthStartOptions { prompt: [.Login] }, now, seed(201))?
+            let _ = b.authorize(fresh, "alice")?
+            assert cookie_of(b, "serotype-session") == .Some(raw.clone())
+            assert serotype.op.SessionStore.find_session(name)? is .Some(s) && s.auth_time >= now && s.amr == ["pwd"] && s.expires_at > now + 5 && s.clients.len() == 1
+
+            // Somebody else gets one of their own, and the old one is over.
+            let (other, _) = start_authorization(c, meta, serotype.rp.AuthStartOptions { prompt: [.Login] }, now, seed(202))?
+            let _ = b.authorize(other, "bob")?
+            assert cookie_of(b, "serotype-session") != .Some(raw) && serotype.op.SessionStore.find_session(name)?.is_none()
+        }?
+    }
+}
+
+test "session management: the browser state is a cookie of its own and changes with the user" {
+    provide { Wire, http.ClientFetch(LOCAL), serotype.op.Ports.Memory(new_state()?) } {
+        serving("/op", OpOptions {}, |mut config| { config.enable_session_management = true }) { app =>
+            let c = client(app, "shop", |mut _m| {})?
+            let meta = fetch_discovery(c, app.server.config.issuer)?
+            assert meta.check_session_iframe == .Some("${app.server.config.issuer}/check_session")
+            let now = now_secs()
+            let b = new_browser(app.server.config.issuer)
+
+            let (url, _) = start_authorization(c, meta, serotype.rp.AuthStartOptions {}, now, seed(210))?
+            let login = b.follow(b.get(url)?)?
+            assert cookie_line(login, "opbs") == ""
+            let signed_in = b.submit(login, [("username", "alice"), ("password", "alice-pass")])?
+            let line = cookie_line(signed_in, "opbs")
+            assert !line.contains("HttpOnly") && line.contains("; Path=/op") && line.contains("; Max-Age=28800")
+            let session = cookie_line(signed_in, "serotype-session")
+            assert session.contains("HttpOnly")
+            // Scripts learn nothing about the session: neither the cookie nor its name in the store.
+            let raw = session[17..session.find(";") ?? 17].clone()
+            let first = state_of(line)
+            assert first.len() >= 43 && first != raw && first != hash_session_cookie(raw)
+            let back = b.submit(b.follow(signed_in)?, [("decision", "approve")])?
+            assert fits(back, first)? && !fits(back, "other")? && cookie_line(back, "opbs") == ""
+
+            // A silent check later has the same state, and a new sign-in another.
+            let (silent, _) = start_authorization(c, meta, serotype.rp.AuthStartOptions { prompt: [.None] }, now, seed(211))?
+            assert fits(b.get(silent)?, first)?
+            let (fresh, _) = start_authorization(c, meta, serotype.rp.AuthStartOptions { prompt: [.Login] }, now, seed(212))?
+            let again = b.submit(b.follow(b.get(fresh)?)?, [("username", "alice"), ("password", "alice-pass")])?
+            let second = state_of(cookie_line(again, "opbs"))
+            assert second != first && fits(again, second)?
+
+            let bye = b.submit(b.get("/logout")?, [("decision", "confirm")])?
+            let third = cookie_line(bye, "opbs")
+            assert third != "" && state_of(third) != second && !third.contains("Max-Age=0") && cookie_line(bye, "serotype-session").contains("Max-Age=0")
+        }?
+    }
+}
+
+test "session management: the page for clients may be framed and runs one script" {
+    provide { Wire, http.ClientFetch(LOCAL), serotype.op.Ports.Memory(new_state()?) } {
+        let app = managed("https://op.example/op")?
+        defer app.release()
+        let page = app.answer(serotype.core.HttpRequest.get("https://op.example/op/check_session"))
+        assert page.status == 200 && !page.headers.contains("X-Frame-Options") && !page.headers.contains("frame-ancestors") && !page.headers.contains("Set-Cookie")
+        let text = markup(page)
+        let from = (text.find("<script>") ?? 0) + 8
+        let script = text[from..text.find("</script>") ?? from].clone()
+        assert script.contains("opbs=") && page.headers.contains("script-src 'sha256-${std.enc.base64_str(std.crypto.sha256(script), .Standard)}'")
+        // Everything else stays out of frames.
+        assert app.answer(serotype.core.HttpRequest.get("https://op.example/op/logout")).headers.contains("X-Frame-Options: DENY")
+
+        let plain = op_app("https://op.example/op", OpOptions {})?
+        defer plain.release()
+        assert plain.answer(serotype.core.HttpRequest.get("https://op.example/op/check_session")).status == 404
+        // Over TLS the page has to find its cookie inside another site.
+        let line = state_cookie("opbs", "s", CookieScope { secure: true, path: "/" }, 60) ?? ""
+        assert line.contains("; SameSite=None") && line.contains("; Secure") && line.contains("; Path=/;") && !line.contains("HttpOnly")
+        assert (state_cookie("opbs", "s", CookieScope { secure: false, path: "/op" }, 60) ?? "").contains("; SameSite=Lax")
+    }
+}
+
+test "limits: a full table forgets guesses but no lock" {
+    let table = std.SecureMap.with_key<str, Attempts>(map_key())
+    for _ in 0..3 { assert count_attempt(mut table, "alice", 3, 300, 1000) }
+    assert !count_attempt(mut table, "alice", 3, 300, 1000)
+    for _ in 0..2 { assert count_attempt(mut table, "bob", 3, 300, 1001) }
+    for i in 2..MAX_ENTRIES { assert count_attempt(mut table, "made-up-$i", 3, 300, 1002) }
+    assert table.len() == MAX_ENTRIES
+    // Newcomers push out the names with one guess, not those with more and not the lock.
+    for i in 0..50 { assert count_attempt(mut table, "more-$i", 3, 300, 1003) }
+    assert table.len() == MAX_ENTRIES && !count_attempt(mut table, "alice", 3, 300, 1004)
+    assert count_attempt(mut table, "bob", 3, 300, 1004) && !count_attempt(mut table, "bob", 3, 300, 1004)
+    // What has expired goes first, and a lock that is over is no lock.
+    assert count_attempt(mut table, "late", 3, 300, 1300)
+    assert table.contains("bob") && !table.contains("alice") && table.len() == MAX_ENTRIES
+    assert count_attempt(mut table, "alice", 3, 300, 1300)
+}
+
+test "limits: when every name is locked, no other gets in" {
+    let table = std.SecureMap.with_key<str, Attempts>(map_key())
+    for i in 0..MAX_ENTRIES { assert count_attempt(mut table, "$i", 1, 300, 1000) }
+    assert !count_attempt(mut table, "new", 1, 300, 1001) && !count_attempt(mut table, "0", 1, 300, 1001)
+    assert count_attempt(mut table, "new", 1, 300, 1300)
+}
+
+test "sign-in: a name that is too long is a mistake, not an attack" {
+    provide { Wire, http.ClientFetch(LOCAL), serotype.op.Ports.Memory(new_state()?) } {
+        serving("/op", OpOptions { max_attempts: 1 }, |mut _config| {}) { app =>
+            let c = client(app, "shop", |mut _m| {})?
+            let meta = fetch_discovery(c, app.server.config.issuer)?
+            let (url, _) = start_authorization(c, meta, serotype.rp.AuthStartOptions {}, now_secs(), seed(220))?
+            let b = new_browser(app.server.config.issuer)
+            let login = b.follow(b.get(url)?)?
+            // The address of the page names a sign-in under way.
+            assert login.header("Referrer-Policy") == "no-referrer"
+            for _ in 0..2 {
+                let long = b.submit(login, [("username", "a".repeat(257)), ("password", "x")])?
+                assert long.status == 400 && long.text.contains("too long") && long.header("Retry-After") == ""
+            }
+            assert b.submit(login, [("username", "alice"), ("password", "alice-pass")])?.status == 303
+        }?
+    }
+}
+
+test "devices: a form nobody was shown is refused before anything else" {
+    provide { Wire, http.ClientFetch(LOCAL), serotype.op.Ports.Memory(new_state()?) } {
+        serving("/op", OpOptions {}, |mut _config| {}) { app =>
+            let b = new_browser(app.server.config.issuer)
+            let form = serotype.core.Params.new()
+            form.add("user_code", "BBBB-BBBB")
+            let forged = b.ask(.Post, "/device", .Some(form))?
+            assert forged.status == 403 && forged.header("Location") == "" && forged.header("Set-Cookie") == ""
+            // A code far too long is a wrong one, not one attempt too many.
+            let entry = b.follow(b.submit(b.follow(b.get("/device")?)?, [("username", "alice"), ("password", "alice-pass")])?)?
+            assert b.submit(entry, [("user_code", "B".repeat(65)), ("decision", "review")])?.status == 400
+        }?
+    }
+}
+
+test "routes: what waits or computes is for the workers" {
+    let allowed: Vec<str> = ["/op/.well-known/openid-configuration", "/.well-known/webfinger", "/op/jwks", "/op/serotype.css", "/op/check_session"]
+    for registration in [false, true] {
+        let app = managed("https://op.example/op")?
+        defer app.release()
+        app.server.config.allow_dynamic_registration = registration
+        app.server.config.enable_session_management = registration
+        let b = http.RouterBuilder.new()
+        let next = app.add_routes(mut b, 1)?
+        let router = (move b).compile()?
+        let light: u64 = 0
+        let registers = false
+        for id in 1..next {
+            let .Some(policy) = router.policy(id) else { assert false; return }
+            let pattern = (router.route_pattern(id) ?? "").to_owned()
+            if pattern.contains("/register") { registers = true }
+            if policy.body_plan is .Worker { .. } { continue }
+            light += 1
+            assert allowed.contains(pattern)
+        }
+        assert registers == registration && light == (if registration { 5u64 } else { 4 })
+    }
+}
+
+test "routes: a path is below the mount or it is not" {
+    for (url, mount, path) in [
+        ("https://op.example/op/token?a=/x", "/op", "/token"), ("https://op.example/open/token", "/op", ""), ("https://op.example/op", "/op", ""), ("https://op.example/op/", "/op", "/"),
+        ("https://op.example/token", "", "/token"), ("https://op.example", "", "/"), ("https://op.example?x=/token", "", "/"), ("https://op.example/.well-known/webfinger", "/op", ""),
+    ] { assert path_below(url, mount) == path }
+    // Not only whole URLs, and never past their end.
+    for (url, mount, origin) in [("https://op.example/op/", "/op", "https://op.example"), ("https://op.example", "", "https://op.example"), ("http://[::1]:80/a/b?c#d", "/a/b", "http://[::1]:80"), ("", "", ""), ("a", "", "a"), ("://", "", "://"), ("/op", "/op", ""), ("https://op.example?next=/x", "", "https://op.example")] {
+        assert mount_of(url) == mount && origin_of(url) == origin
+    }
+}

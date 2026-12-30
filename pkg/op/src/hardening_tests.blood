@@ -1,0 +1,246 @@
+/// What the provider refuses at its edges: odd URLs, unsafe configurations, full tables, and
+/// registrations that changed while a user was looking at a page.
+namespace serotype.op
+
+test "a URL that is short, relative or not ASCII is answered with 404" {
+    provide { Ports.Memory(new_state()) } {
+        let config = op_config()
+        config.issuer = "$ISSUER/tenant"
+        for server in [op_server(op_config())?, op_server(config)?] {
+            for url in ["", "/", "a", "é", "éé", "日本", "/token", "token?x=1", "//op.example/jwks", "?", "#", "https:/op.example/jwks", "é://", "https://", "https://é", "https://op.example", "https://op.example/é", "https://op.example/tenanté/jwks", "https://op.example/\u{1F600}?x=é"] {
+                assert sent(server, serotype.core.HttpRequest.get(url), 1).status == 404
+            }
+        }
+        assert sent(op_server(config)?, serotype.core.HttpRequest.get("$ISSUER/tenant/jwks"), 2).status == 200
+    }
+}
+
+priv fn starts(config: Config) -> bool fails { serotype.jose.Error, serotype.core.OidcError } {
+    let keys = op_keys()?;
+    (try { Server.new(config.clone(), keys)? }) is .Ok(_)
+}
+
+test "a server does not start with lifetimes of nothing, a rotation its profile forbids, or a bad mTLS origin" {
+    assert starts(op_config())?
+    for spoil in [0u64, 1, 2] {
+        let config = op_config()
+        if spoil == 0 { config.refresh_token_ttl_secs = 0 } else if spoil == 1 { config.device_code_ttl_secs = 0 } else { config.ciba_ttl_secs = 0 }
+        assert !starts(config)?
+    }
+    // FAPI 2.0 Security Profile §5.3.2.1: no rotation as a matter of course.
+    for (rotation, ok) in [(RefreshTokenRotation.Always, false), (.PublicOrUnboundOnly, true), (.Never, true)] {
+        let config = op_config()
+        config.refresh_token_rotation = .Some(rotation)
+        assert starts(config)?
+        config.security_profile = .Fapi2
+        assert starts(config)? == ok
+    }
+    let fapi = op_config()
+    fapi.security_profile = .Fapi2
+    assert op_config().rotation() is .Always && fapi.rotation() is .PublicOrUnboundOnly
+    for (origin, ok) in [("https://mtls.op.example", true), ("https://mtls.op.example:8443", true), ("http://mtls.op.example", false), ("https://mtls.op.example/", false), ("https://mtls.op.example/x", false), ("mtls.op.example", false), ("é", false), ("", false)] {
+        let config = op_config()
+        config.mtls_origin = .Some(origin.clone())
+        assert starts(config)? == ok
+    }
+    for (name, ok) in [("opbs", true), ("__Host-opbs", true), ("", false), ("a b", false), ("a'b", false), ("é", false)] {
+        let config = op_config()
+        config.enable_session_management = true
+        config.session_state_cookie = name.clone()
+        assert starts(config)? == ok
+    }
+}
+
+test "a kid names one key among all that are published" {
+    let one = ec_key(1)?
+    let two = ec_key(2)?
+    let same_name = ec_key(2)?.with_kid(one.kid ?? "")
+    let sealing = serotype.jose.Jwk.generate(.P256, seed(3001))?.with_kid(one.kid ?? "")
+    assert (try { KeyRing.new([one.clone()], [two.clone()], [])? }) is .Ok(_)
+    assert (try { KeyRing.new([one.clone()], [same_name], [])? }) is .Err(_)
+    assert (try { KeyRing.new([one.clone()], [], [sealing.clone()])? }) is .Err(_)
+    assert (try { KeyRing.new([two], [one], [sealing])? }) is .Err(_)
+}
+
+test "a client keeps its keys when its key document has none" {
+    provide { Ports.Memory(new_state()) } {
+        let key = ec_key(30)?
+        let _ = pair(op_config(), with_client_key(client_metadata(), [key.clone()])?)?
+        for body in ["{\"keys\":[]}", "{}", "[]", "é"] {
+            let kept: Option<()> = try { update_client_keys("c1", std.bytes.of_str(body))? }
+            assert kept.is_none()
+        }
+        assert ClientStore.find_client("c1")? is .Some(c) && c.keys.keys.len() == 1 && c.keys.keys[0].kid == key.kid
+    }
+}
+
+// The store in memory.
+
+/// A state whose tables hold `n` entries each.
+priv fn small_state(limits: MemoryLimits) -> std.sync.Shared<std.sync.Mutex<MemoryState>> { MemoryState.with_limits(map_key(), limits).shared() }
+
+test "a full jti table refuses new messages and forgets no live one" {
+    provide { Ports.Memory(small_state(MemoryLimits { seen: 2 })) } {
+        assert GrantStore.consume_jti("a", "1", NOW + 100, NOW)? && GrantStore.consume_jti("a", "2", NOW + 10, NOW)?
+        let full: Result<bool, StoreError> = try { GrantStore.consume_jti("a", "3", NOW + 100, NOW)? }
+        assert full is .Err(_)
+        // Both are still known for what they are.
+        assert !GrantStore.consume_jti("a", "1", NOW + 100, NOW)? && !GrantStore.consume_jti("a", "2", NOW + 100, NOW)?
+        // Only what has expired makes room.
+        assert GrantStore.consume_jti("a", "3", NOW + 100, NOW + 10)? && !GrantStore.consume_jti("a", "1", NOW + 100, NOW + 10)?
+    }
+}
+
+test "a full table of revoked grants forgets none, and the next revocation still ends its grant" {
+    provide { Ports.Memory(small_state(MemoryLimits { dead_grants: 1 })) } {
+        for id in ["g1", "g2"] {
+            let grant = GrantContext { grant_id: id.clone(), client_id: "c1" }
+            assert GrantStore.save_access("access-$id", AccessRecord { grant: grant.clone(), issued_at: NOW, expires_at: NOW + 100 })?
+            assert GrantStore.save_refresh("refresh-$id", RefreshRecord { grant: grant.clone(), issued_at: NOW, expires_at: NOW + 100 })?
+            GrantStore.save_code("code-$id", CodeRecord { grant, redirect_uri: REDIRECT.clone(), expires_at: NOW + 60, keep_until: NOW + 100 })?
+        }
+        GrantStore.revoke_grant("g1", NOW + 500)?
+        let full: Result<(), StoreError> = try { GrantStore.revoke_grant("g2", NOW + 500)? }
+        assert full is .Err(_)
+        for id in ["g1", "g2"] { assert GrantStore.find_access("access-$id")?.is_none() && GrantStore.find_refresh("refresh-$id")?.is_none() }
+        assert GrantStore.find_code("code-g2")?.is_none()
+        // The first one is still dead.
+        assert !GrantStore.save_access("again", AccessRecord { grant: GrantContext { grant_id: "g1", client_id: "c1" }, issued_at: NOW, expires_at: NOW + 100 })?
+        // Revoking it again needs no room.
+        GrantStore.revoke_grant("g1", NOW + 600)?
+    }
+}
+
+test "a second revocation never shortens the first" {
+    provide { Ports.Memory(new_state()) } {
+        let token = AccessRecord { grant: GrantContext { grant_id: "g1", client_id: "c1" }, issued_at: NOW, expires_at: NOW + 5000 }
+        GrantStore.revoke_grant("g1", NOW + 1000)?
+        GrantStore.revoke_grant("g1", NOW + 10)?
+        GrantStore.prune(NOW + 999)?
+        assert !GrantStore.save_access("a", token)?
+        GrantStore.revoke_grant("g1", NOW + 2000)?
+        GrantStore.prune(NOW + 1999)?
+        assert !GrantStore.save_access("a", token)?
+        GrantStore.prune(NOW + 2000)?
+        assert GrantStore.save_access("a", token)?
+    }
+}
+
+test "every other table is bounded too, and replacing an entry needs no room" {
+    provide { Ports.Memory(small_state(MemoryLimits { sessions: 1, consents: 1, access: 1, subjects: 1 })) } {
+        SessionStore.save_session(alice_session(NOW))?
+        SessionStore.save_session(alice_session(NOW + 1))?
+        assert SessionStore.find_session("session-alice")? is .Some(s) && s.auth_time == NOW + 1
+        assert (try { SessionStore.save_session(Session { session_id: "other", sub: "bob-1", auth_time: NOW, expires_at: NOW + 1 })? }) is .Err(_)
+        SessionStore.save_consent(Consent { sub: "alice-1", client_id: "c1", scopes: [], granted_at: NOW })?
+        assert (try { SessionStore.save_consent(Consent { sub: "alice-1", client_id: "c2", scopes: [], granted_at: NOW })? }) is .Err(_)
+        let grant = GrantContext { grant_id: "g", client_id: "c1" }
+        assert GrantStore.save_access("a", AccessRecord { grant: grant.clone(), issued_at: NOW, expires_at: NOW + 1 })?
+        assert (try { GrantStore.save_access("b", AccessRecord { grant, issued_at: NOW, expires_at: NOW + 1 })? }) is .Err(_)
+        UserStore.save_subject("s", "alice-1")?
+        assert (try { UserStore.save_subject("t", "alice-1")? }) is .Err(_)
+    }
+}
+
+test "a new login in a session keeps the clients that joined it" {
+    provide { Ports.Memory(new_state()) } {
+        SessionStore.save_session(alice_session(NOW - 100))?
+        assert SessionStore.join_session("session-alice", "c1")?
+        assert SessionStore.update_session_auth("session-alice", NOW, .Some("gold"), ["pwd", "otp"], NOW + 50)?
+        let .Some(s) = SessionStore.find_session("session-alice")? else { fail StoreError { why: "the session is gone" } }
+        assert s.sub == "alice-1" && s.auth_time == NOW && s.acr == .Some("gold") && s.amr == ["pwd", "otp"] && s.expires_at == NOW + 50 && s.clients == ["c1"]
+        assert !SessionStore.update_session_auth("nobody", NOW, .None, [], NOW + 50)? && SessionStore.find_session("nobody")?.is_none()
+        SessionStore.prune_sessions(NOW + 49)?
+        assert SessionStore.find_session("session-alice")?.is_some()
+        SessionStore.prune_sessions(NOW + 50)?
+        assert SessionStore.find_session("session-alice")?.is_none()
+    }
+}
+
+test "deleting a client forgets what users allowed it" {
+    provide { Ports.Memory(new_state()) } {
+        let (server, client, meta) = open_provider(open_config())?
+        let made = serotype.rp.accept_registration_response(sent(server, serotype.rp.build_registration_request(client, meta, client_metadata(), .None)?, 1))?
+        for (sub, id) in [("alice-1", made.client_id.clone()), ("bob-1", made.client_id.clone()), ("alice-1", "c2")] { SessionStore.save_consent(Consent { sub: sub.clone(), client_id: id.clone(), scopes: ["openid"], granted_at: NOW })? }
+        serotype.rp.accept_registration_delete_response(sent(server, serotype.rp.build_registration_delete_request(made)?, 2))?
+        assert SessionStore.find_consent("alice-1", made.client_id)?.is_none() && SessionStore.find_consent("bob-1", made.client_id)?.is_none() && SessionStore.find_consent("alice-1", "c2")?.is_some()
+    }
+}
+
+// Clients.
+
+/// A request object signed with the client's secret.
+priv fn secret_request(params: serotype.core.Params, jti: str) -> str fails { serotype.jose.Error, serotype.core.OidcError } {
+    let w = serotype.jose.JsonWriter.new()
+    for (name, value) in [("iss", "c1"), ("aud", ISSUER.clone()), ("jti", jti.clone())] { w.str(name, value) }
+    w.int("iat", NOW)
+    w.int("nbf", NOW)
+    w.int("exp", NOW + 60)
+    for x in params.items { w.str(x.name, x.value) }
+    serotype.jose.jwt_sign(serotype.jose.JwsHeader { alg: .HS256, typ: .Some("oauth-authz-req+jwt") }, w.finish(), serotype.core.client_secret_key(std.Redacted.new(SECRET.clone()))?)?
+}
+
+test "an expired client secret signs nothing any more" {
+    provide { Ports.Memory(new_state()) } {
+        let metadata = client_metadata()
+        metadata.id_token_signed_response_alg = .Some("HS256")
+        metadata.request_object_signing_alg = .Some("HS256")
+        let p = pair(op_config(), metadata)?
+        p.client.allowed_id_token_algs = [.HS256]
+        let hint = original(login(p, serotype.rp.AuthStartOptions {}, 100)?)?.token
+        let outer = plain_request()
+        assert redirected_error(asked(p.server, changed(outer, "request", secret_request(outer, "j-1")?), 1))? == "no error"
+        assert redirected_error(asked(p.server, changed(outer, "id_token_hint", hint), 2))? == "no error"
+
+        let .Some(client) = ClientStore.find_client("c1")? else { fail StoreError { why: "no client" } }
+        client.client_secret_expires_at = .Some(NOW)
+        ClientStore.save_client(client)?
+        let unsigned = answered(asked(p.server, changed(outer, "request", secret_request(outer, "j-2")?), 3))
+        assert error_of(unsigned) == "invalid_request_object" && body_text(unsigned).contains("secret has expired")
+        assert redirected_error(asked(p.server, changed(outer, "id_token_hint", hint), 4))? == "invalid_request"
+        let refused = sent(p.server, serotype.rp.build_client_credentials_request(p.client, p.meta, [], .None, NOW, seed(5))?, 6)
+        assert refused.status == 401 && error_of(refused) == "invalid_client"
+    }
+}
+
+test "UserInfo refuses a form it cannot read, also next to a token in the header" {
+    provide { Ports.Memory(new_state()) } {
+        let p = pair(op_config(), client_metadata())?
+        let token = login(p, serotype.rp.AuthStartOptions {}, 100)?.tokens.access_token.expose().to_owned()
+        for (kind, body, status) in [
+            ("application/x-www-form-urlencoded", "", 200u64), ("application/x-www-form-urlencoded", "x=1", 200), ("application/x-www-form-urlencoded", "access_token=a&access_token=b", 400),
+            ("application/x-www-form-urlencoded; charset=UTF-8", "a=%zz", 400), ("application/x-www-form-urlencoded", "access_token=$token", 400), ("application/json", "{}", 200),
+        ] {
+            let req = serotype.core.HttpRequest { method: .Post, url: "$ISSUER/userinfo", headers: [serotype.core.Header { name: "Content-Type", value: kind.clone() }], body: std.bytes.of_str(body) }
+            req.add_header("Authorization", "Bearer $token")?
+            let r = sent(p.server, req, 1)
+            assert r.status.to_u64() == status && (status == 200 || error_of(r) == "invalid_request")
+        }
+    }
+}
+
+test "default_acr_values stand in for acr_values that were not asked for" {
+    provide { Ports.Memory(new_state()) } {
+        let metadata = client_metadata()
+        metadata.default_acr_values = ["gold", "silver"]
+        let p = pair(op_config(), metadata)?
+        let .NeedsConsent(quiet) = asked(p.server, plain_request(), 1) else { fail StoreError { why: "no consent page" } }
+        assert quiet.acr_values == ["gold", "silver"]
+        let .NeedsConsent(spoken) = asked(p.server, changed(plain_request(), "acr_values", "bronze"), 2) else { fail StoreError { why: "no consent page" } }
+        assert spoken.acr_values == ["bronze"]
+        let (_, prompt) = ciba_started(p, .LoginHint("alice"), 10)?
+        assert prompt.acr_values == ["gold", "silver"]
+    }
+}
+
+test "a pairwise client without redirect URIs has to name its sector" {
+    provide { Ports.Memory(new_state()) } {
+        let (server, _, _) = open_provider(open_config())?
+        let grant = serotype.core.GrantType.Ciba.name()
+        for (sector, subject, ok) in [("", "pairwise", false), ("", "public", true), (",\"sector_identifier_uri\":\"https://rp.example/sector.json\"", "pairwise", true)] {
+            let body = "{\"redirect_uris\":[],\"response_types\":[],\"grant_types\":[\"$grant\"],\"backchannel_token_delivery_mode\":\"poll\",\"subject_type\":\"$subject\"$sector}"
+            let out = server.handle(serotype.core.HttpRequest { method: .Post, url: "$ISSUER/register", headers: [serotype.core.Header { name: "Content-Type", value: "application/json" }], body: std.bytes.of_str(body) }, .None, NOW, seed(1))
+            if ok { assert out is .NeedsDocuments { .. } || answered(out).status == 201 } else { assert error_of(answered(out)) == "invalid_client_metadata" }
+        }
+    }
+}

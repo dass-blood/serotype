@@ -67,7 +67,8 @@ pub struct Frame {
     pub form_target: Option<str> = .None
 }
 
-/// A whole page with the headers it needs: never cached, never framed, no script.
+/// A whole page with the headers it needs: never cached, never framed, no script, and no `Referer` for
+/// wherever it leads, since its own address names a sign-in under way.
 pub fn render_page(frame: Frame, body: (mut web.View<web.Empty>) -> ()) -> http.Response {
     let markup = web.page_bytes(web.Head { title: frame.title, styles: frame.styles, theme_color: "#181115", noindex: true }) { v =>
         v.el("div", class: if frame.wide { "shell wide" } else { "shell" }) { v =>
@@ -78,7 +79,7 @@ pub fn render_page(frame: Frame, body: (mut web.View<web.Empty>) -> ()) -> http.
             v.main_el { v => body(mut v) }
         }
     }
-    let out = web.http.html_bytes_response(frame.status, move markup, .Static)
+    let out = web.http.html_bytes_response(frame.status, move markup, .Static).with_header("Referrer-Policy", "no-referrer")
     let .Some(source) = form_source(frame.form_target) else { return out }
     out.with_header("Content-Security-Policy", web.http.csp_for(.Static).replace("form-action 'self'", "form-action 'self' $source"))
 }
@@ -89,17 +90,12 @@ pub fn render_page(frame: Frame, body: (mut web.View<web.Empty>) -> ()) -> http.
 priv fn form_source(url: Option<str>) -> Option<str> {
     let .Some(text) = url else { return .None }
     let at = text.find(":") ?? return .None
-    let web_scheme = text.starts_with("https://") || text.starts_with("http://")
-    // The grammar has no IPv6 addresses.
-    if web_scheme && text.contains("[") { return .Some("${text[..at + 1]}//*") }
-    let source = if !web_scheme { text[..at + 1].clone() } else {
-        let from = at + 3
-        let end = text.len()
-        for stop in ["/", "?", "#"] {
-            let found = text[from..end].find(stop) ?? end - from
-            end = from + found
-        }
-        text[..end].clone()
+    let source = text[..at + 1].clone()
+    if text.starts_with("https://") || text.starts_with("http://") {
+        let (from, end) = authority_of(text)
+        // The grammar has no IPv6 addresses. A bracket anywhere else says nothing about the host.
+        if text[from..end].starts_with("[") { return .Some("$source//*") }
+        source = text[..end].clone()
     }
     for c in std.bytes.of_str(source) {
         if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '.' || c == '-' || c == '+' || c == ':' || c == '/') { return .None }

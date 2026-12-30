@@ -11,15 +11,15 @@ priv fn logout_metadata() -> serotype.core.ClientMetadata {
     m
 }
 
-priv fn id_token_of(done: Login) -> serotype.rp.VerifiedIdToken fails { serotype.rp.RpError } {
-    let .Some(t) = done.tokens.id_token else { fail serotype.rp.RpError.NonceMismatch }
+priv fn id_token_of(done: Login) -> serotype.rp.VerifiedIdToken fails { serotype.rp.Error } {
+    let .Some(t) = done.tokens.id_token else { fail serotype.rp.Error.NonceMismatch }
     t.clone()
 }
 
 /// Opens `url` in the browser that holds Alice's session.
 priv fn visited(p: Pair, url: str, n: u64) -> Outcome needs { Ports } { p.server.handle(serotype.core.HttpRequest.get(url), .Some("session-alice"), NOW, seed(n)) }
 
-priv fn still_active(p: Pair, token: std.Redacted<str>, n: u64) -> bool needs { Ports } fails { serotype.rp.RpError } {
+priv fn still_active(p: Pair, token: std.Redacted<str>, n: u64) -> bool needs { Ports } fails { serotype.rp.Error } {
     serotype.rp.accept_introspection_response(sent(p.server, serotype.rp.build_introspection_request(p.client, p.meta, serotype.core.TokenReference { token: token.clone() }, NOW, seed(n))?, n + 1))?.active
 }
 
@@ -36,7 +36,7 @@ test "logout by a client: the session and its tokens end, and every client is to
         assert id_token_of(one)?.sid.is_some() && id_token_of(one)?.sid != id_token_of(two)?.sid
 
         let url = serotype.rp.build_logout_url(first.client, first.meta, .Some(id_token_of(one)?), .Some(BYE), .Some("s-9"))?
-        let .LoggedOut { response, backchannel } = visited(first, url, 1) else { fail serotype.rp.RpError.StateMismatch }
+        let .LoggedOut { response, backchannel } = visited(first, url, 1) else { fail serotype.rp.Error.StateMismatch }
         assert response.status == 303 && location(response)? == "$BYE?state=s-9"
         assert SessionStore.find_session("session-alice")?.is_none()
         assert !still_active(first, one.tokens.access_token, 10)? && !still_active(second, two.tokens.refresh_token ?? std.Redacted.new(""), 12)?
@@ -46,12 +46,12 @@ test "logout by a client: the session and its tokens end, and every client is to
             let seen = serotype.rp.JtiReplayCache.new(map_key(), 10)
             let told = serotype.rp.verify_backchannel_logout(p.client, p.meta, p.jwks, mut seen, req, NOW)?
             assert told.sub == .Some(id_token_of(done)?.sub) && told.sid == id_token_of(done)?.sid
-            let again: Result<serotype.rp.LogoutSubject, serotype.rp.RpError> = try { serotype.rp.verify_backchannel_logout(p.client, p.meta, p.jwks, mut seen, req, NOW)? }
+            let again: Result<serotype.rp.LogoutSubject, serotype.rp.Error> = try { serotype.rp.verify_backchannel_logout(p.client, p.meta, p.jwks, mut seen, req, NOW)? }
             assert again is .Err(.Replayed)
             // Meant for one client only, and not for later.
-            let other: Result<serotype.rp.LogoutSubject, serotype.rp.RpError> = try { serotype.rp.verify_backchannel_logout(bystander.client, p.meta, p.jwks, mut seen, req, NOW)? }
+            let other: Result<serotype.rp.LogoutSubject, serotype.rp.Error> = try { serotype.rp.verify_backchannel_logout(bystander.client, p.meta, p.jwks, mut seen, req, NOW)? }
             assert other is .Err(_)
-            let late: Result<serotype.rp.LogoutSubject, serotype.rp.RpError> = try { serotype.rp.verify_backchannel_logout(p.client, p.meta, p.jwks, mut seen, req, NOW + 1000)? }
+            let late: Result<serotype.rp.LogoutSubject, serotype.rp.Error> = try { serotype.rp.verify_backchannel_logout(p.client, p.meta, p.jwks, mut seen, req, NOW + 1000)? }
             assert late is .Err(_)
         }
         // Nothing is left to end.
@@ -64,8 +64,8 @@ test "logout without proof asks the user first" {
         let p = pair(op_config(), logout_metadata())?
         let done = login(p, serotype.rp.AuthStartOptions {}, 100)?
         let bare = serotype.rp.build_logout_url(p.client, p.meta, .None, .Some(BYE), .None)?
-        let .NeedsLogoutConfirmation(pending) = visited(p, bare, 1) else { fail serotype.rp.RpError.StateMismatch }
-        assert pending.client_id == .Some("c1") && pending.redirect_to == .Some(BYE) && SessionStore.find_session("session-alice")?.is_some()
+        let .NeedsLogoutConfirmation(pending) = visited(p, bare, 1) else { fail serotype.rp.Error.StateMismatch }
+        assert pending.client_id == .Some("c1") && pending.post_logout_redirect_uri == .Some(BYE) && SessionStore.find_session("session-alice")?.is_some()
         assert visited(p, "$ISSUER/logout", 2) is .NeedsLogoutConfirmation(_)
 
         // A hint about a session that is not the one of this browser proves nothing either.
@@ -104,7 +104,7 @@ test "front-channel logout: the clients' pages load in frames" {
         let p = pair(op_config(), metadata)?
         let id = id_token_of(login(p, serotype.rp.AuthStartOptions {}, 100)?)?
         let out = visited(p, serotype.rp.build_logout_url(p.client, p.meta, .Some(id.clone()), .Some(BYE), .None)?, 1)
-        let .LoggedOut { response, backchannel } = out else { fail serotype.rp.RpError.StateMismatch }
+        let .LoggedOut { response, backchannel } = out else { fail serotype.rp.Error.StateMismatch }
         let html = body_text(response)
         assert response.status == 200 && backchannel.is_empty() && html.contains("content=\"3;url=$BYE\"") && html.contains("<iframe")
         assert (response.header("Content-Security-Policy")? ?? "").contains("frame-src https://rp.example;") && response.is_no_store()

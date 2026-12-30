@@ -45,7 +45,7 @@ priv const JWS_PARAMS: [str; 11] = ["alg", "typ", "cty", "kid", "jku", "jwk", "x
 // Headers.
 
 /// The protected header's JSON, `alg` first and extensions last.
-pub fn JwsHeader.to_json(h: JwsHeader) -> str fails { JoseError } {
+pub fn JwsHeader.to_json(h: JwsHeader) -> str fails { Error } {
     let w = JsonWriter.new()
     w.str("alg", h.alg.name())
     w.opt_str("typ", h.typ)
@@ -67,13 +67,13 @@ pub fn JwsHeader.to_json(h: JwsHeader) -> str fails { JoseError } {
     w.finish()
 }
 
-priv fn jws_header(v: std.json.Value, crit: Vec<str>) -> JwsHeader fails { JoseError } {
+priv fn jws_header(v: std.json.Value, crit: Vec<str>) -> JwsHeader fails { Error } {
     try {
-        let .Some(alg) = member_str(v, "alg")? else { fail JoseError.InvalidHeader("alg") }
+        let .Some(alg) = member_str(v, "alg")? else { fail Error.InvalidHeader("alg") }
         let jwk: Option<Jwk> = match v.get_view("jwk") {
             .None => .None
             .Some(m) => {
-                if jwk_value_is_private(m) { fail JoseError.InvalidHeader("jwk") }
+                if jwk_value_is_private(m) { fail Error.InvalidHeader("jwk") }
                 .Some(Jwk.from_value(m)?)
             }
         }
@@ -90,7 +90,7 @@ priv fn jws_header(v: std.json.Value, crit: Vec<str>) -> JwsHeader fails { JoseE
 
 /// Reads the header of a token WITHOUT verifying anything. Use it only to choose keys or to route;
 /// `jws_verify_compact` must still pass before any of it, or the payload, is believed.
-pub fn jws_unverified_header(compact: str, max_len: u64) -> JwsHeader fails { JoseError } {
+pub fn jws_unverified_header(compact: str, max_len: u64) -> JwsHeader fails { Error } {
     let parts = split_compact(compact, 3, max_len)?
     let v = protected_header(parts[0])?
     let crit = try { member_strs(v, "crit")? ?? [] } catch { BadMember { .. } => fail .InvalidCrit("not an array of strings") }
@@ -101,7 +101,7 @@ pub fn jws_unverified_header(compact: str, max_len: u64) -> JwsHeader fails { Jo
 
 /// Signs `payload` and returns `header.payload.signature`. `alg: none` is refused here; see
 /// `jws_unsigned_compact`.
-pub fn jws_sign_compact(header: JwsHeader, payload: [u8], key: Jwk) -> str fails { JoseError } {
+pub fn jws_sign_compact(header: JwsHeader, payload: [u8], key: Jwk) -> str fails { Error } {
     let head = base64url_encode(std.bytes.of_str(header.to_json()?))
     let body = if header.b64 is .Some(false) { unencoded_payload(payload)? } else { base64url_encode(payload) }
     let sig = jws_signature(header, head, body, key)?
@@ -110,21 +110,23 @@ pub fn jws_sign_compact(header: JwsHeader, payload: [u8], key: Jwk) -> str fails
 
 /// Signs `payload` and leaves it out: `header..signature`. With `b64: false` the payload may hold any
 /// bytes at all.
-pub fn jws_sign_detached(header: JwsHeader, payload: [u8], key: Jwk) -> str fails { JoseError } {
+pub fn jws_sign_detached(header: JwsHeader, payload: [u8], key: Jwk) -> str fails { Error } {
     let head = base64url_encode(std.bytes.of_str(header.to_json()?))
     let sig = if header.b64 is .Some(false) { jws_signature(header, head, payload, key)? } else { jws_signature(header, head, base64url_encode(payload), key)? }
     "$head..$sig"
 }
 
 /// An unsecured JWS (RFC 7515 §A.5): the header says `none` and the signature is empty.
-pub fn jws_unsigned_compact(header: JwsHeader, payload: [u8]) -> str fails { JoseError } {
+pub fn jws_unsigned_compact(header: JwsHeader, payload: [u8]) -> str fails { Error } {
     if !(header.alg is .None) { fail .AlgNotAllowed(header.alg.name()) }
+    // The body below is always encoded, so the header must not say otherwise.
+    if header.b64 is .Some(false) { fail .UnencodedPayload }
     let head = base64url_encode(std.bytes.of_str(header.to_json()?))
     let body = base64url_encode(payload)
     "$head.$body."
 }
 
-priv fn jws_signature(header: JwsHeader, head: str, body: [u8], key: Jwk) -> str fails { JoseError } {
+priv fn jws_signature(header: JwsHeader, head: str, body: [u8], key: Jwk) -> str fails { Error } {
     if header.alg is .None { fail .UnsignedToken }
     if !key.fits_jws(header.alg) { fail .KeyMismatch(header.alg.name()) }
     if !key.is_private() { fail .PrivateKeyRequired }
@@ -142,7 +144,7 @@ priv fn signing_input(head: str, body: [u8]) -> Vec<u8> {
 
 /// RFC 7797 §5.2: an unencoded payload inside a compact token is limited to printable ASCII without
 /// a period.
-priv fn unencoded_payload(payload: [u8]) -> str fails { JoseError } {
+priv fn unencoded_payload(payload: [u8]) -> str fails { Error } {
     for c in payload {
         if c < 0x20 || c > 0x7e || c == '.' { fail .MalformedToken("payload cannot be left unencoded in compact form") }
     }
@@ -155,7 +157,7 @@ priv fn unencoded_payload(payload: [u8]) -> str fails { JoseError } {
 ///
 /// With a `Jwks`, a token `kid` must match a key exactly; without one every compatible key is tried.
 /// A single `Jwk` is used unless both it and the token have a `kid` and they differ.
-pub fn jws_verify_compact<K: KeySource>(compact: str, keys: K, policy: JwsPolicy) -> VerifiedJws fails { JoseError } {
+pub fn jws_verify_compact<K: KeySource>(compact: str, keys: K, policy: JwsPolicy) -> VerifiedJws fails { Error } {
     let parts = split_compact(compact, 3, policy.max_len)?
     let header = accepted_header(parts[0], policy)?
     let payload = if header.b64 is .Some(false) { std.bytes.of_str(unencoded_payload(std.bytes.of_str(parts[1]))?) } else { base64url_decode(parts[1])? }
@@ -164,7 +166,7 @@ pub fn jws_verify_compact<K: KeySource>(compact: str, keys: K, policy: JwsPolicy
 }
 
 /// Verifies a detached JWS, whose middle part is empty, over a payload received separately.
-pub fn jws_verify_detached<K: KeySource>(compact: str, payload: [u8], keys: K, policy: JwsPolicy) -> VerifiedJws fails { JoseError } {
+pub fn jws_verify_detached<K: KeySource>(compact: str, payload: [u8], keys: K, policy: JwsPolicy) -> VerifiedJws fails { Error } {
     let parts = split_compact(compact, 3, policy.max_len)?
     if !parts[1].is_empty() { fail .MalformedToken("payload is not detached") }
     let header = accepted_header(parts[0], policy)?
@@ -174,7 +176,7 @@ pub fn jws_verify_detached<K: KeySource>(compact: str, payload: [u8], keys: K, p
 }
 
 /// Everything the policy says about a header, before any key is touched.
-priv fn accepted_header(segment: str, policy: JwsPolicy) -> JwsHeader fails { JoseError } {
+priv fn accepted_header(segment: str, policy: JwsPolicy) -> JwsHeader fails { Error } {
     let v = protected_header(segment)?
     let crit = checked_crit(v, policy.understood_crit, policy.allow_unencoded_payload)?
     let header = jws_header(v, crit)?
@@ -195,7 +197,7 @@ priv fn accepted_header(segment: str, policy: JwsPolicy) -> JwsHeader fails { Jo
     header
 }
 
-priv fn check_signature<K: KeySource>(head: str, body: [u8], sig: str, header: JwsHeader, keys: K) -> Option<Jwk> fails { JoseError } {
+priv fn check_signature<K: KeySource>(head: str, body: [u8], sig: str, header: JwsHeader, keys: K) -> Option<Jwk> fails { Error } {
     let raw = base64url_decode(sig)?
     if header.alg is .None {
         if !raw.is_empty() { fail .BadSignature }

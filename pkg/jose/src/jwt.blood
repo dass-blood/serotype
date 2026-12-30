@@ -45,7 +45,7 @@ pub struct VerifiedJwt { pub header: JwsHeader, pub claims: JwtClaims, pub key: 
 pub struct NestedJwt { pub encryption: JweHeader, pub inner: VerifiedJwt }
 
 /// Reads a claims set: one strict JSON object whose registered claims have their registered types.
-pub fn JwtClaims.parse(payload: [u8]) -> JwtClaims fails { JoseError } {
+pub fn JwtClaims.parse(payload: [u8]) -> JwtClaims fails { Error } {
     let all = json_object(payload)?
     try {
         JwtClaims {
@@ -58,7 +58,7 @@ pub fn JwtClaims.parse(payload: [u8]) -> JwtClaims fails { JoseError } {
 }
 
 /// Signs a claims set given as JSON text. The text is checked first, so a malformed one is never signed.
-pub fn jwt_sign(header: JwsHeader, claims: str, key: Jwk) -> str fails { JoseError } {
+pub fn jwt_sign(header: JwsHeader, claims: str, key: Jwk) -> str fails { Error } {
     let _ = JwtClaims.parse(std.bytes.of_str(claims))?
     // RFC 7797 §7: JWTs must not use an unencoded payload.
     if header.b64 is .Some(false) { fail .UnencodedPayload }
@@ -66,7 +66,7 @@ pub fn jwt_sign(header: JwsHeader, claims: str, key: Jwk) -> str fails { JoseErr
 }
 
 /// Verifies a signed JWT and validates its claims.
-pub fn jwt_verify<K: KeySource>(token: str, keys: K, policy: JwtValidationPolicy) -> VerifiedJwt fails { JoseError } {
+pub fn jwt_verify<K: KeySource>(token: str, keys: K, policy: JwtValidationPolicy) -> VerifiedJwt fails { Error } {
     let jws = JwsPolicy {
         allowed_algs: policy.allowed_algs.clone(), required_typ: policy.required_typ.clone(),
         understood_crit: policy.understood_crit.clone(), allow_unsigned: policy.allow_unsigned, max_len: policy.max_len,
@@ -78,7 +78,7 @@ pub fn jwt_verify<K: KeySource>(token: str, keys: K, policy: JwtValidationPolicy
 }
 
 /// Applies the time, issuer, audience and subject rules to claims whose signature already verified.
-pub fn JwtClaims.validate(c: JwtClaims, policy: JwtValidationPolicy) fails { JoseError } {
+pub fn JwtClaims.validate(c: JwtClaims, policy: JwtValidationPolicy) fails { Error } {
     let now = policy.now_epoch
     let skew = policy.clock_skew_secs
     if skew < 0 { fail .InvalidClaim("clock_skew_secs") }
@@ -110,7 +110,7 @@ pub fn JwtClaims.validate(c: JwtClaims, policy: JwtValidationPolicy) fails { Jos
 }
 
 /// Encrypts a signed JWT, marking it `cty: "JWT"` as RFC 7519 §5.2 requires for nesting.
-pub fn jwt_encrypt(header: JweHeader, signed: str, recipient: Jwk, entropy: [u8]) -> str fails { JoseError } {
+pub fn jwt_encrypt(header: JweHeader, signed: str, recipient: Jwk, entropy: [u8]) -> str fails { Error } {
     let _ = split_compact(signed, 3, signed.len())?
     let h = header.clone()
     if h.cty is .Some(c) && !media_type_eq(c, "JWT") { fail .InvalidHeader("cty") }
@@ -120,12 +120,13 @@ pub fn jwt_encrypt(header: JweHeader, signed: str, recipient: Jwk, entropy: [u8]
 
 /// Decrypts a nested JWT, then verifies the JWT inside. Encryption to a public key proves nothing
 /// about the sender, so the inner signature is never optional here.
-pub fn jwt_decrypt_verify<D: KeySource, V: KeySource>(token: str, decryption: D, jwe: JwePolicy, verification: V, policy: JwtValidationPolicy) -> NestedJwt fails { JoseError } {
+pub fn jwt_decrypt_verify<D: KeySource, V: KeySource>(token: str, decryption: D, jwe: JwePolicy, verification: V, policy: JwtValidationPolicy) -> NestedJwt fails { Error } {
     let DecryptedJwe { header, plaintext } = jwe_decrypt_compact(token, decryption, jwe)?
     let nested = header.cty is .Some(c) && media_type_eq(c, "JWT")
     if !nested { fail .NotNested }
     let inner = try { std.text.from_utf8(plaintext)? } catch { _ => fail .MalformedToken("nested token is not text") }
-    let verified = jwt_verify(inner, verification, policy)?
-    if verified.header.alg is .None { fail .UnsignedToken }
+    let signed_only = policy.clone()
+    signed_only.allow_unsigned = false
+    let verified = jwt_verify(inner, verification, signed_only)?
     NestedJwt { encryption: header, inner: verified }
 }

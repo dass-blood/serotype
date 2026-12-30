@@ -59,7 +59,7 @@ assert opened.plaintext.to_str()? == "hello"
 | `Jwks.new(keys)`, `Jwks.parse(json)` | a key set |
 | `set.to_public_json()` | the document for a `jwks_uri`; private members never appear in it |
 
-RSA keys cannot be generated here. Make one with `openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048` and load it:
+RSA keys cannot be generated here. Make one with `openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048` and load it. Private key operations with it are [blinded](../../reference/security/#rsa):
 
 ```blood
 let key = serotype.jose.Jwk.from_pem(pem)?.with_thumbprint_kid()
@@ -72,6 +72,6 @@ let document = serotype.jose.Jwks.new([key]).to_public_json()?
 
 ## Errors
 
-`JoseError` says which check failed: `AlgNotAllowed`, `InvalidType`, `WeakKey`, `InvalidKey`, `MalformedJson`, `MalformedToken` and so on. The exception is `DecryptionFailed`, which never says why.
+`serotype.jose.Error` says which check failed: `AlgNotAllowed`, `InvalidType`, `WeakKey`, `InvalidKey`, `MalformedJson`, `MalformedToken` and so on. The exception is `DecryptionFailed`, which never says why.
 
 The supported algorithms are in the [specification tables](../../reference/specifications/#signatures).

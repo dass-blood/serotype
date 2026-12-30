@@ -8,7 +8,7 @@ priv fn open_config() -> Config {
 }
 
 /// The metadata of a provider that takes registrations.
-priv fn open_provider(config: Config) -> (Server, serotype.rp.Config, serotype.core.ProviderMetadata) fails { serotype.jose.JoseError, serotype.core.OidcError } {
+priv fn open_provider(config: Config) -> (Server, serotype.rp.Config, serotype.core.ProviderMetadata) fails { serotype.jose.Error, serotype.core.OidcError } {
     let server = op_server(config)?
     let meta = build_discovery_metadata(server);
     (server, serotype.rp.Config.new("unregistered", REDIRECT, map_key()), meta)
@@ -90,7 +90,7 @@ test "registration: documents it refers to are fetched by the caller and checked
         wanted.jwks_uri = .Some("https://one.example/jwks.json")
         wanted.token_endpoint_auth_method = .Some("private_key_jwt")
         let req = serotype.rp.build_registration_request(client, meta, wanted, .None)?
-        let .NeedsDocuments(urls) = server.handle(req, .None, NOW, seed(1)) else { fail serotype.rp.RpError.StateMismatch }
+        let .NeedsDocuments(urls) = server.handle(req, .None, NOW, seed(1)) else { fail serotype.rp.Error.StateMismatch }
         assert urls == ["https://one.example/jwks.json", "https://one.example/sector.json"]
         let keys = std.bytes.of_str(serotype.jose.Jwks.new([key.clone()]).to_public_jwks()?.to_public_json()?)
         let documents: Vec<FetchedDocument> = [FetchedDocument { url: urls[0].clone(), body: keys }, FetchedDocument { url: urls[1].clone(), body: std.bytes.of_str("[\"https://one.example/cb\"]") }]

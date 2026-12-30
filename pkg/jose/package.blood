@@ -5,7 +5,7 @@
 // the package checks inside this workspace but is refused wherever it is fetched from Git.
 Package {
     name: "serotype.jose"
-    version: "0.1.0"
+    version: "0.2.0"
     caps: [.Fs, .Random]
     deps: [
         Dep { name: "tls", source: .Blood, caps: [.Fs] }

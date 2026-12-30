@@ -2,7 +2,24 @@
 /// may lose its sessions when it stops.
 namespace serotype.op
 
+/// How many entries each table takes. A full table refuses new entries with a `StoreError` and never
+/// drops a live one: forgetting a used `jti` or a revoked grant would bring it back to life.
+pub struct MemoryLimits {
+    pub clients: u64 = 100_000
+    pub subjects: u64 = 1_000_000
+    pub sessions: u64 = 1_000_000
+    pub consents: u64 = 1_000_000
+    pub codes: u64 = 1_000_000
+    pub pushed: u64 = 100_000
+    pub access: u64 = 1_000_000
+    pub refresh: u64 = 1_000_000
+    pub pending: u64 = 100_000
+    pub dead_grants: u64 = 1_000_000
+    pub seen: u64 = 1_000_000
+}
+
 pub struct MemoryState {
+    priv limits: MemoryLimits
     priv clients: std.SecureMap<str, RegisteredClient>
     priv users: std.SecureMap<str, UserRecord>
     priv logins: std.SecureMap<str, str>
@@ -21,8 +38,11 @@ pub struct MemoryState {
 }
 
 /// `key` keys every table; draw it with `std.crypto.SipKey.random()`.
-pub fn MemoryState.new(key: std.crypto.SipKey) -> MemoryState {
+pub fn MemoryState.new(key: std.crypto.SipKey) -> MemoryState { MemoryState.with_limits(key, MemoryLimits {}) }
+
+pub fn MemoryState.with_limits(key: std.crypto.SipKey, limits: MemoryLimits) -> MemoryState {
     MemoryState {
+        limits: limits.clone(),
         clients: std.SecureMap.with_key<str, RegisteredClient>(key), users: std.SecureMap.with_key<str, UserRecord>(key),
         logins: std.SecureMap.with_key<str, str>(key), hint_tokens: std.SecureMap.with_key<str, str>(key), subjects: std.SecureMap.with_key<str, str>(key),
         sessions: std.SecureMap.with_key<str, Session>(key), consents: std.SecureMap.with_key<str, Consent>(key),
@@ -45,6 +65,18 @@ pub fn MemoryState.add_hint_token(mut s: MemoryState, token: str, sub: str) { s.
 /// The state in the form `Ports.Memory` takes. Keep it, and give each `provide` a `share()` of it.
 pub fn MemoryState.shared(move s: MemoryState) -> std.sync.Shared<std.sync.Mutex<MemoryState>> { std.sync.Shared.new_mutex(move s) }
 
+/// Adds or replaces an entry. False when that needs room the table does not have.
+priv fn put<V>(mut table: std.SecureMap<str, V>, limit: u64, key: str, move value: V) -> bool {
+    if table.len() >= limit && !table.contains(key) { return false }
+    table.insert(key.clone(), move value)
+    true
+}
+
+/// Reports a full table.
+priv fn stored(ok: bool, table: str) fails { StoreError } {
+    if !ok { fail StoreError { why: "the $table table is full" } }
+}
+
 priv fn consent_key(sub: str, client_id: str) -> str { "${sub.len()}:$sub:$client_id" }
 
 priv fn MemoryState.user_of(s: MemoryState, sub: Option<str>) -> Option<UserRecord> { if sub is .Some(id) { s.users.get_cloned(id) } else { .None } }
@@ -65,32 +97,41 @@ priv fn MemoryState.use_refresh(mut s: MemoryState, key: str) -> bool {
     true
 }
 
-/// Drops what the grant gave out. Used codes and refresh tokens stay to be recognized.
-priv fn MemoryState.revoke_grant(mut s: MemoryState, grant_id: str, until: i64) {
-    s.dead_grants.insert(grant_id.clone(), until)
+/// Drops what the grant gave out. Used codes and refresh tokens stay to be recognized. False when there
+/// is no room to remember the revocation; then they go too, so that nothing of the grant is left.
+priv fn MemoryState.revoke_grant(mut s: MemoryState, grant_id: str, until: i64) -> bool {
     s.access.retain { _, t => t.grant.grant_id != grant_id }
+    let before = s.dead_grants.get_cloned(grant_id) ?? until
+    if put(mut s.dead_grants, s.limits.dead_grants, grant_id, if before > until { before } else { until }) { return true }
+    s.codes.retain { _, c => c.grant.grant_id != grant_id }
+    s.refresh.retain { _, t => t.grant.grant_id != grant_id }
+    false
 }
 
-priv fn MemoryState.revoke_session(mut s: MemoryState, session_id: str, until: i64) {
+priv fn MemoryState.revoke_session(mut s: MemoryState, session_id: str, until: i64) -> bool {
     let ended: Vec<str> = []
     for c in s.codes.values_view() { note_ended(mut ended, c.grant, session_id) }
     for t in s.access.values_view() { note_ended(mut ended, t.grant, session_id) }
     for t in s.refresh.values_view() { note_ended(mut ended, t.grant, session_id) }
-    for id in ended { s.revoke_grant(id, until) }
+    let all = true
+    for id in ended {
+        if !s.revoke_grant(id, until) { all = false }
+    }
+    all
 }
 
 priv fn note_ended(mut ended: Vec<str>, grant: GrantContext, session_id: str) {
     if grant.session_id == .Some(session_id.clone()) && !grant.scopes.contains("offline_access") && !ended.contains(grant.grant_id) { ended.push(grant.grant_id.clone()) }
 }
 
-priv fn MemoryState.save_pending(mut s: MemoryState, key: str, request: PendingRecord) -> bool {
+/// None when the table is full.
+priv fn MemoryState.save_pending(mut s: MemoryState, key: str, request: PendingRecord) -> Option<bool> {
     if request.user_code.is_some() {
         for p in s.pending.values_view() {
-            if p.user_code == request.user_code { return false }
+            if p.user_code == request.user_code { return .Some(false) }
         }
     }
-    s.pending.insert(key.clone(), request.clone())
-    true
+    if put(mut s.pending, s.limits.pending, key, request.clone()) { .Some(true) } else { .None }
 }
 
 priv fn MemoryState.find_user_code(s: MemoryState, user_code: str, now: i64) -> Option<str> {
@@ -122,12 +163,13 @@ priv fn MemoryState.poll_pending(mut s: MemoryState, key: str, now: i64) -> Poll
     .Ready(p)
 }
 
-priv fn MemoryState.consume_jti(mut s: MemoryState, scope: str, jti: str, expires_at: i64, now: i64) -> bool {
+/// None when the table is full of `jti`s that are still good.
+priv fn MemoryState.consume_jti(mut s: MemoryState, scope: str, jti: str, expires_at: i64, now: i64) -> Option<bool> {
     // The length keeps one scope from spelling another's entries.
     let key = "${scope.len()}:$scope:$jti"
-    if s.seen.get_cloned(key) is .Some(until) && until > now { return false }
-    s.seen.insert(key, expires_at)
-    true
+    if s.seen.get_cloned(key) is .Some(until) && until > now { return .Some(false) }
+    if s.seen.len() >= s.limits.seen { s.seen.retain { _, until => until > now } }
+    if put(mut s.seen, s.limits.seen, key, expires_at) { .Some(true) } else { .None }
 }
 
 priv fn MemoryState.prune(mut s: MemoryState, now: i64) {
@@ -139,40 +181,36 @@ priv fn MemoryState.prune(mut s: MemoryState, now: i64) {
     s.pending.retain { _, p => after(p.progress.expires_at, 600) > now }
     s.dead_grants.retain { _, until => until > now }
     s.seen.retain { _, until => until > now }
-    s.sessions.retain { _, x => x.expires_at > now }
 }
 
 pub layer Ports.Memory(move state: std.sync.Shared<std.sync.Mutex<MemoryState>>): ClientStore, GrantStore, SessionStore, UserStore {
     fn find_client(client_id: str) -> Option<RegisteredClient> { std.sync.Shared.with_mutex(state) { mut s => s.clients.get_cloned(client_id) } }
-    fn save_client(client: RegisteredClient) { std.sync.Shared.with_mutex(state) { mut s => s.clients.insert(client.client_id.clone(), client.clone()) } }
-    fn remove_client(client_id: str) {
-        std.sync.Shared.with_mutex(state) { mut s =>
-            let _ = s.clients.remove(client_id)
-            s.consents.retain { _, c => c.client_id != client_id }
-        }
-    }
+    fn save_client(client: RegisteredClient) fails { StoreError } { stored(std.sync.Shared.with_mutex(state) { mut s => put(mut s.clients, s.limits.clients, client.client_id, client.clone()) }, "clients")? }
+    fn remove_client(client_id: str) { std.sync.Shared.with_mutex(state) { mut s => { let _ = s.clients.remove(client_id) } } }
 
-    fn save_code(key: str, code: CodeRecord) { std.sync.Shared.with_mutex(state) { mut s => s.codes.insert(key.clone(), code.clone()) } }
+    fn save_code(key: str, code: CodeRecord) fails { StoreError } { stored(std.sync.Shared.with_mutex(state) { mut s => put(mut s.codes, s.limits.codes, key, code.clone()) }, "codes")? }
     fn find_code(key: str) -> Option<CodeRecord> { std.sync.Shared.with_mutex(state) { mut s => s.codes.get_cloned(key) } }
     fn use_code(key: str) -> bool { std.sync.Shared.with_mutex(state) { mut s => s.use_code(key) } }
-    fn save_pushed(key: str, request: PushedRecord) { std.sync.Shared.with_mutex(state) { mut s => s.pushed.insert(key.clone(), request.clone()) } }
+    fn save_pushed(key: str, request: PushedRecord) fails { StoreError } { stored(std.sync.Shared.with_mutex(state) { mut s => put(mut s.pushed, s.limits.pushed, key, request.clone()) }, "pushed")? }
     fn find_pushed(key: str) -> Option<PushedRecord> { std.sync.Shared.with_mutex(state) { mut s => s.pushed.get_cloned(key) } }
     fn use_pushed(key: str) -> bool { std.sync.Shared.with_mutex(state) { mut s => s.pushed.remove(key).is_some() } }
-    fn save_access(key: str, token: AccessRecord) -> bool {
-        std.sync.Shared.with_mutex(state) { mut s =>
-            let alive = !s.dead_grants.contains(token.grant.grant_id)
-            if alive { s.access.insert(key.clone(), token.clone()) }
-            alive
+    fn save_access(key: str, token: AccessRecord) -> bool fails { StoreError } {
+        let (alive, saved) = std.sync.Shared.with_mutex(state) { mut s =>
+            let alive = !s.dead_grants.contains(token.grant.grant_id);
+            (alive, !alive || put(mut s.access, s.limits.access, key, token.clone()))
         }
+        stored(saved, "access")?
+        alive
     }
     fn find_access(key: str) -> Option<AccessRecord> { std.sync.Shared.with_mutex(state) { mut s => s.access.get_cloned(key) } }
     fn revoke_access(key: str) { std.sync.Shared.with_mutex(state) { mut s => { let _ = s.access.remove(key) } } }
-    fn save_refresh(key: str, token: RefreshRecord) -> bool {
-        std.sync.Shared.with_mutex(state) { mut s =>
-            let alive = !s.dead_grants.contains(token.grant.grant_id)
-            if alive { s.refresh.insert(key.clone(), token.clone()) }
-            alive
+    fn save_refresh(key: str, token: RefreshRecord) -> bool fails { StoreError } {
+        let (alive, saved) = std.sync.Shared.with_mutex(state) { mut s =>
+            let alive = !s.dead_grants.contains(token.grant.grant_id);
+            (alive, !alive || put(mut s.refresh, s.limits.refresh, key, token.clone()))
         }
+        stored(saved, "refresh")?
+        alive
     }
     fn find_refresh(key: str) -> Option<RefreshRecord> {
         std.sync.Shared.with_mutex(state) { mut s =>
@@ -181,18 +219,26 @@ pub layer Ports.Memory(move state: std.sync.Shared<std.sync.Mutex<MemoryState>>)
         }
     }
     fn use_refresh(key: str) -> bool { std.sync.Shared.with_mutex(state) { mut s => s.use_refresh(key) } }
-    fn revoke_grant(grant_id: str, until: i64) { std.sync.Shared.with_mutex(state) { mut s => s.revoke_grant(grant_id, until) } }
-    fn revoke_session(session_id: str, until: i64) { std.sync.Shared.with_mutex(state) { mut s => s.revoke_session(session_id, until) } }
-    fn save_pending(key: str, request: PendingRecord) -> bool { std.sync.Shared.with_mutex(state) { mut s => s.save_pending(key, request) } }
+    fn revoke_grant(grant_id: str, until: i64) fails { StoreError } { stored(std.sync.Shared.with_mutex(state) { mut s => s.revoke_grant(grant_id, until) }, "dead_grants")? }
+    fn revoke_session(session_id: str, until: i64) fails { StoreError } { stored(std.sync.Shared.with_mutex(state) { mut s => s.revoke_session(session_id, until) }, "dead_grants")? }
+    fn save_pending(key: str, request: PendingRecord) -> bool fails { StoreError } {
+        let answer = std.sync.Shared.with_mutex(state) { mut s => s.save_pending(key, request) }
+        stored(answer.is_some(), "pending")?
+        answer ?? false
+    }
     fn find_pending(key: str) -> Option<PendingRecord> { std.sync.Shared.with_mutex(state) { mut s => s.pending.get_cloned(key) } }
     fn find_user_code(user_code: str, now: i64) -> Option<str> { std.sync.Shared.with_mutex(state) { mut s => s.find_user_code(user_code, now) } }
     fn decide_pending(key: str, approval: Option<Authentication>, now: i64) -> bool { std.sync.Shared.with_mutex(state) { mut s => s.decide_pending(key, approval, now) } }
     fn poll_pending(key: str, now: i64) -> PollAnswer { std.sync.Shared.with_mutex(state) { mut s => s.poll_pending(key, now) } }
     fn remove_pending(key: str) { std.sync.Shared.with_mutex(state) { mut s => { let _ = s.pending.remove(key) } } }
-    fn consume_jti(scope: str, jti: str, expires_at: i64, now: i64) -> bool { std.sync.Shared.with_mutex(state) { mut s => s.consume_jti(scope, jti, expires_at, now) } }
+    fn consume_jti(scope: str, jti: str, expires_at: i64, now: i64) -> bool fails { StoreError } {
+        let answer = std.sync.Shared.with_mutex(state) { mut s => s.consume_jti(scope, jti, expires_at, now) }
+        stored(answer.is_some(), "seen")?
+        answer ?? false
+    }
     fn prune(now: i64) { std.sync.Shared.with_mutex(state) { mut s => s.prune(now) } }
 
-    fn save_session(session: Session) { std.sync.Shared.with_mutex(state) { mut s => s.sessions.insert(session.session_id.clone(), session.clone()) } }
+    fn save_session(session: Session) fails { StoreError } { stored(std.sync.Shared.with_mutex(state) { mut s => put(mut s.sessions, s.limits.sessions, session.session_id, session.clone()) }, "sessions")? }
     fn find_session(session_id: str) -> Option<Session> { std.sync.Shared.with_mutex(state) { mut s => s.sessions.get_cloned(session_id) } }
     fn join_session(session_id: str, client_id: str) -> bool {
         std.sync.Shared.with_mutex(state) { mut s =>
@@ -207,14 +253,27 @@ pub layer Ports.Memory(move state: std.sync.Shared<std.sync.Mutex<MemoryState>>)
             }
         }
     }
+    fn update_session_auth(session_id: str, auth_time: i64, acr: Option<str>, amr: Vec<str>, expires_at: i64) -> bool {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            match s.sessions.get_cloned(session_id) {
+                .None => false
+                .Some(found) => {
+                    s.sessions.insert(session_id.clone(), Session { auth_time, acr: acr.clone(), amr: amr.clone(), expires_at, ..found.clone() })
+                    true
+                }
+            }
+        }
+    }
     fn end_session(session_id: str) -> Option<Session> { std.sync.Shared.with_mutex(state) { mut s => s.sessions.remove(session_id) } }
     fn find_consent(sub: str, client_id: str) -> Option<Consent> { std.sync.Shared.with_mutex(state) { mut s => s.consents.get_cloned(consent_key(sub, client_id)) } }
-    fn save_consent(consent: Consent) { std.sync.Shared.with_mutex(state) { mut s => s.consents.insert(consent_key(consent.sub, consent.client_id), consent.clone()) } }
+    fn save_consent(consent: Consent) fails { StoreError } { stored(std.sync.Shared.with_mutex(state) { mut s => put(mut s.consents, s.limits.consents, consent_key(consent.sub, consent.client_id), consent.clone()) }, "consents")? }
     fn revoke_consent(sub: str, client_id: str) { std.sync.Shared.with_mutex(state) { mut s => { let _ = s.consents.remove(consent_key(sub, client_id)) } } }
+    fn prune_sessions(now: i64) { std.sync.Shared.with_mutex(state) { mut s => s.sessions.retain { _, x => x.expires_at > now } } }
+    fn revoke_client_consents(client_id: str) { std.sync.Shared.with_mutex(state) { mut s => s.consents.retain { _, c => c.client_id != client_id } } }
 
     fn find_user(sub: str) -> Option<UserRecord> { std.sync.Shared.with_mutex(state) { mut s => s.users.get_cloned(sub) } }
     fn find_login(login: str) -> Option<UserRecord> { std.sync.Shared.with_mutex(state) { mut s => s.user_of(s.logins.get_cloned(login)) } }
     fn find_hint_token(token: str, now: i64) -> Option<UserRecord> { std.sync.Shared.with_mutex(state) { mut s => s.user_of(s.hint_tokens.get_cloned(handle_key(token))) } }
-    fn save_subject(subject: str, sub: str) { std.sync.Shared.with_mutex(state) { mut s => s.subjects.insert(subject.clone(), sub.clone()) } }
+    fn save_subject(subject: str, sub: str) fails { StoreError } { stored(std.sync.Shared.with_mutex(state) { mut s => put(mut s.subjects, s.limits.subjects, subject, sub.clone()) }, "subjects")? }
     fn find_subject(subject: str) -> Option<str> { std.sync.Shared.with_mutex(state) { mut s => s.subjects.get_cloned(subject) } }
 }

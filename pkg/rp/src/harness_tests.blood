@@ -16,12 +16,12 @@ priv fn seed(n: u64) -> Vec<u8> {
     out
 }
 
-priv fn ec_key(n: u64) -> serotype.jose.Jwk fails { serotype.jose.JoseError } { serotype.jose.Jwk.generate(.P256, seed(n))?.with_thumbprint_kid() }
+priv fn ec_key(n: u64) -> serotype.jose.Jwk fails { serotype.jose.Error } { serotype.jose.Jwk.generate(.P256, seed(n))?.with_thumbprint_kid() }
 
 /// What the provider signs with, and what the client knows of it.
-priv fn op_key() -> serotype.jose.Jwk fails { serotype.jose.JoseError } { ec_key(1)? }
+priv fn op_key() -> serotype.jose.Jwk fails { serotype.jose.Error } { ec_key(1)? }
 
-priv fn op_jwks() -> serotype.jose.Jwks fails { serotype.jose.JoseError } { serotype.jose.Jwks.new([op_key()?]).to_public_jwks()? }
+priv fn op_jwks() -> serotype.jose.Jwks fails { serotype.jose.Error } { serotype.jose.Jwks.new([op_key()?]).to_public_jwks()? }
 
 priv fn provider() -> serotype.core.ProviderMetadata {
     let m = serotype.core.ProviderMetadata.new(ISSUER)
@@ -64,16 +64,16 @@ priv fn claims_with(changes: Vec<(str, str)>) -> str {
 }
 
 /// Signed as the provider would, however odd the claims are.
-priv fn signed(claims: str) -> str fails { serotype.jose.JoseError } { serotype.jose.jws_sign_compact(serotype.jose.JwsHeader { alg: .ES256, kid: op_key()?.kid.clone() }, std.bytes.of_str(claims), op_key()?)? }
+priv fn signed(claims: str) -> str fails { serotype.jose.Error } { serotype.jose.jws_sign_compact(serotype.jose.JwsHeader { alg: .ES256, kid: op_key()?.kid.clone() }, std.bytes.of_str(claims), op_key()?)? }
 
-priv fn id_token(changes: Vec<(str, str)>) -> str fails { serotype.jose.JoseError } { signed(claims_with(changes))? }
+priv fn id_token(changes: Vec<(str, str)>) -> str fails { serotype.jose.Error } { signed(claims_with(changes))? }
 
 priv fn quoted(text: str) -> str { "\"$text\"" }
 
 priv fn hash_of(value: str) -> str fails { serotype.core.OidcError } { quoted(serotype.core.compute_oidc_hash(value, .ES256)?) }
 
 /// A started authentication and its transaction.
-priv fn started_tx(options: AuthStartOptions) -> AuthTransaction fails { RpError } { build_authorization_request(client(), provider(), options, NOW, seed(50))?.1 }
+priv fn started_tx(options: AuthStartOptions) -> AuthTransaction fails { Error } { build_authorization_request(client(), provider(), options, NOW, seed(50))?.1 }
 
 /// A token response with this ID Token, or with none.
 priv fn tokens_with(token: str) -> serotype.core.HttpResponse {
@@ -88,7 +88,7 @@ priv fn tokens_with(token: str) -> serotype.core.HttpResponse {
 priv fn json(status: u16, body: str) -> serotype.core.HttpResponse { serotype.core.HttpResponse.json(status, body) }
 
 /// The failure of a verification that must not succeed, as text.
-priv fn why<T>(r: Result<T, RpError>) -> str {
+priv fn why<T>(r: Result<T, Error>) -> str {
     match r {
         .Ok(_) => "accepted"
         .Err(e) => e.message()

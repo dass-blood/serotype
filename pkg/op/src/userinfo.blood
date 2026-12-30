@@ -5,20 +5,26 @@ namespace serotype.op
 priv struct Presented { token: str, dpop: bool }
 
 /// GET or POST, with the token in the `Authorization` header or, as a bearer token, in a form body
-/// (RFC 6750 §2). A token in the URL is not looked for.
+/// (RFC 6750 §2). A token in the URL is not looked for. A form that does not parse is refused even when
+/// the header has a token: it may hide a second one.
 priv fn presented_token(req: serotype.core.HttpRequest) -> Option<Presented> fails { serotype.core.OAuthError } {
     let found: Option<Presented> = .None
     let value = (req.header("Authorization") catch { e => fail e.to_oauth(.InvalidRequest) }) ?? ""
     let space = value.find(" ") ?? value.len()
     let dpop = std.text.eq_ignore_ascii_case(value[..space], "DPoP")
     if dpop || std.text.eq_ignore_ascii_case(value[..space], "Bearer") { found = .Some(Presented { token: value[space..].trim().clone(), dpop }) }
-    if req.method is .Post && !req.body.is_empty() {
-        if (try { req.form()? }) is .Ok(form) && form.get("access_token") is .Some(token) {
+    if req.method is .Post && !req.body.is_empty() && has_form_type(req)? {
+        if req.form()?.get("access_token") is .Some(token) {
             if found.is_some() { fail bad_request("more than one access token") }
             found = .Some(Presented { token: token.clone(), dpop: false })
         }
     }
     found
+}
+
+priv fn has_form_type(req: serotype.core.HttpRequest) -> bool fails { serotype.core.OAuthError } {
+    let kind = (req.header("Content-Type") catch { e => fail e.to_oauth(.InvalidRequest) }) ?? ""
+    std.text.eq_ignore_ascii_case(kind[..kind.find(";") ?? kind.len()].trim(), "application/x-www-form-urlencoded")
 }
 
 /// The live token of a request to a protected resource, after its proof or certificate was checked.

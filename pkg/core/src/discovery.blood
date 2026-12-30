@@ -49,6 +49,10 @@ pub struct ProviderMetadata {
     pub introspection_endpoint: Option<str> = .None
     pub introspection_endpoint_auth_methods_supported: Vec<str> = []
     pub introspection_endpoint_auth_signing_alg_values_supported: Vec<str> = []
+    // Signed introspection (RFC 9701 §7).
+    pub introspection_signing_alg_values_supported: Vec<str> = []
+    pub introspection_encryption_alg_values_supported: Vec<str> = []
+    pub introspection_encryption_enc_values_supported: Vec<str> = []
     pub code_challenge_methods_supported: Vec<str> = []
     pub signed_metadata: Option<str> = .None
     pub authorization_response_iss_parameter_supported: Option<bool> = .None
@@ -84,7 +88,7 @@ pub struct ProviderMetadata {
     pub extra: Vec<serotype.jose.ExtraParam> = []
 }
 
-priv const METADATA_MEMBERS: [str; 66] = [
+priv const METADATA_MEMBERS: [str; 69] = [
     "issuer", "authorization_endpoint", "token_endpoint",
     "userinfo_endpoint", "jwks_uri", "registration_endpoint",
     "scopes_supported", "response_types_supported", "response_modes_supported",
@@ -107,6 +111,7 @@ priv const METADATA_MEMBERS: [str; 66] = [
     "end_session_endpoint", "frontchannel_logout_supported", "frontchannel_logout_session_supported",
     "backchannel_logout_supported", "backchannel_logout_session_supported", "tls_client_certificate_bound_access_tokens",
     "mtls_endpoint_aliases", "prompt_values_supported", "authorization_details_types_supported",
+    "introspection_signing_alg_values_supported", "introspection_encryption_alg_values_supported", "introspection_encryption_enc_values_supported",
 ]
 
 // Issuer identifiers.
@@ -212,6 +217,9 @@ pub fn ProviderMetadata.to_json(m: ProviderMetadata) -> str {
     write_aliases(mut w, m.mtls_endpoint_aliases)
     w.some_strs("prompt_values_supported", m.prompt_values_supported)
     w.some_strs("authorization_details_types_supported", m.authorization_details_types_supported)
+    w.some_strs("introspection_signing_alg_values_supported", m.introspection_signing_alg_values_supported)
+    w.some_strs("introspection_encryption_alg_values_supported", m.introspection_encryption_alg_values_supported)
+    w.some_strs("introspection_encryption_enc_values_supported", m.introspection_encryption_enc_values_supported)
     for x in m.extra {
         if !is_metadata_member(x.name) { w.value(x.name, x.value) }
     }
@@ -264,6 +272,9 @@ pub fn ProviderMetadata.parse(json: [u8]) -> ProviderMetadata fails { OidcError 
     m.introspection_endpoint = str_field(v, "introspection_endpoint")?
     m.introspection_endpoint_auth_methods_supported = list_field(v, "introspection_endpoint_auth_methods_supported")?
     m.introspection_endpoint_auth_signing_alg_values_supported = list_field(v, "introspection_endpoint_auth_signing_alg_values_supported")?
+    m.introspection_signing_alg_values_supported = list_field(v, "introspection_signing_alg_values_supported")?
+    m.introspection_encryption_alg_values_supported = list_field(v, "introspection_encryption_alg_values_supported")?
+    m.introspection_encryption_enc_values_supported = list_field(v, "introspection_encryption_enc_values_supported")?
     m.code_challenge_methods_supported = list_field(v, "code_challenge_methods_supported")?
     m.signed_metadata = str_field(v, "signed_metadata")?
     m.authorization_response_iss_parameter_supported = bool_field(v, "authorization_response_iss_parameter_supported")?
@@ -322,8 +333,14 @@ pub fn ProviderMetadata.validate(m: ProviderMetadata, allow_insecure_loopback: b
             if (try { ResponseType.parse(t)? }) is .Ok(rt) && rt.has_code() { fail .Missing("token_endpoint") }
         }
     }
-    // OpenID Connect Discovery §3: `none` is not a way to authenticate a client with a JWT.
+    // OpenID Connect Discovery §3, RFC 8414 §2: `none` is not a way to authenticate a client with a JWT.
     if m.token_endpoint_auth_signing_alg_values_supported.contains("none") { fail .Invalid("token_endpoint_auth_signing_alg_values_supported") }
+    if m.revocation_endpoint_auth_signing_alg_values_supported.contains("none") { fail .Invalid("revocation_endpoint_auth_signing_alg_values_supported") }
+    if m.introspection_endpoint_auth_signing_alg_values_supported.contains("none") { fail .Invalid("introspection_endpoint_auth_signing_alg_values_supported") }
+    // These end up as links in front of a person.
+    check_page(m.service_documentation, "service_documentation")?
+    check_page(m.op_policy_uri, "op_policy_uri")?
+    check_page(m.op_tos_uri, "op_tos_uri")?
     check_endpoint(m.authorization_endpoint, "authorization_endpoint", allow_insecure_loopback)?
     check_endpoint(m.token_endpoint, "token_endpoint", allow_insecure_loopback)?
     check_endpoint(m.userinfo_endpoint, "userinfo_endpoint", allow_insecure_loopback)?
@@ -343,6 +360,14 @@ priv fn check_endpoint(url: Option<str>, name: str, allow_insecure_loopback: boo
     if url is .Some(text) {
         let u = secure_url(text, name, allow_insecure_loopback)?
         if u.fragment.is_some() { fail .BadUrl(name.clone()) }
+    }
+}
+
+/// A web page: `http` or `https`, so a link to it can never be a script.
+priv fn check_page(url: Option<str>, name: str) fails { OidcError } {
+    if url is .Some(text) {
+        let u = strict_url(text, name)?
+        if !(u.scheme == "https" || u.scheme == "http") { fail .BadUrl(name.clone()) }
     }
 }
 
@@ -423,7 +448,7 @@ pub struct WebFingerTarget { pub resource: str, pub host: str }
 /// fragment is dropped.
 pub fn WebFingerTarget.parse(input: str) -> WebFingerTarget fails { OidcError } {
     let text = input.trim()
-    if text.is_empty() || text.starts_with("xri:") || "=@+$$!(".contains(text[..1]) { fail .Unsupported("identifier") }
+    if text.is_empty() || text.starts_with("xri:") || std.bytes.find_byte_opt("=@+$$!(", text.byte(0)).is_some() { fail .Unsupported("identifier") }
     let resource = if text.starts_with("acct:") || text.starts_with("https://") || text.starts_with("http://") {
         text.clone()
     } else if text.contains("://") {

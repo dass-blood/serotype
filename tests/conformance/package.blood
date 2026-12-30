@@ -4,7 +4,7 @@
 // whose pages are built and read as values.
 Package {
     name: "serotype.conformance"
-    version: "0.1.0"
+    version: "0.2.0"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     test_deps: [
         Dep { name: "serotype.jose", caps: [.Fs, .Random] }

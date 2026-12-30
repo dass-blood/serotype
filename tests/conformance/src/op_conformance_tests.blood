@@ -64,7 +64,7 @@ test "Basic OP: code flow with PKCE, checked claim by claim" {
 }
 
 /// A login with the client configured as `method` says, and its secret or key.
-priv fn login_with(method: str, client_id: str, secret: str, n: u64) -> Login needs { serotype.op.Ports } fails { serotype.op.StoreError, serotype.jose.JoseError, serotype.core.OidcError, serotype.core.OAuthError, serotype.rp.RpError } {
+priv fn login_with(method: str, client_id: str, secret: str, n: u64) -> Login needs { serotype.op.Ports } fails { serotype.op.StoreError, serotype.jose.Error, serotype.core.OidcError, serotype.core.OAuthError, serotype.rp.Error } {
     let key = ec_key(30)?
     let metadata = with_client_keys(client_metadata(), [key.clone()])?
     metadata.token_endpoint_auth_method = .Some(method.clone())
@@ -335,8 +335,9 @@ test "Hybrid OP: every combination, its hashes, and one subject on both channels
                 for same in ["iss", "sub", "aud", "auth_time", "sid"] { assert text(id, same) == text(front, same) }
             }
             if with_token { assert back.get("access_token") != .Some(text(got, "access_token")) && userinfo(p, back.get("access_token") ?? "", n + 6)?.status == 200 }
-            // oidcc-ensure-request-without-nonce-fails, for everything but the code flow
-            assert redirected_error(asked(p.server, changed(asking, "nonce", ""), n + 7))? == "invalid_request"
+            // oidcc-ensure-request-without-nonce-fails, where an ID Token comes back in front: `code token`
+            // may leave it out (OpenID Connect Core §3.3.2.1).
+            assert redirected_error(asked(p.server, changed(asking, "nonce", ""), n + 7))? == (if with_id { "invalid_request" } else { "no error" })
         }
     }
 }
@@ -384,7 +385,7 @@ test "Form Post OP: hostile values stay values" {
 
 // Dynamic OP.
 
-priv fn open_server() -> serotype.op.Server fails { serotype.jose.JoseError, serotype.core.OidcError } {
+priv fn open_server() -> serotype.op.Server fails { serotype.jose.Error, serotype.core.OidcError } {
     let config = op_config()
     config.allow_dynamic_registration = true
     op_server(config)?
@@ -577,8 +578,7 @@ test "Logout OP: the back-channel Logout Token" {
 }
 
 test "Session OP: session_state depends on the client, its origin, the browser state and the salt" {
-    // Session Management §3.2. The value is computed for an application that serves
-    // `check_session_iframe`; the provider itself announces none.
+    // Session Management §3.2
     let b = serotype.core.SessionBinding { client_id: "c1", origin: "https://rp.example", op_browser_state: "opbs-1" }
     let state = serotype.core.session_state(b, "salt-1")
     let digest = std.crypto.sha256("c1 https://rp.example opbs-1 salt-1")

@@ -1,0 +1,119 @@
+namespace serotype.core
+
+priv const RS: str = "https://rs.example"
+
+priv fn introspection_policy() -> IntrospectionPolicy { IntrospectionPolicy { issuer: OP, audience: RS, allowed_algs: [.ES256], now_epoch: NOW } }
+
+test "signed introspection: round trip, shape and encryption" {
+    let key = ec_key(1)?
+    let answer = IntrospectionResponse { active: true, scope: .Some("read"), client_id: .Some("c1"), sub: .Some("u"), exp: .Some(NOW + 60) }
+    let token = SignedIntrospection { issuer: OP, audience: RS, response: answer.clone(), issued_at: NOW }.sign(.ES256, key)?
+    let parts = token.split(".")
+    let claims = serotype.jose.base64url_decode(parts[1])?.to_str()?
+    assert claims == "{\"iss\":\"$OP\",\"aud\":\"$RS\",\"iat\":$NOW,\"token_introspection\":${answer.to_json()}}"
+    assert serotype.jose.jws_unverified_header(token, serotype.jose.DEFAULT_MAX_TOKEN)?.typ == .Some("token-introspection+jwt")
+    assert verify_signed_introspection(token, key, introspection_policy(), .None)?.to_json() == answer.to_json()
+    let rs_key = ec_key(2)?
+    let jwe = serotype.jose.jwe_encrypt_compact(serotype.jose.JweHeader { alg: .EcdhEs, enc: .A256GCM, cty: .Some("JWT") }, std.bytes.of_str(token), rs_key.to_public()?, Vec.filled<u8>(128, 7))?
+    let d = Decryption { keys: serotype.jose.Jwks.of(rs_key), policy: serotype.jose.JwePolicy { allowed_algs: [.EcdhEs], allowed_encs: [.A256GCM] }, require_encryption: true }
+    assert verify_signed_introspection(jwe, key, introspection_policy(), .Some(d.clone()))?.active
+    assert (try { verify_signed_introspection(token, key, introspection_policy(), .Some(d))? }) is .Err(.Jose(.NotEncrypted))
+    // It is not an access token, and an access token is not it.
+    assert (try { verify_jwt_access_token(token, key, access_policy())? }) is .Err(OAuthError { code: .InvalidToken, .. })
+    let at = access_token().sign(.ES256, key)?
+    assert (try { verify_signed_introspection(at, key, introspection_policy(), .None)? }) is .Err(.Jose(_))
+}
+
+test "signed introspection: every bad claim" {
+    let key = ec_key(1)?
+    let answer = "\"token_introspection\":{\"active\":true}"
+    for (claims, typ) in [
+        ("{\"iss\":\"$OP\",\"aud\":\"$RS\",\"iat\":$NOW,$answer}", "JWT"),
+        ("{\"iss\":\"https://evil.example\",\"aud\":\"$RS\",\"iat\":$NOW,$answer}", INTROSPECTION_TYP),
+        ("{\"iss\":\"$OP\",\"aud\":\"https://other.example\",\"iat\":$NOW,$answer}", INTROSPECTION_TYP),
+        ("{\"iss\":\"$OP\",\"iat\":$NOW,$answer}", INTROSPECTION_TYP),
+        ("{\"iss\":\"$OP\",\"aud\":\"$RS\",$answer}", INTROSPECTION_TYP),
+        ("{\"iss\":\"$OP\",\"aud\":\"$RS\",\"iat\":${NOW - 361},$answer}", INTROSPECTION_TYP),
+        ("{\"iss\":\"$OP\",\"aud\":\"$RS\",\"iat\":${NOW + 61},$answer}", INTROSPECTION_TYP),
+        ("{\"iss\":\"$OP\",\"aud\":\"$RS\",\"iat\":$NOW,\"active\":true}", INTROSPECTION_TYP),
+        ("{\"iss\":\"$OP\",\"aud\":\"$RS\",\"iat\":$NOW,\"token_introspection\":\"active\"}", INTROSPECTION_TYP),
+        ("{\"iss\":\"$OP\",\"aud\":\"$RS\",\"iat\":$NOW,\"token_introspection\":{\"active\":\"true\"}}", INTROSPECTION_TYP),
+    ] {
+        let token = forged(claims, typ, key)?
+        assert (try { verify_signed_introspection(token, key, introspection_policy(), .None)? }) is .Err(_)
+    }
+    let good = forged("{\"iss\":\"$OP\",\"aud\":\"$RS\",\"iat\":$NOW,$answer}", INTROSPECTION_TYP, key)?
+    assert verify_signed_introspection(good, key, introspection_policy(), .None)?.active
+    let wrong_key = ec_key(2)?
+    assert (try { verify_signed_introspection(good, wrong_key, introspection_policy(), .None)? }) is .Err(.Jose(_))
+}
+
+priv fn access_policy() -> AccessTokenPolicy { AccessTokenPolicy { issuer: OP, audience: RS, allowed_algs: [.ES256], now_epoch: NOW } }
+
+priv fn access_token() -> JwtAccessToken {
+    JwtAccessToken { issuer: OP, subject: "u", audience: [RS], client_id: "c1", scope: .Some("read write"), jti: "t1", issued_at: NOW, expires_at: NOW + 300 }
+}
+
+test "JWT access token: RFC 9068 §2.2 claims round-trip" {
+    let key = ec_key(1)?
+    let t = access_token()
+    t.audience.push("https://two.example")
+    t.jkt = .Some("thumb")
+    t.auth_time = .Some(NOW - 5)
+    t.acr = .Some("high")
+    t.amr = ["pwd"]
+    t.extra = [serotype.jose.ExtraParam { name: "tenant", value: .Bool(true) }]
+    let token = t.sign(.ES256, key)?
+    assert serotype.jose.jws_unverified_header(token, serotype.jose.DEFAULT_MAX_TOKEN)?.typ == .Some("at+jwt")
+    let back = verify_jwt_access_token(token, key, access_policy())?
+    assert back.subject == "u" && back.audience == [RS, "https://two.example"] && back.client_id == "c1" && back.scope == .Some("read write") && back.jti == "t1" && back.issued_at == NOW && back.expires_at == NOW + 300
+    assert back.jkt == .Some("thumb") && back.auth_time == .Some(NOW - 5) && back.acr == .Some("high") && back.amr == ["pwd"] && back.extra.len() == 1
+    t.extra = [serotype.jose.ExtraParam { name: "cnf", value: .Bool(true) }]
+    assert (try { t.sign(.ES256, key)? }) is .Err(.Invalid(_))
+}
+
+test "JWT access token: every bad claim is invalid_token" {
+    let key = ec_key(1)?
+    let full = "\"iss\":\"$OP\",\"sub\":\"u\",\"aud\":\"$RS\",\"client_id\":\"c1\",\"jti\":\"t\",\"iat\":$NOW,\"exp\":${NOW + 60}"
+    let _ = verify_jwt_access_token(forged("{$full}", "application/at+jwt", key)?, key, access_policy())?
+    for (claims, typ) in [
+        ("{$full}", "JWT"),
+        ("{$full}", LOGOUT_TOKEN_TYP),
+        ("{${full.replace("\"$OP\"", "\"https://evil.example\"")}}", ACCESS_TOKEN_TYP),
+        ("{${full.replace("\"$RS\"", "\"https://other.example\"")}}", ACCESS_TOKEN_TYP),
+        ("{${full.replace("\"exp\":${NOW + 60}", "\"exp\":${NOW - 61}")}}", ACCESS_TOKEN_TYP),
+        ("{${full.replace("\"exp\"", "\"x\"")}}", ACCESS_TOKEN_TYP),
+        ("{${full.replace("\"iat\"", "\"x\"")}}", ACCESS_TOKEN_TYP),
+        ("{${full.replace("\"jti\"", "\"x\"")}}", ACCESS_TOKEN_TYP),
+        ("{${full.replace("\"sub\"", "\"x\"")}}", ACCESS_TOKEN_TYP),
+        ("{${full.replace("\"client_id\"", "\"x\"")}}", ACCESS_TOKEN_TYP),
+        ("{${full.replace("\"sub\":\"u\"", "\"sub\":\"\"")}}", ACCESS_TOKEN_TYP),
+        ("{$full,\"cnf\":{\"kid\":\"k\"}}", ACCESS_TOKEN_TYP),
+        ("{$full,\"cnf\":{}}", ACCESS_TOKEN_TYP),
+        ("{$full,\"cnf\":\"jkt\"}", ACCESS_TOKEN_TYP),
+        ("{$full,\"cnf\":{\"jkt\":7}}", ACCESS_TOKEN_TYP),
+    ] {
+        let token = forged(claims, typ, key)?
+        assert (try { verify_jwt_access_token(token, key, access_policy())? }) is .Err(OAuthError { code: .InvalidToken, .. })
+    }
+}
+
+test "JWT access token: the sender must hold the key" {
+    let cert: Vec<u8> = [1, 2, 3]
+    let plain = access_token()
+    plain.check_sender(.None, .None)?
+    plain.check_sender(.None, .Some(cert.clone()))?
+    assert (try { plain.check_sender(.Some("thumb"), .None)? }) is .Err(_)
+    let dpop = access_token()
+    dpop.jkt = .Some("thumb")
+    dpop.check_sender(.Some("thumb"), .None)?
+    for wrong in [Option<str>.None, .Some("other"), .Some("")] { assert (try { dpop.check_sender(wrong, .None)? }) is .Err(OAuthError { code: .InvalidToken, .. }) }
+    let mtls = access_token()
+    mtls.x5t_s256 = .Some(cert_thumbprint(cert))
+    mtls.check_sender(.None, .Some(cert.clone()))?
+    for wrong in [Option<Vec<u8>>.None, .Some([9])] { assert (try { mtls.check_sender(.None, wrong)? }) is .Err(OAuthError { code: .InvalidToken, .. }) }
+    // Both bindings hold at once; one does not stand in for the other.
+    mtls.jkt = .Some("thumb")
+    assert (try { mtls.check_sender(.Some("thumb"), .None)? }) is .Err(_) && (try { mtls.check_sender(.None, .Some(cert.clone()))? }) is .Err(_)
+    mtls.check_sender(.Some("thumb"), .Some(cert))?
+}

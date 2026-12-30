@@ -1,7 +1,7 @@
 namespace serotype.jose
 
 priv fn b64_rejects(text: str) -> bool {
-    (try { base64url_decode(text)? }) is .Err(JoseError.MalformedBase64)
+    (try { base64url_decode(text)? }) is .Err(Error.MalformedBase64)
 }
 
 test "base64url: RFC 4648 vectors without padding" {

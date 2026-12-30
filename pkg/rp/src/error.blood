@@ -2,7 +2,7 @@
 namespace serotype.rp
 
 @derive(Eq)
-pub enum RpError {
+pub enum Error {
     /// A message that does not parse or breaks a rule every party must follow.
     Core { error: serotype.core.OidcError }
     /// The provider answered with a protocol error.
@@ -28,7 +28,7 @@ pub enum RpError {
     NotAllowed { why: str }
 }
 
-pub fn RpError.message(e: RpError) -> str {
+pub fn Error.message(e: Error) -> str {
     match e {
         .Core(error) => error.message()
         .Provider(error) => "provider error: $error"
@@ -45,28 +45,31 @@ pub fn RpError.message(e: RpError) -> str {
     }
 }
 
-impl Show for RpError {
+impl Show for Error {
     fn show(x: Self, mut s: str) { s.push(x.message()) }
 }
 
 /// A failure of `serotype.core`, with the provider's own errors told apart from local ones.
-priv fn core_error(e: serotype.core.OidcError) -> RpError { if e is .OAuth(error) { .Provider(error.clone()) } else { .Core(e.clone()) } }
+priv fn core_error(e: serotype.core.OidcError) -> Error { if e is .OAuth(error) { .Provider(error.clone()) } else { .Core(e.clone()) } }
 
 /// A failure raised on this side in the provider's vocabulary, for example by a parser.
-priv fn local_error(e: serotype.core.OAuthError) -> RpError { .Core(.Malformed("message: $e")) }
+priv fn local_error(e: serotype.core.OAuthError) -> Error { .Core(.Malformed("message: $e")) }
 
-priv fn invalid(name: str) -> RpError { .Core(.Invalid(name.clone())) }
+priv fn invalid(name: str) -> Error { .Core(.Invalid(name.clone())) }
 
-priv fn missing(name: str) -> RpError { .Core(.Missing(name.clone())) }
+priv fn missing(name: str) -> Error { .Core(.Missing(name.clone())) }
 
 // Responses.
 
 /// Passes a 2xx response. Anything else becomes the protocol error in its body or in
 /// `WWW-Authenticate`, and a demand for a DPoP nonce comes with the nonce to use.
-priv fn check_success(resp: serotype.core.HttpResponse) fails { RpError } {
+priv fn check_success(resp: serotype.core.HttpResponse) fails { Error } {
     if resp.status >= 200 && resp.status < 300 { return }
+    let challenged = challenge_error(resp)
+    // A resource server asks for a nonce in the header only (RFC 9449 §9), whatever its body says.
+    let nonce_wanted = challenged is .Some(c) && c.code is .UseDpopNonce
     let body = try { serotype.core.OAuthError.parse(resp.body)? }
-    let found: Option<serotype.core.OAuthError> = if body is .Ok(e) { .Some(e.clone()) } else { challenge_error(resp) }
+    let found: Option<serotype.core.OAuthError> = if !nonce_wanted && body is .Ok(e) { .Some(e.clone()) } else { challenged }
     let .Some(error) = found else { fail .Http(resp.status) }
     if error.code is .UseDpopNonce {
         let .Some(nonce) = dpop_nonce(resp)? else { fail missing("DPoP-Nonce") }
@@ -76,37 +79,108 @@ priv fn check_success(resp: serotype.core.HttpResponse) fails { RpError } {
 }
 
 /// The nonce to use in the next proof for this server (RFC 9449 §8.2).
-priv fn dpop_nonce(resp: serotype.core.HttpResponse) -> Option<str> fails { RpError } { resp.header("DPoP-Nonce") catch { e => fail core_error(e) } }
+priv fn dpop_nonce(resp: serotype.core.HttpResponse) -> Option<str> fails { Error } { resp.header("DPoP-Nonce") catch { e => fail core_error(e) } }
 
-/// The error of the first challenge that has one (RFC 6750 §3).
+/// The error in the challenges of all `WWW-Authenticate` headers: a DPoP demand for a nonce when there
+/// is one, since that is the one to act on, otherwise the first (RFC 6750 §3, RFC 9449 §7.1).
 priv fn challenge_error(resp: serotype.core.HttpResponse) -> Option<serotype.core.OAuthError> {
+    let first: Option<serotype.core.OAuthError> = .None
     for h in resp.headers {
         if !std.text.eq_ignore_ascii_case(h.name, "WWW-Authenticate") { continue }
-        if challenge_param(h.value, "error") is .Some(code) {
-            return .Some(serotype.core.OAuthError { code: serotype.core.ErrorCode.parse(code), description: challenge_param(h.value, "error_description"), uri: challenge_param(h.value, "error_uri") })
+        for c in challenges(h.value) {
+            let .Some(code) = c.param("error") else { continue }
+            let error = serotype.core.OAuthError { code: serotype.core.ErrorCode.parse(code), description: c.param("error_description"), uri: c.param("error_uri") }
+            if error.code is .UseDpopNonce && std.text.eq_ignore_ascii_case(c.scheme, "DPoP") { return .Some(error) }
+            if first.is_none() { first = .Some(error) }
         }
+    }
+    first
+}
+
+/// One challenge of a `WWW-Authenticate` header.
+priv struct Challenge { scheme: str, params: Vec<serotype.core.Param> = [] }
+
+/// Parameter names are case-insensitive (RFC 9110 §11.2).
+priv fn Challenge.param(c: Challenge, name: str) -> Option<str> {
+    for p in c.params {
+        if std.text.eq_ignore_ascii_case(p.name, name) { return .Some(p.value.clone()) }
     }
     .None
 }
 
-/// One quoted parameter of a challenge. The name must stand alone, so `error` does not find
-/// `my_error`.
-priv fn challenge_param(value: str, name: str) -> Option<str> {
-    let wanted = "$name=\""
-    let from: u64 = 0
-    while (try { value.find_from(wanted, from)? }) is .Ok(at) {
-        let start = at + wanted.len()
-        if at == 0 || value[at - 1..at] == " " || value[at - 1..at] == "," {
-            let end = value.find_from("\"", start) ?? value.len()
-            return .Some(value[start..end].clone())
+priv fn is_token_byte(b: u8) -> bool { std.bytes.find_byte_opt("!#$$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz", b).is_some() }
+
+priv fn skip_blanks(text: str, from: u64) -> u64 {
+    let i = from
+    while i < text.len() && (text.byte(i) == ' ' || text.byte(i) == '\t') { i += 1 }
+    i
+}
+
+priv fn token_end(text: str, from: u64) -> u64 {
+    let i = from
+    while i < text.len() && is_token_byte(text.byte(i)) { i += 1 }
+    i
+}
+
+/// The challenges of one header (RFC 9110 §11.6.1): several may share it, and a value is a token or a
+/// quoted string. What follows a syntax error is dropped. Every cut is next to an ASCII byte, so text
+/// in any script passes through whole.
+priv fn challenges(text: str) -> Vec<Challenge> {
+    let out: Vec<Challenge> = []
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == ',' || text.byte(i) == ' ' || text.byte(i) == '\t' {
+            i += 1
+            continue
         }
-        from = start
+        let end = token_end(text, i)
+        if end == i { return out }
+        let name = text[i..end].clone()
+        let next = skip_blanks(text, end)
+        if out.is_empty() || next >= text.len() || text.byte(next) != '=' {
+            out.push(Challenge { scheme: name })
+            i = end
+            continue
+        }
+        i = skip_blanks(text, next + 1)
+        if i < text.len() && text.byte(i) == '"' {
+            let .Some((value, after)) = quoted_string(text, i + 1) else { return out }
+            out[out.len() - 1].params.push(serotype.core.Param { name, value })
+            i = after
+        } else {
+            let stop = token_end(text, i)
+            if stop > i { out[out.len() - 1].params.push(serotype.core.Param { name, value: text[i..stop].clone() }) }
+            // The padding of a token68, which has no name.
+            while stop < text.len() && text.byte(stop) == '=' { stop += 1 }
+            i = stop
+        }
+    }
+    out
+}
+
+/// A quoted string that starts at `from`, and the index after its closing quote. None when it is open.
+priv fn quoted_string(text: str, from: u64) -> Option<(str, u64)> {
+    let out = ""
+    let start = from
+    let i = from
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '"' {
+            out.push(text[start..i])
+            return .Some((out, i + 1))
+        }
+        if b == '\\' {
+            out.push(text[start..i])
+            start = i + 1
+            i += 1
+        }
+        i += 1
     }
     .None
 }
 
 /// Whether the response declares this media type, parameters aside.
-priv fn has_media_type(resp: serotype.core.HttpResponse, name: str) -> bool fails { RpError } {
+priv fn has_media_type(resp: serotype.core.HttpResponse, name: str) -> bool fails { Error } {
     let kind = (resp.header("Content-Type") catch { e => fail core_error(e) }) ?? ""
     let end = kind.find(";") ?? kind.len()
     std.text.eq_ignore_ascii_case(kind[..end].trim(), name)
