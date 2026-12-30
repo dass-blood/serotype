@@ -1,0 +1,18 @@
+// Tests only: the plans of the OpenID Foundation's conformance suite, and attacks, against the public
+// API of the other packages. Nothing here does any I/O: `.Fs` is inherited from `tls` through
+// `serotype.jose`, `.Random` from `serotype.jose` itself, the rest from `http` through `serotype.web`,
+// whose pages are built and read as values.
+Package {
+    name: "serotype.conformance"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_deps: [
+        Dep { name: "serotype.jose", caps: [.Fs, .Random] }
+        Dep { name: "serotype.core", caps: [.Fs, .Random] }
+        Dep { name: "serotype.rp", caps: [.Fs, .Random] }
+        Dep { name: "serotype.op", caps: [.Fs, .Random] }
+        Dep { name: "serotype.web", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

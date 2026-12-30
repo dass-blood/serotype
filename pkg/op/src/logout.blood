@@ -1,0 +1,114 @@
+/// Ending sessions, and telling every client that took part: RP-Initiated, Front-Channel and
+/// Back-Channel Logout 1.0.
+namespace serotype.op
+
+/// A logout to be confirmed by the user, or one the provider starts itself. Keep it on the server.
+pub struct PendingLogout {
+    /// The client that asked, to name on the page.
+    pub client_id: Option<str> = .None
+    /// Where to go afterwards. Checked against the registration, with `state` already in it.
+    pub redirect_to: Option<str> = .None
+}
+
+/// The end session endpoint, GET and POST. A request that proves with an `id_token_hint` that it comes
+/// from a client of this very session is obeyed at once. Any other could be a link on a hostile page,
+/// so the user is asked.
+priv fn logout(server: Server, req: serotype.core.HttpRequest, session_id: Option<str>, now: i64, mut rng: serotype.core.Entropy) -> Outcome needs { Ports } fails { StoreError, serotype.core.OAuthError, serotype.core.OidcError } {
+    let asked = serotype.core.LogoutRequest.parse(if req.method is .Post { req.form()? } else { req.query()? })?
+    let client: Option<RegisteredClient> = .None
+    let named = if asked.client_id.is_some() { asked.client_id.clone() } else { hinted_client(asked.id_token_hint) }
+    if named is .Some(id) {
+        client = ClientStore.find_client(id)?
+        if client.is_none() { fail bad_request("unknown client") }
+    }
+    let pending = PendingLogout {}
+    let hint: Option<serotype.jose.JwtClaims> = .None
+    if client is .Some(known) {
+        pending.client_id = .Some(known.client_id.clone())
+        if asked.id_token_hint is .Some(token) { hint = .Some(check_hint(server, known, token)?) }
+        if asked.post_logout_redirect_uri.is_some() {
+            pending.redirect_to = asked.redirect(known.metadata.post_logout_redirect_uris)
+            if pending.redirect_to.is_none() { fail bad_request("post_logout_redirect_uri is not registered for this client") }
+        }
+    } else if asked.id_token_hint.is_some() { fail bad_request("id_token_hint names no client") }
+    let .Some(session) = live_session(session_id, now)? else { return .LoggedOut { response: signed_out(pending.redirect_to, [])?, backchannel: [] } }
+    if !(client is .Some(known) && hint is .Some(claims) && names_session(server.config, known, claims, session)?) { return .NeedsLogoutConfirmation(pending) }
+    finish_logout(server, pending, session, now, mut rng)?
+}
+
+/// The client an ID Token was issued to, unverified: only to know whose registration to check it with.
+priv fn hinted_client(hint: Option<str>) -> Option<str> {
+    let .Some(token) = hint else { return .None }
+    let parts = token.split(".")
+    if parts.len() != 3 || token.len() > serotype.jose.DEFAULT_MAX_TOKEN { return .None }
+    let .Ok(claims) = (try { serotype.jose.JwtClaims.parse(serotype.jose.base64url_decode(parts[1])?)? }) else { return .None }
+    if claims.aud.len() == 1 { .Some(claims.aud[0].clone()) } else { .None }
+}
+
+/// Whether a verified hint is about this session: by its `sid`, or by its user when it has none.
+priv fn names_session(config: Config, client: RegisteredClient, claims: serotype.jose.JwtClaims, session: Session) -> bool fails { serotype.core.OidcError } {
+    let sid: Option<str> = serotype.jose.member_str(claims.all, "sid") catch { serotype.jose.BadMember { .. } => return false }
+    if sid is .Some(id) { return id == client_sid(client, config, session.session_id) }
+    claims.sub == .Some(client_subject(client, config, session.sub)?)
+}
+
+/// Ends the session for good: after the user confirmed, or with `PendingLogout {}` whenever the provider
+/// has a reason of its own.
+pub fn confirm_logout(server: Server, pending: PendingLogout, session_id: str, now: i64, entropy: [u8]) -> Outcome needs { Ports } {
+    settle(server, .Logout(pending.clone()), .Some(session_id.clone()), now, entropy)
+}
+
+priv fn confirmed_logout(server: Server, pending: PendingLogout, session_id: Option<str>, now: i64, mut rng: serotype.core.Entropy) -> Outcome needs { Ports } fails { StoreError, serotype.core.OidcError } {
+    let .Some(session) = SessionStore.find_session(session_id ?? "")? else { return .LoggedOut { response: signed_out(pending.redirect_to, [])?, backchannel: [] } }
+    finish_logout(server, pending, session, now, mut rng)?
+}
+
+/// Removes the session first, then its tokens, then makes the messages: a client that is told finds
+/// nothing left to use.
+priv fn finish_logout(server: Server, pending: PendingLogout, session: Session, now: i64, mut rng: serotype.core.Entropy) -> Outcome needs { Ports } fails { StoreError, serotype.core.OidcError } {
+    let c = server.config
+    // The stored one: a client may have joined since the session was read.
+    let .Some(ended) = SessionStore.end_session(session.session_id)? else { return .LoggedOut { response: signed_out(pending.redirect_to, [])?, backchannel: [] } }
+    GrantStore.revoke_session(ended.session_id, grant_horizon(c, now))?
+    let frames: Vec<str> = []
+    let backchannel: Vec<serotype.core.HttpRequest> = []
+    for id in ended.clients {
+        let .Some(client) = ClientStore.find_client(id)? else { continue }
+        let m = client.metadata
+        let sid = client_sid(client, c, ended.session_id)
+        if m.frontchannel_logout_uri is .Some(uri) {
+            let session_ref: Option<serotype.core.SessionRef> = if m.frontchannel_logout_session_required == .Some(true) { .Some(serotype.core.SessionRef { issuer: c.issuer.clone(), sid: sid.clone() }) } else { .None }
+            frames.push(serotype.core.frontchannel_logout_url(uri, session_ref)?)
+        }
+        if m.backchannel_logout_uri is .Some(uri) {
+            let token = serotype.core.LogoutToken { issuer: c.issuer.clone(), client_id: id.clone(), sub: .Some(client_subject(client, c, ended.sub)?), sid: .Some(sid), jti: rng.token(), issued_at: now }
+            let alg = client.id_token_alg
+            let key = if alg.is_symmetric() { serotype.core.client_secret_key(client_secret(client)?)? } else { server.keys.signing_key(alg)? }
+            let form = serotype.core.Params.new()
+            form.add("logout_token", token.sign(alg, key)?)
+            backchannel.push(serotype.core.HttpRequest.post_form(uri, form))
+        }
+    }
+    .LoggedOut { response: signed_out(pending.redirect_to, frames)?, backchannel }
+}
+
+/// The last page: straight back to the client when nothing has to load first, otherwise the clients'
+/// logout pages in hidden frames, and then back.
+priv fn signed_out(redirect_to: Option<str>, frames: Vec<str>) -> serotype.core.HttpResponse fails { serotype.core.OidcError } {
+    if frames.is_empty() && redirect_to is .Some(url) { return serotype.core.HttpResponse.redirect(url)? }
+    let origins: Vec<str> = []
+    for f in frames {
+        let url = std.url.parse(f) catch { std.Malformed { .. } => fail .BadUrl("frontchannel_logout_uri") }
+        let origin = url.origin()
+        if !origins.contains(origin) { origins.push(origin) }
+    }
+    let onward = ""
+    if redirect_to is .Some(url) { onward = "<meta http-equiv=\"refresh\" content=\"3;url=${serotype.core.html_escape(url)}\"/>" }
+    let body = "<!DOCTYPE html>\n<html>\n<head><meta charset=\"utf-8\"/><title>Signed out</title>$onward</head>\n<body>\n<p>You are signed out.</p>\n${serotype.core.frontchannel_logout_html(frames)?}</body>\n</html>\n"
+    let out = serotype.core.HttpResponse { status: 200, headers: [serotype.core.Header { name: "Content-Type", value: "text/html;charset=UTF-8" }], body: std.bytes.of_str(body) }
+    let allowed = if origins.is_empty() { "'none'" } else { std.text.join(origins, " ") }
+    out.add_header("Content-Security-Policy", "default-src 'none'; frame-src $allowed; base-uri 'none'; frame-ancestors 'none'")?
+    out.add_header("Referrer-Policy", "no-referrer")?
+    out.set_no_store()
+    out
+}

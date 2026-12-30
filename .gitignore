@@ -1,0 +1,8 @@
+/.blood/
+/build/
+/target/
+/site/node_modules/
+/site/dist/
+/site/.astro/
+*.exe
+.DS_Store

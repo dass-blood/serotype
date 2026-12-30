@@ -1,0 +1,167 @@
+/// What the provider is and offers, and the metadata that says so.
+namespace serotype.op
+
+/// Where each endpoint is, below the issuer's own path.
+pub struct EndpointPaths {
+    pub authorize: str = "/authorize"
+    pub par: str = "/par"
+    pub token: str = "/token"
+    pub userinfo: str = "/userinfo"
+    pub jwks: str = "/jwks"
+    pub register: str = "/register"
+    pub introspect: str = "/introspect"
+    pub revoke: str = "/revoke"
+    pub device_authorization: str = "/device_authorization"
+    pub backchannel_authentication: str = "/bc-authorize"
+    pub logout: str = "/logout"
+    pub discovery: str = "/.well-known/openid-configuration"
+    pub webfinger: str = "/.well-known/webfinger"
+}
+
+pub struct Config {
+    /// The https URL clients know the provider by. Its path, if any, prefixes every endpoint.
+    pub issuer: str
+    pub security_profile: serotype.core.SecurityProfile = .Standard
+    /// Accepts `http` on loopback for the issuer and for clients. For development only.
+    pub allow_insecure_loopback: bool = false
+    pub code_ttl_secs: u64 = 60
+    pub par_ttl_secs: u64 = 60
+    pub access_token_ttl_secs: u64 = 3600
+    pub id_token_ttl_secs: u64 = 3600
+    /// From the first token of a grant to the last: rotation does not extend it.
+    pub refresh_token_ttl_secs: u64 = 2_592_000
+    pub device_code_ttl_secs: u64 = 600
+    pub ciba_ttl_secs: u64 = 300
+    /// Makes every DPoP proof carry a nonce this server gave out (RFC 9449 §8).
+    pub require_dpop_nonce: bool = false
+    pub allow_dynamic_registration: bool = false
+    /// When set, a registration must present it (RFC 7591 §3).
+    pub initial_access_token: Option<std.Redacted<str>> = .None
+    /// At least 32 secret random bytes, kept for good: changing it changes every pairwise subject.
+    /// Session identifiers and DPoP nonces are derived from it too.
+    pub pairwise_salt: std.Redacted<Vec<u8>>
+    /// The page where a user types a device code; `/device` below the issuer when none.
+    pub device_verification_uri: Option<str> = .None
+    pub scopes_supported: Vec<str> = ["openid", "profile", "email", "address", "phone", "offline_access"]
+    pub acr_values_supported: Vec<str> = []
+    pub paths: EndpointPaths = EndpointPaths {}
+    /// Keys the hash tables that hold names clients choose. Draw it once per process with
+    /// `std.crypto.SipKey.random()`.
+    pub map_key: std.crypto.SipKey
+}
+
+pub fn Config.new(issuer: str, pairwise_salt: std.Redacted<Vec<u8>>, map_key: std.crypto.SipKey) -> Config { Config { issuer: issuer.clone(), pairwise_salt: pairwise_salt.clone(), map_key } }
+
+/// The provider: its configuration and keys. State is not in here but behind `Ports`.
+pub struct Server { pub config: Config, pub keys: KeyRing }
+
+/// Checks that the configuration holds together before anything is served.
+pub fn Server.new(move config: Config, move keys: KeyRing) -> Server fails { serotype.core.OidcError } {
+    serotype.core.validate_issuer(config.issuer, config.allow_insecure_loopback)?
+    if config.pairwise_salt.expose().len() < 32 { fail .Invalid("pairwise_salt") }
+    if keys.signing_algs(config.security_profile).is_empty() { fail .Invalid("signing key for this security profile") }
+    if config.code_ttl_secs == 0 || config.par_ttl_secs == 0 || config.access_token_ttl_secs == 0 || config.id_token_ttl_secs == 0 { fail .Invalid("lifetime") }
+    Server { config, keys }
+}
+
+/// The absolute URL of an endpoint.
+pub fn Config.url(c: Config, path: str) -> str {
+    let base = if c.issuer.ends_with("/") { c.issuer[..c.issuer.len() - 1].clone() } else { c.issuer.clone() }
+    "$base$path"
+}
+
+/// A secret for one purpose, derived from the salt.
+priv fn derived_secret(c: Config, purpose: str) -> [u8; 32] { std.crypto.hmac_sha256(c.pairwise_salt.expose().view_of(), "serotype.op $purpose") }
+
+/// The algorithms clients may sign with: assertions, request objects and proofs.
+priv fn client_algs(c: Config) -> Vec<serotype.jose.JwsAlg> { c.security_profile.allowed_jws_algs().filter { a => !(a is .None) } }
+
+priv fn jws_names(algs: Vec<serotype.jose.JwsAlg>, symmetric: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in algs {
+        if a.is_asymmetric() || (symmetric && a.is_symmetric()) { out.push(a.name()) }
+    }
+    out
+}
+
+/// The provider metadata, saying what this server does and nothing else.
+pub fn build_discovery_metadata(server: Server) -> serotype.core.ProviderMetadata {
+    let c = server.config
+    let profile = c.security_profile
+    let m = serotype.core.ProviderMetadata.new(c.issuer)
+    m.authorization_endpoint = .Some(c.url(c.paths.authorize))
+    m.token_endpoint = .Some(c.url(c.paths.token))
+    m.userinfo_endpoint = .Some(c.url(c.paths.userinfo))
+    m.jwks_uri = .Some(c.url(c.paths.jwks))
+    if c.allow_dynamic_registration { m.registration_endpoint = .Some(c.url(c.paths.register)) }
+    m.pushed_authorization_request_endpoint = .Some(c.url(c.paths.par))
+    m.introspection_endpoint = .Some(c.url(c.paths.introspect))
+    m.revocation_endpoint = .Some(c.url(c.paths.revoke))
+    m.device_authorization_endpoint = .Some(c.url(c.paths.device_authorization))
+    m.backchannel_authentication_endpoint = .Some(c.url(c.paths.backchannel_authentication))
+    m.end_session_endpoint = .Some(c.url(c.paths.logout))
+    m.scopes_supported = c.scopes_supported.clone()
+    m.acr_values_supported = c.acr_values_supported.clone()
+    for t in serotype.core.RESPONSE_TYPES {
+        // `token` alone is OAuth without OpenID Connect.
+        if !(t is .Token) && profile.allows_response_type(t) { m.response_types_supported.push(t.name()) }
+    }
+    for r in serotype.core.RESPONSE_MODES { m.response_modes_supported.push(r.name()) }
+    for g in serotype.core.GRANT_TYPES {
+        if profile.allows_grant(g) { m.grant_types_supported.push(g.name()) }
+    }
+    for a in serotype.core.CLIENT_AUTH_METHODS {
+        if profile.allows_client_auth(a) { m.token_endpoint_auth_methods_supported.push(a.name()) }
+    }
+    m.subject_types_supported = ["public", "pairwise"]
+    let own = server.keys.signing_algs(profile)
+    let client = client_algs(c)
+    // An ID Token may also be signed with the client's secret (OpenID Connect Core §10.1).
+    m.id_token_signing_alg_values_supported = jws_names(own, true)
+    for a in client {
+        if a.is_symmetric() { m.id_token_signing_alg_values_supported.push(a.name()) }
+    }
+    m.userinfo_signing_alg_values_supported = m.id_token_signing_alg_values_supported.clone()
+    m.authorization_signing_alg_values_supported = m.id_token_signing_alg_values_supported.clone()
+    m.token_endpoint_auth_signing_alg_values_supported = jws_names(client, true)
+    m.request_object_signing_alg_values_supported = jws_names(client, true)
+    m.dpop_signing_alg_values_supported = jws_names(client, false)
+    m.backchannel_authentication_request_signing_alg_values_supported = jws_names(client, false)
+    m.revocation_endpoint_auth_methods_supported = m.token_endpoint_auth_methods_supported.clone()
+    m.revocation_endpoint_auth_signing_alg_values_supported = m.token_endpoint_auth_signing_alg_values_supported.clone()
+    m.introspection_endpoint_auth_methods_supported = m.token_endpoint_auth_methods_supported.filter { n => n != "none" }
+    m.introspection_endpoint_auth_signing_alg_values_supported = m.token_endpoint_auth_signing_alg_values_supported.clone()
+    let encs: Vec<str> = []
+    for e in serotype.jose.JWE_ENCS { encs.push(e.name()) }
+    let algs: Vec<str> = []
+    for a in serotype.jose.JWE_ALGS { algs.push(a.name()) }
+    m.id_token_encryption_alg_values_supported = algs.clone()
+    m.id_token_encryption_enc_values_supported = encs.clone()
+    m.userinfo_encryption_alg_values_supported = algs.clone()
+    m.userinfo_encryption_enc_values_supported = encs.clone()
+    m.authorization_encryption_alg_values_supported = algs
+    m.authorization_encryption_enc_values_supported = encs.clone()
+    m.request_object_encryption_alg_values_supported = server.keys.decryption_algs().map { a => a.name() }
+    if !m.request_object_encryption_alg_values_supported.is_empty() { m.request_object_encryption_enc_values_supported = encs }
+    m.claim_types_supported = ["normal"]
+    m.claims_supported = ["iss", "auth_time", "acr", "amr"]
+    for s in c.scopes_supported {
+        for name in serotype.core.claims_for_scope(s) { m.claims_supported.push(name.clone()) }
+    }
+    m.claims_parameter_supported = .Some(true)
+    m.request_parameter_supported = .Some(true)
+    m.request_uri_parameter_supported = .Some(false)
+    m.code_challenge_methods_supported = ["S256"]
+    m.authorization_response_iss_parameter_supported = .Some(true)
+    m.require_pushed_authorization_requests = .Some(profile.requires_par())
+    m.prompt_values_supported = ["none", "login", "consent", "select_account"]
+    m.display_values_supported = ["page", "popup", "touch", "wap"]
+    m.backchannel_token_delivery_modes_supported = if profile.requires_sender_constrained_tokens() { ["poll", "ping"] } else { ["poll", "ping", "push"] }
+    m.backchannel_user_code_parameter_supported = .Some(false)
+    m.frontchannel_logout_supported = .Some(true)
+    m.frontchannel_logout_session_supported = .Some(true)
+    m.backchannel_logout_supported = .Some(true)
+    m.backchannel_logout_session_supported = .Some(true)
+    m.tls_client_certificate_bound_access_tokens = .Some(true)
+    m
+}

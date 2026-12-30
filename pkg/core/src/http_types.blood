@@ -1,0 +1,350 @@
+/// HTTP messages as plain values. This package builds and reads them; it never sends one.
+namespace serotype.core
+
+@derive(Copy, Eq)
+pub enum HttpMethod { Get, Head, Post, Put, Patch, Delete, Options }
+
+pub fn HttpMethod.name(m: HttpMethod) -> str {
+    match m {
+        .Get => "GET"
+        .Head => "HEAD"
+        .Post => "POST"
+        .Put => "PUT"
+        .Patch => "PATCH"
+        .Delete => "DELETE"
+        .Options => "OPTIONS"
+    }
+}
+
+/// Method names are case-sensitive (RFC 9110 §9.1).
+pub fn HttpMethod.parse(name: str) -> HttpMethod fails { OidcError } {
+    match name {
+        "GET" => .Get
+        "HEAD" => .Head
+        "POST" => .Post
+        "PUT" => .Put
+        "PATCH" => .Patch
+        "DELETE" => .Delete
+        "OPTIONS" => .Options
+        _ => fail .Unsupported("HTTP method")
+    }
+}
+
+@derive(Eq)
+pub struct Header { pub name: str, pub value: str }
+
+/// Refuses a name that is not a token and a value with a control character, so no caller-supplied
+/// text can add a header or end the header section.
+pub fn Header.new(name: str, value: str) -> Header fails { OidcError } {
+    if name.is_empty() { fail .Invalid("header name") }
+    for c in std.bytes.of_str(name) {
+        if !is_token_byte(c) { fail .Invalid("header name") }
+    }
+    for c in std.bytes.of_str(value) {
+        if (c < 0x20 && c != '\t') || c == 0x7f { fail .Invalid("header value") }
+    }
+    Header { name: name.clone(), value: value.clone() }
+}
+
+priv fn is_alnum(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') }
+
+/// RFC 9110 §5.6.2.
+priv fn is_token_byte(c: u8) -> bool {
+    is_alnum(c) || c == '!' || (c >= '#' && c <= '\'') || c == '*' || c == '+' || c == '-' || c == '.' || c == '^' || c == '_' || c == '`' || c == '|' || c == '~'
+}
+
+/// The one value of a header, or none. A repeated header is an error: for `Authorization` and `DPoP`
+/// taking either copy would let a proxy and this code disagree.
+priv fn one_header(headers: Vec<Header>, name: str) -> Option<str> fails { OidcError } {
+    let found: Option<str> = .None
+    for h in headers {
+        if std.text.eq_ignore_ascii_case(h.name, name) {
+            if found.is_some() { fail .Invalid("repeated $name header") }
+            found = .Some(h.value.clone())
+        }
+    }
+    found
+}
+
+pub struct HttpRequest {
+    pub method: HttpMethod
+    /// The absolute URL as the client addressed it, so a server behind a proxy must restore it.
+    pub url: str
+    pub headers: Vec<Header> = []
+    pub body: Vec<u8> = []
+    /// The DER client certificate the TLS layer authenticated, if any (RFC 8705).
+    pub client_cert: Option<Vec<u8>> = .None
+}
+
+pub struct HttpResponse { pub status: u16, pub headers: Vec<Header> = [], pub body: Vec<u8> = [] }
+
+pub fn HttpRequest.get(url: str) -> HttpRequest { HttpRequest { method: .Get, url: url.clone() } }
+
+/// A form POST.
+pub fn HttpRequest.post_form(url: str, params: Params) -> HttpRequest {
+    HttpRequest {
+        method: .Post, url: url.clone(), body: std.bytes.of_str(params.to_form()),
+        headers: [Header { name: "Content-Type", value: "application/x-www-form-urlencoded" }, Header { name: "Accept", value: "application/json" }],
+    }
+}
+
+/// Case-insensitive lookup. Fails when the header occurs more than once.
+pub fn HttpRequest.header(r: HttpRequest, name: str) -> Option<str> fails { OidcError } { one_header(r.headers, name)? }
+
+pub fn HttpResponse.header(r: HttpResponse, name: str) -> Option<str> fails { OidcError } { one_header(r.headers, name)? }
+
+pub fn HttpRequest.add_header(mut r: HttpRequest, name: str, value: str) fails { OidcError } { r.headers.push(Header.new(name, value)?) }
+
+pub fn HttpResponse.add_header(mut r: HttpResponse, name: str, value: str) fails { OidcError } { r.headers.push(Header.new(name, value)?) }
+
+/// The parameters of the URL's query.
+pub fn HttpRequest.query(r: HttpRequest) -> Params fails { OAuthError } {
+    let end = r.url.find("#") ?? r.url.len()
+    let at = r.url[..end].find("?") ?? end
+    if at < end { Params.parse(r.url[at + 1..end])? } else { Params.new() }
+}
+
+/// The parameters of a form body. Fails unless the body is declared as a form and is UTF-8.
+pub fn HttpRequest.form(r: HttpRequest) -> Params fails { OAuthError } {
+    let kind = try { r.header("content-type")? ?? "" } catch { e => fail e.to_oauth(.InvalidRequest) }
+    let end = kind.find(";") ?? kind.len()
+    if !std.text.eq_ignore_ascii_case(kind[..end].trim(), "application/x-www-form-urlencoded") {
+        fail OAuthError.new(.InvalidRequest, "expected a form body")
+    }
+    let text = try { std.text.from_utf8(r.body)? } catch { _ => fail OAuthError.new(.InvalidRequest, "form body is not UTF-8") }
+    Params.parse(text)?
+}
+
+/// Marks a response as never to be stored, as RFC 6749 §5.1 requires of every response with a token.
+pub fn HttpResponse.set_no_store(mut r: HttpResponse) {
+    let kept: Vec<Header> = []
+    for h in r.headers {
+        if !std.text.eq_ignore_ascii_case(h.name, "Cache-Control") && !std.text.eq_ignore_ascii_case(h.name, "Pragma") { kept.push(h.clone()) }
+    }
+    kept.push(Header { name: "Cache-Control", value: "no-store" })
+    kept.push(Header { name: "Pragma", value: "no-cache" })
+    r.headers = kept
+}
+
+/// Whether caches are told to leave the response alone.
+pub fn HttpResponse.is_no_store(r: HttpResponse) -> bool {
+    for h in r.headers {
+        if std.text.eq_ignore_ascii_case(h.name, "Cache-Control") && std.text.ascii_lower_str(h.value).contains("no-store") { return true }
+    }
+    false
+}
+
+/// A JSON response with the no-store headers.
+pub fn HttpResponse.json(status: u16, body: str) -> HttpResponse {
+    let r = HttpResponse { status, headers: [Header { name: "Content-Type", value: "application/json" }], body: std.bytes.of_str(body) }
+    r.set_no_store()
+    r
+}
+
+/// A redirect that turns a POST into a GET, so credentials in a form are never replayed
+/// (RFC 9700 §4.12).
+pub fn HttpResponse.redirect(location: str) -> HttpResponse fails { OidcError } {
+    let r = HttpResponse { status: 303, headers: [Header.new("Location", location)?] }
+    r.set_no_store()
+    r
+}
+
+/// The direct error response of the token, revocation, PAR and similar endpoints.
+/// `invalid_client` after a Basic attempt also needs a challenge; see `basic_challenge`.
+pub fn OAuthError.to_response(e: OAuthError) -> HttpResponse { HttpResponse.json(e.code.http_status(), e.to_json()) }
+
+/// The value of `WWW-Authenticate` for a protected resource: `scheme` is `Bearer` or `DPoP`
+/// (RFC 6750 §3, RFC 9449 §7.1).
+pub fn OAuthError.challenge(e: OAuthError, scheme: str, realm: Option<str>, scope: Option<str>) -> str {
+    let parts: Vec<str> = []
+    if realm is .Some(r) { parts.push("realm=\"${printable(r)}\"") }
+    parts.push("error=\"${printable(e.code.name())}\"")
+    if e.description is .Some(d) { parts.push("error_description=\"${printable(d)}\"") }
+    if scope is .Some(s) { parts.push("scope=\"${printable(s)}\"") }
+    "$scheme ${std.text.join(parts, ", ")}"
+}
+
+pub fn basic_challenge(realm: str) -> str { "Basic realm=\"${printable(realm)}\", charset=\"UTF-8\"" }
+
+// Parameters.
+
+@derive(Eq)
+pub struct Param { pub name: str, pub value: str }
+
+/// Ordered request or response parameters, decoded.
+@derive(Eq)
+pub struct Params { pub items: Vec<Param> }
+
+pub fn Params.new() -> Params { Params { items: [] } }
+
+pub fn Params.add(mut p: Params, name: str, value: str) { p.items.push(Param { name: name.clone(), value: value.clone() }) }
+
+pub fn Params.add_opt(mut p: Params, name: str, value: Option<str>) {
+    if value is .Some(v) { p.add(name, v) }
+}
+
+/// Adds the values joined by spaces, or nothing when there are none.
+pub fn Params.add_list(mut p: Params, name: str, values: Vec<str>) {
+    if !values.is_empty() { p.add(name, std.text.join(values, " ")) }
+}
+
+/// Parameters that RFC 8707 and RFC 8693 let a request repeat.
+priv const REPEATABLE: [str; 2] = ["resource", "audience"]
+
+/// Decodes a query or form body. RFC 6749 §3.1: a parameter must not be repeated, and one with an
+/// empty value counts as absent. A bad escape or invalid UTF-8 fails the whole text.
+pub fn Params.parse(text: str) -> Params fails { OAuthError } {
+    let out = Params.new()
+    let at: u64 = 0
+    loop {
+        let next: Option<std.url.Param> = try { .Some(std.url.next_param(text, mut at)?) } catch {
+            NotFound { .. } => .None
+            std.Malformed { .. } => fail OAuthError.new(.InvalidRequest, "malformed parameters")
+        }
+        let .Some(p) = next else { break }
+        if p.value.is_empty() { continue }
+        if !(p.key == REPEATABLE[0] || p.key == REPEATABLE[1]) && out.has(p.key) {
+            fail OAuthError.new(.InvalidRequest, "repeated parameter ${p.key}")
+        }
+        out.items.push(Param { name: p.key, value: p.value })
+    }
+    out
+}
+
+pub fn Params.has(p: Params, name: str) -> bool {
+    for x in p.items {
+        if x.name == name { return true }
+    }
+    false
+}
+
+/// The first value of `name`.
+pub fn Params.get(p: Params, name: str) -> Option<str> {
+    for x in p.items {
+        if x.name == name { return .Some(x.value.clone()) }
+    }
+    .None
+}
+
+pub fn Params.get_all(p: Params, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in p.items {
+        if x.name == name { out.push(x.value.clone()) }
+    }
+    out
+}
+
+/// The value of `name`, or `invalid_request`.
+pub fn Params.require(p: Params, name: str) -> str fails { OAuthError } {
+    let .Some(v) = p.get(name) else { fail OAuthError.new(.InvalidRequest, "missing parameter $name") }
+    v
+}
+
+/// `application/x-www-form-urlencoded`: a space is `+`.
+pub fn Params.to_form(p: Params) -> str {
+    let out = ""
+    for x in p.items {
+        if !out.is_empty() { out.push("&") }
+        std.url.encode_form(mut out, x.name)
+        out.push("=")
+        std.url.encode_form(mut out, x.value)
+    }
+    out
+}
+
+/// RFC 3986 percent-encoding: a space is `%20`.
+pub fn Params.to_query(p: Params) -> str {
+    let out = ""
+    for x in p.items {
+        if !out.is_empty() { out.push("&") }
+        std.url.encode_component(mut out, x.name)
+        out.push("=")
+        std.url.encode_component(mut out, x.value)
+    }
+    out
+}
+
+/// `url` with the parameters added to its query, keeping what is there (RFC 6749 §3.1.2). A fragment
+/// is dropped: redirection URIs must not have one.
+pub fn append_query(url: str, params: Params) -> str {
+    let end = url.find("#") ?? url.len()
+    let base = url[..end].clone()
+    if params.items.is_empty() { return base }
+    let sep = if !base.contains("?") { "?" } else if base.ends_with("?") || base.ends_with("&") { "" } else { "&" }
+    "$base$sep${params.to_query()}"
+}
+
+/// `url` with the parameters as its fragment.
+pub fn append_fragment(url: str, params: Params) -> str {
+    let end = url.find("#") ?? url.len()
+    "${url[..end]}#${params.to_query()}"
+}
+
+pub fn percent_encode(text: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, text)
+    out
+}
+
+pub fn form_encode(text: str) -> str {
+    let out = ""
+    std.url.encode_form(mut out, text)
+    out
+}
+
+/// Decodes `%XX` and leaves `+` alone.
+pub fn percent_decode(text: str) -> str fails { OidcError } {
+    let out = ""
+    try { std.enc.push_percent_decode(mut out, text)? } catch { std.Malformed { .. } => fail .Malformed("percent-encoding") }
+    out
+}
+
+/// Decodes `%XX` and reads `+` as a space.
+pub fn form_decode(text: str) -> str fails { OidcError } {
+    let out = ""
+    try { std.enc.push_percent_decode_form(mut out, text)? } catch { std.Malformed { .. } => fail .Malformed("form encoding") }
+    out
+}
+
+/// Escapes text for HTML element content and double- or single-quoted attribute values.
+pub fn html_escape(text: str) -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+}
+
+// URLs.
+
+/// Parses an absolute URL after refusing what the WHATWG parser would quietly repair: control
+/// characters, spaces, backslashes and bytes outside ASCII. Two parties that repair differently
+/// would otherwise see different hosts in the same text. The host is a DNS name or an address and
+/// nothing else: a `;` or `*` in it would be read as syntax by a Content-Security-Policy.
+priv fn strict_url(text: str, name: str) -> std.url.Url fails { OidcError } {
+    for c in std.bytes.of_str(text) {
+        if c <= 0x20 || c >= 0x7f || c == '\\' || c == '"' || c == '<' || c == '>' { fail .BadUrl(name.clone()) }
+    }
+    if !text.contains("://") { fail .BadUrl(name.clone()) }
+    let u = try { std.url.parse(text)? } catch { std.Malformed { .. } => fail .BadUrl(name.clone()) }
+    let address = u.host.starts_with("[")
+    for c in std.bytes.of_str(u.host) {
+        let plain = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '.' || c == '-' || c == '_'
+        if !(plain || (address && (c == ':' || c == '[' || c == ']'))) { fail .BadUrl(name.clone()) }
+    }
+    u
+}
+
+/// Whether the host is the loopback interface: `localhost`, 127.0.0.0/8 or `[::1]`.
+pub fn is_loopback_host(host: str) -> bool {
+    if host == "localhost" || host == "[::1]" || host == "::1" { return true }
+    if !host.starts_with("127.") { return false }
+    for c in std.bytes.of_str(host) {
+        if !(c == '.' || (c >= '0' && c <= '9')) { return false }
+    }
+    true
+}
+
+/// An `https` URL with a host and no credentials, or an `http` one on loopback when `allow_loopback`.
+priv fn secure_url(text: str, name: str, allow_loopback: bool) -> std.url.Url fails { OidcError } {
+    let u = strict_url(text, name)?
+    let ok = u.scheme == "https" || (allow_loopback && u.scheme == "http" && is_loopback_host(u.host))
+    if !ok || u.host.is_empty() || !u.userinfo.is_empty() { fail .BadUrl(name.clone()) }
+    u
+}

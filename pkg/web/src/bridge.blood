@@ -1,0 +1,176 @@
+/// Between the `http` package's messages and the plain values of `serotype.core`, plus the two things a
+/// browser session needs: cookies and CSRF tokens.
+namespace serotype.web
+
+/// The method in the other package's terms. `CONNECT`, `TRACE` and unknown ones have none.
+priv fn core_method(m: http.Method) -> serotype.core.HttpMethod fails { serotype.core.OidcError } {
+    match m {
+        .Get => .Get
+        .Head => .Head
+        .Post => .Post
+        .Put => .Put
+        .Patch => .Patch
+        .Delete => .Delete
+        .Options => .Options
+        _ => fail .Unsupported("HTTP method")
+    }
+}
+
+priv fn http_method(m: serotype.core.HttpMethod) -> http.Method {
+    match m {
+        .Get => .Get
+        .Head => .Head
+        .Post => .Post
+        .Put => .Put
+        .Patch => .Patch
+        .Delete => .Delete
+        .Options => .Options
+    }
+}
+
+/// A received request as `serotype.op` and `serotype.rp` read it. `origin` is the scheme and authority
+/// clients use, such as `https://op.example`. It is configuration, not the `Host` header: that is the
+/// client's to choose, and DPoP proofs are checked against this URL.
+///
+/// `client_cert` is the DER certificate the TLS layer has verified, for mTLS. Never fill it from a
+/// header unless a proxy you run sets that header and removes it from what clients send.
+pub fn core_request(req: http.Request, body: http.CompletedBody, origin: str, client_cert: Option<Vec<u8>>) -> serotype.core.HttpRequest fails { serotype.core.OidcError } {
+    let path = text_of(req.path(), "request path")?
+    let query = text_of(req.query(), "request query")?
+    let out = serotype.core.HttpRequest { method: core_method(req.method())?, url: if query.is_empty() { "$origin$path" } else { "$origin$path?$query" }, client_cert: client_cert.clone() }
+    let raw = req.rx.view_of()
+    let at = req.head.headers.off.to_u64()
+    let end = at + req.head.headers.len.to_u64()
+    if end > raw.len() { fail .Malformed("header section") }
+    while at < end {
+        let stop = http.line_end_of(raw, at, end)
+        let line = text_of(raw[at..stop], "header value")?
+        let colon = line.find(":") ?? fail .Malformed("header line")
+        out.add_header(line[..colon].clone(), line[colon + 1..].trim().clone())?
+        at = stop + 2
+    }
+    match body {
+        .Empty => {}
+        .Buffered => { out.body = req.body_bytes().to_vec() }
+        .Spooled { .. } => fail .Unsupported("body in a file")
+    }
+    out
+}
+
+priv fn text_of(bytes: [u8], name: str) -> str fails { serotype.core.OidcError } {
+    try { std.text.from_utf8(bytes.to_vec())? } catch { _ => fail .Malformed(name.clone()) }
+}
+
+/// A response of `serotype.op` or `serotype.rp`, ready to send. Repeated headers stay repeated.
+pub fn http_response(resp: serotype.core.HttpResponse) -> http.Response {
+    let out = if resp.body.is_empty() { http.Response.empty(resp.status) } else { http.Response.bytes(resp.status, resp.body.clone()) }
+    for h in resp.headers { out = out.with_added_header(h.name, h.value) }
+    out
+}
+
+/// How long to wait for another server, and how much to read from it.
+priv const CLIENT_TIMEOUT: http.ClientTimeout = http.ClientTimeout { connect_ms: 5_000, headers_ms: 10_000, total_ms: 15_000, idle_ms: 5_000 }
+priv const MAX_RESPONSE: u64 = 1_048_576
+
+/// A request to another server. `http.Client` cannot present a certificate, so one with a
+/// `client_cert` is refused instead of sent without.
+pub fn client_request(req: serotype.core.HttpRequest) -> http.ClientRequest fails { serotype.core.OidcError } {
+    if req.client_cert.is_some() { fail .Unsupported("client certificate in this HTTP client") }
+    let out = http.ClientRequest.new(http_method(req.method), req.url).with_timeout(CLIENT_TIMEOUT).with_max_response_bytes(MAX_RESPONSE)
+    for h in req.headers {
+        out = try { out.with_added_header(h.name, h.value)? } catch { _ => fail .Invalid("header value") }
+    }
+    if req.body.is_empty() { out } else { out.with_bytes_body(req.body.clone()) }
+}
+
+/// What another server answered. A header value that is not UTF-8 is an error only in the headers this
+/// library reads; any other is left out.
+pub fn core_response(resp: http.ClientResponse) -> serotype.core.HttpResponse fails { serotype.core.OidcError } {
+    let out = serotype.core.HttpResponse { status: resp.status, body: resp.body.clone() }
+    for h in resp.headers.entries() {
+        match (try { std.text.from_utf8(h.value)? }) {
+            .Ok(value) => out.add_header(h.name, value.trim())?
+            .Err(_) => if is_protocol_header(h.name) { fail .Malformed("header value") }
+        }
+    }
+    out
+}
+
+priv fn is_protocol_header(name: str) -> bool {
+    for known in ["Content-Type", "Cache-Control", "Location", "DPoP-Nonce", "WWW-Authenticate"] {
+        if std.text.eq_ignore_ascii_case(known, name) { return true }
+    }
+    false
+}
+
+// Cookies.
+
+/// The value of a cookie, or none. A name that occurs twice counts as absent: a sibling domain may have
+/// added the other one, and the order says nothing about which is ours.
+pub fn read_cookie(req: serotype.core.HttpRequest, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for h in req.headers {
+        if !std.text.eq_ignore_ascii_case(h.name, "Cookie") { continue }
+        for part in h.value.split(";") {
+            let pair = part.trim()
+            let at = pair.find("=") ?? continue
+            if pair[..at].trim() != name { continue }
+            if found.is_some() { return .None }
+            found = .Some(pair[at + 1..].trim().clone())
+        }
+    }
+    found
+}
+
+/// Where a cookie goes and whether it needs TLS.
+@derive(Eq)
+pub struct CookieScope { pub path: str, pub secure: bool }
+
+/// Everything on `origin` below `path`. `Secure` is left out for an `http` origin only: development on
+/// loopback.
+pub fn CookieScope.new(origin: str, path: str) -> CookieScope { CookieScope { path: if path.is_empty() { "/" } else { path.clone() }, secure: !origin.starts_with("http://") } }
+
+/// The `Set-Cookie` value of a session cookie: `HttpOnly`, `SameSite=Lax` and gone with the browser
+/// unless `max_age` says otherwise. None when the name, value or path cannot be in a cookie.
+pub fn set_cookie(name: str, value: str, scope: CookieScope, max_age: Option<u64>) -> Option<str> {
+    http.Cookie.format(name, value, http.CookieOptions { http_only: true, secure: scope.secure, same_site: .Lax, path: scope.path.clone(), max_age })
+}
+
+/// The `Set-Cookie` value that deletes it.
+pub fn clear_cookie(name: str, scope: CookieScope) -> Option<str> { set_cookie(name, "", scope, .Some(0)) }
+
+priv fn with_cookie(move resp: http.Response, cookie: Option<str>) -> http.Response {
+    if cookie is .Some(line) { resp.with_added_header("Set-Cookie", line) } else { resp }
+}
+
+// CSRF.
+
+/// The token a form for `action` carries. It belongs to one browser and one purpose: `browser` is the
+/// random value of that browser's cookie. Nobody without `key` can make one, so a page on another site
+/// cannot, even one that can plant cookies.
+pub fn csrf_token(key: std.Redacted<Vec<u8>>, browser: str, action: str) -> str {
+    serotype.jose.base64url_encode(std.crypto.hmac_sha256(key.expose().view_of(), std.bytes.of_str("csrf:${browser.len()}:$browser:$action")))
+}
+
+/// Whether `given` is that token, compared in constant time.
+pub fn check_csrf_token(key: std.Redacted<Vec<u8>>, browser: str, action: str, given: Option<str>) -> bool {
+    let .Some(token) = given else { return false }
+    if browser.is_empty() || token.len() > 128 { return false }
+    std.crypto.ct_eq(std.bytes.of_str(token), std.bytes.of_str(csrf_token(key, browser, action)))
+}
+
+/// The path of a URL without its trailing slash: where an issuer or site is mounted. Empty at the root.
+priv fn mount_of(url: str) -> str {
+    let from = (url.find("://") ?? 0) + 3
+    let at = url[from..].find("/") ?? return ""
+    let path = url[from + at..].clone()
+    while path.ends_with("/") { path = path[..path.len() - 1].clone() }
+    path
+}
+
+/// Scheme and authority of a URL.
+priv fn origin_of(url: str) -> str {
+    let from = (url.find("://") ?? 0) + 3
+    let end = url[from..].find("/") ?? url.len() - from
+    url[..from + end].clone()
+}

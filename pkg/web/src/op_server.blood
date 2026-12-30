@@ -1,0 +1,653 @@
+/// A complete provider on `http`: every endpoint of `serotype.op`, the pages in between, and the session
+/// that carries a user from one to the next.
+///
+/// `OpApp.add_routes` and `OpApp.handle` fit into an `http.Exchange` of your own, below any path; the
+/// layers `OpExchange` and `OpWorker` serve the provider alone. State the specifications define is behind
+/// `serotype.op.Ports`. What is kept here belongs to the pages: requests waiting for their user, attempts
+/// counted for rate limits, and messages to deliver. Losing it costs nobody more than a new sign-in.
+namespace serotype.web
+
+pub struct OpOptions {
+    /// What passwords were hashed with; an unknown user name costs the same.
+    pub password_cost: serotype.op.PasswordCost = serotype.op.PasswordCost {}
+    pub session_ttl_secs: u64 = 28_800
+    /// How long a user may take to sign in or to decide.
+    pub page_ttl_secs: u64 = 600
+    /// Failed sign-ins one user name, and wrong device codes one user, may have in a window.
+    pub max_attempts: u64 = 10
+    pub attempt_window_secs: u64 = 300
+    /// The authentication context a password reaches, as named in `acr_values_supported`.
+    pub password_acr: Option<str> = .None
+    /// Fetches the `jwks_uri` and `sector_identifier_uri` of clients that register themselves. The
+    /// addresses are the client's to choose, so `http.Client` must refuse private ones.
+    pub fetch_documents: bool = false
+    /// Starts the names of the cookies. Give each provider on one host its own.
+    pub cookie_prefix: str = "serotype"
+}
+
+/// How many entries each table below holds at most. The oldest makes room for a new one.
+priv const MAX_ENTRIES: u64 = 10_000
+priv const MAX_QUEUED: u64 = 1_024
+
+/// What a browser is in the middle of.
+priv enum Step {
+    Login { pending: serotype.op.PendingAuthz }
+    /// `sub` saw the page. If somebody else is signed in by the time of the answer, it does not count.
+    Consent { pending: serotype.op.PendingAuthz, sub: str }
+    Logout { pending: serotype.op.PendingLogout }
+    /// Signing in to reach the device page.
+    Device { user_code: str }
+}
+
+priv struct Waiting { pub browser: str, pub step: Step, pub expires_at: i64 }
+
+@derive(Copy)
+priv struct Attempts { pub count: u64, pub since: i64 }
+
+priv struct PageState {
+    pub waiting: std.SecureMap<str, Waiting>
+    pub attempts: std.SecureMap<str, Attempts>
+    pub ciba: Vec<serotype.op.CibaPrompt>
+    pub pruned_at: i64
+}
+
+priv struct Inner { pub state: std.sync.Mutex<PageState>, pub outbox: std.sync.Channel<serotype.core.HttpRequest> }
+
+/// The provider and the state of its pages. A counted handle: `share` it with every task that uses it,
+/// and `release` each.
+pub struct OpApp {
+    pub server: serotype.op.Server
+    pub options: OpOptions
+    /// The path of the issuer, below which everything is. Empty at the root.
+    pub mount: str
+    priv origin: str
+    priv csrf_key: std.Redacted<Vec<u8>>
+    priv inner: std.sync.Shared<Inner>
+}
+
+/// `csrf_key` is 32 fresh random bytes. The server's `device_verification_uri` has to stay the default.
+pub fn OpApp.new(move server: serotype.op.Server, options: OpOptions, csrf_key: std.Redacted<Vec<u8>>) -> OpApp {
+    let key = server.config.map_key
+    let state = PageState { waiting: std.SecureMap.with_key<str, Waiting>(key), attempts: std.SecureMap.with_key<str, Attempts>(key), ciba: [], pruned_at: 0 }
+    let inner = Inner { state: std.sync.Mutex.new(move state), outbox: std.sync.Channel.new<serotype.core.HttpRequest>(MAX_QUEUED) }
+    OpApp { mount: mount_of(server.config.issuer), origin: origin_of(server.config.issuer), server, options: options.clone(), csrf_key: csrf_key.clone(), inner: std.sync.Shared.new(move inner) }
+}
+
+pub fn OpApp.share(app: OpApp) -> OpApp {
+    OpApp { server: app.server.clone(), options: app.options.clone(), mount: app.mount.clone(), origin: app.origin.clone(), csrf_key: app.csrf_key.clone(), inner: app.inner.share() }
+}
+
+pub fn OpApp.release(move app: OpApp) {
+    let OpApp { inner, .. } = move app
+    std.sync.Shared.release_with(move inner) { move i =>
+        let Inner { state, outbox } = move i
+        let _ = std.sync.Mutex.into_inner(move state)
+        outbox.close_drain { move _r => () }
+    }
+}
+
+priv fn OpApp.with_state<R>(app: OpApp, f: |mut PageState| -> R) -> R { app.inner.with { i => i.state.with(f) } }
+
+// Routes.
+
+/// Adds every route of the provider, numbered from `first_id` up, and returns the next free number. The
+/// ones that hash passwords or fetch documents run on `http.WorkerLane` when there is one.
+pub fn OpApp.add_routes(app: OpApp, mut b: http.RouterBuilder, first_id: u32) -> u32 fails { http.RouteConflict } {
+    let p = app.server.config.paths
+    let m = app.mount
+    let id = first_id
+    for path in ["$m${p.discovery}", p.webfinger.clone(), "$m${p.jwks}", "$m${p.authorize}", "$m${p.userinfo}", "$m${p.logout}", "$m/login", "$m/consent", "$m/device", "$m/serotype.css", "$m${p.register}/{client}"] {
+        b.add_with_plan(.Get, path, id, .Discard)?
+        id += 1
+    }
+    let form: http.BodyPlan = .Buffer { max_bytes: .Some(65_536) }
+    for path in [p.authorize.clone(), p.userinfo.clone(), p.logout.clone(), p.par.clone(), p.token.clone(), p.introspect.clone(), p.revoke.clone(), p.device_authorization.clone(), p.backchannel_authentication.clone(), "/consent", "/device", "/logout/confirm"] {
+        b.add_with_plan(.Post, "$m$path", id, form)?
+        id += 1
+    }
+    b.add_with_plan(.Post, "$m/login", id, .Worker { max_bytes: .Some(16_384) })?
+    b.add_with_plan(.Post, "$m${p.register}", id + 1, .Worker { max_bytes: .Some(65_536) })?
+    b.add_with_plan(.Put, "$m${p.register}/{client}", id + 2, .Worker { max_bytes: .Some(65_536) })?
+    b.add_with_plan(.Delete, "$m${p.register}/{client}", id + 3, .Discard)?
+    id + 4
+}
+
+/// Whether a path is the provider's, to tell its requests from those of the rest of a site.
+pub fn OpApp.serves(app: OpApp, path: [u8]) -> bool {
+    let .Ok(text) = (try { std.text.from_utf8(path.to_vec())? }) else { return false }
+    text == app.server.config.paths.webfinger || text.starts_with("${app.mount}/")
+}
+
+/// The provider alone: every route and nothing else.
+pub layer OpExchange(app: OpApp): http.Exchange needs { serotype.op.Ports, std.sys.Clock, std.sys.Random, std.Log, http.Client } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { let _ = app.add_routes(mut b, 1)? }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(r) { return .Reply(r) }
+        .Reply(app.handle(req, body))
+    }
+}
+
+/// The same on the threads of an `http.WorkerPool`, for the routes that go there.
+pub layer OpWorker(app: OpApp): http.WorkerHandler needs { serotype.op.Ports, std.sys.Clock, std.sys.Random, std.Log, http.Client } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome { .Reply(app.handle(req, body)) }
+}
+
+/// Seconds since 1970, as every function of this library counts.
+pub fn now_secs() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+// One request.
+
+/// A request with who sent it, and what the answer has to add.
+priv struct Visit {
+    pub req: serotype.core.HttpRequest
+    pub now: i64
+    pub rng: serotype.core.Entropy
+    /// Names this browser, whoever is signed in. Pages answer to the browser they were shown in.
+    pub browser: Option<str>
+    pub session_id: Option<str>
+    pub cookies: Vec<str>
+}
+
+/// Answers one request to the provider. A failure of a store or of the system's randomness is logged and
+/// becomes a 503.
+pub fn OpApp.handle(app: OpApp, req: http.Request, body: http.CompletedBody) -> http.Response needs { serotype.op.Ports, std.sys.Clock, std.sys.Random, std.Log, http.Client } {
+    app.handle_with_cert(req, body, .None)
+}
+
+/// `handle` for a connection on which the client has presented this certificate, in DER, and the TLS
+/// layer has verified that it holds the key.
+pub fn OpApp.handle_with_cert(app: OpApp, req: http.Request, body: http.CompletedBody, client_cert: Option<Vec<u8>>) -> http.Response needs { serotype.op.Ports, std.sys.Clock, std.sys.Random, std.Log, http.Client } {
+    let .Ok(asked) = (try { core_request(req, body, app.origin, client_cert)? }) else { return app.message(400, "This request cannot be read", "The address or a header is malformed.", .None) }
+    app.answer(asked)
+}
+
+/// `handle` for a request that is a plain value already.
+pub fn OpApp.answer(app: OpApp, req: serotype.core.HttpRequest) -> http.Response needs { serotype.op.Ports, std.sys.Clock, std.sys.Random, std.Log, http.Client } {
+    let why = try {
+        let rng = serotype.core.Entropy.new(std.sys.Random.bytes(32)?)?
+        let now = now_secs()
+        app.prune(now)?
+        let visit = Visit { browser: read_cookie(req, app.cookie_name("browser")), session_id: read_cookie(req, app.cookie_name("session")), req: req.clone(), now, rng, cookies: [] }
+        let out = app.route(mut visit)?
+        for line in visit.cookies { out = out.with_added_header("Set-Cookie", line) }
+        return out
+    } catch {
+        serotype.op.StoreError { why } => "store failed: $why"
+        std.os.Errno { .. } => "no random bytes"
+        e => e.message()
+    }
+    std.Log.error("request failed", [.Str("why", why)])
+    app.message(503, "Something went wrong here", "Please try again in a moment.", .None)
+}
+
+priv fn OpApp.prune(app: OpApp, now: i64) needs { serotype.op.GrantStore } fails { serotype.op.StoreError } {
+    let window = app.options.attempt_window_secs.to_i64()
+    let due = app.with_state { mut s =>
+        if now - s.pruned_at < 60 { return false }
+        s.pruned_at = now
+        s.waiting.retain { _, w => w.expires_at > now }
+        s.attempts.retain { _, a => now - a.since < window }
+        s.ciba.retain { p => p.expires_at > now }
+        true
+    }
+    if due { serotype.op.GrantStore.prune(now)? }
+}
+
+priv fn path_below(url: str, mount: str) -> str {
+    let end = url.find("?") ?? url.len()
+    let from = (url.find("://") ?? 0) + 3
+    let at = url[from..end].find("/") ?? return "/"
+    let path = url[from + at..end].clone()
+    if path.starts_with(mount) { path[mount.len()..].clone() } else { path }
+}
+
+priv fn OpApp.route(app: OpApp, mut visit: Visit) -> http.Response needs { serotype.op.Ports, std.Log, http.Client } fails { serotype.op.StoreError } {
+    let get = visit.req.method is .Get | .Head
+    let post = visit.req.method is .Post
+    match path_below(visit.req.url, app.mount) {
+        "/serotype.css" if get => stylesheet()
+        "/login" if get => app.show_login(mut visit, .None, 200)?
+        "/login" if post => app.sign_in(mut visit)?
+        "/consent" if get => app.show_consent(mut visit)?
+        "/consent" if post => app.decide_consent(mut visit)?
+        "/device" if get => app.show_device(mut visit, "", .None, 200)?
+        "/device" if post => app.decide_device(mut visit)?
+        "/logout/confirm" if post => app.decide_logout(mut visit)?
+        path => {
+            let entropy = visit.rng.bytes()
+            let outcome = app.server.handle(visit.req, visit.session_id, visit.now, entropy)
+            if outcome is .NeedsDocuments(urls) { return app.register_with(mut visit, urls)? }
+            let page = path == app.server.config.paths.authorize || path == app.server.config.paths.logout
+            app.settle(mut visit, outcome, page)?
+        }
+    }
+}
+
+/// Turns an outcome into a response. `page` says that a person is looking, not a client.
+priv fn OpApp.settle(app: OpApp, mut visit: Visit, outcome: serotype.op.Outcome, page: bool) -> http.Response needs { serotype.op.ClientStore, serotype.op.SessionStore, std.Log } fails { serotype.op.StoreError } {
+    match outcome {
+        .Respond(response) => app.respond(response, page)
+        .Failed { response, why } => {
+            std.Log.error("provider failed", [.Str("why", why)])
+            app.respond(response, page)
+        }
+        .NeedsLogin(pending) => app.pause(mut visit, .Login(pending.clone()), "/login")
+        .NeedsConsent(pending) => {
+            let .Some(session) = live_session(visit)? else { return app.pause(mut visit, .Login(pending.clone()), "/login") }
+            app.pause(mut visit, .Consent { pending: pending.clone(), sub: session.sub.clone() }, "/consent")
+        }
+        .NeedsLogoutConfirmation(pending) => {
+            let txn = app.keep(mut visit, .Logout(pending.clone()))
+            let client_name: Option<str> = .None
+            if pending.client_id is .Some(id) { client_name = .Some(name_of_client(id)?) }
+            logout_page(LogoutPage { styles: app.styles(), action: "${app.mount}/logout/confirm?txn=$txn", csrf: app.csrf(visit, "logout:$txn"), client_name, form_target: pending.redirect_to.clone() })
+        }
+        .LoggedOut { response, backchannel } => {
+            for message in backchannel { app.queue(message) }
+            app.forget_session(mut visit)
+            // With neither a client to return to nor one to tell, the page is all there is.
+            let bare = response.status == 200 && (try { response.header("Content-Security-Policy")? }) is .Ok(.Some(csp)) && csp.contains("frame-src 'none'")
+            if bare { app.message(200, "You are signed out", "You can close this window.", .None) } else { http_response(response) }
+        }
+        .BackchannelStarted { response, request } => {
+            app.with_state { mut s =>
+                if s.ciba.len() >= MAX_ENTRIES { s.ciba = s.ciba[1..].to_vec() }
+                s.ciba.push(request.clone())
+            }
+            http_response(response)
+        }
+        .NeedsDocuments(_) => refused_registration("this provider does not fetch documents; send jwks instead of jwks_uri")
+    }
+}
+
+/// An error on the way to the browser becomes a page. It is what stands between a user and a link with a
+/// wrong `redirect_uri`, so it leads nowhere.
+priv fn OpApp.respond(app: OpApp, response: serotype.core.HttpResponse, page: bool) -> http.Response {
+    if !page || response.status < 400 || response.status == 405 { return http_response(response) }
+    let detail: Option<str> = .None
+    if (try { serotype.core.OAuthError.parse(response.body)? }) is .Ok(e) { detail = .Some(if e.description is .Some(d) { "${e.code.name()}: $d" } else { e.code.name() }) }
+    app.message(response.status, "This link does not work", "The application that sent you here made a request this provider cannot accept. Go back and try again, or tell the people who run the application.", detail)
+}
+
+priv fn OpApp.message(app: OpApp, status: u16, title: str, text: str, detail: Option<str>) -> http.Response {
+    message_page(MessagePage { styles: app.styles(), status, title: title.clone(), text: text.clone(), detail: detail.clone() })
+}
+
+priv fn OpApp.styles(app: OpApp) -> str { "${app.mount}/serotype.css" }
+
+priv fn OpApp.redirect(app: OpApp, path: str) -> http.Response { http.Response.empty(303).with_header("Location", "${app.origin}${app.mount}$path").with_header("Cache-Control", "no-store") }
+
+// Browser and session.
+
+/// `__Host-` keeps other hosts of the domain from setting the cookie. It needs TLS and `Path=/`.
+priv fn OpApp.cookie_name(app: OpApp, what: str) -> str {
+    let plain = "${app.options.cookie_prefix}-$what"
+    if app.cookie_scope().secure { "__Host-$plain" } else { plain }
+}
+
+priv fn OpApp.cookie_scope(app: OpApp) -> CookieScope {
+    let scope = CookieScope.new(app.origin, app.mount)
+    if scope.secure { scope.path = "/" }
+    scope
+}
+
+priv fn OpApp.set(app: OpApp, mut visit: Visit, what: str, value: str) {
+    if set_cookie(app.cookie_name(what), value, app.cookie_scope(), .None) is .Some(line) { visit.cookies.push(line) }
+}
+
+priv fn OpApp.forget_session(app: OpApp, mut visit: Visit) {
+    visit.session_id = .None
+    if clear_cookie(app.cookie_name("session"), app.cookie_scope()) is .Some(line) { visit.cookies.push(line) }
+}
+
+priv fn OpApp.csrf(app: OpApp, visit: Visit, action: str) -> str { csrf_token(app.csrf_key, visit.browser ?? "", action) }
+
+priv fn OpApp.csrf_ok(app: OpApp, visit: Visit, form: serotype.core.Params, action: str) -> bool { check_csrf_token(app.csrf_key, visit.browser ?? "", action, form.get("csrf")) }
+
+priv fn OpApp.refused(app: OpApp) -> http.Response { app.message(403, "This form is not valid", "It was not sent from this provider's own page, or your browser does not keep cookies. Nothing was changed.", .None) }
+
+priv fn OpApp.expired(app: OpApp) -> http.Response { app.message(400, "This page has expired", "Go back to the application and start again.", .None) }
+
+/// The session of the cookie while it lasts.
+priv fn live_session(visit: Visit) -> Option<serotype.op.Session> needs { serotype.op.SessionStore } fails { serotype.op.StoreError } {
+    let .Some(id) = visit.session_id else { return .None }
+    let found = serotype.op.SessionStore.find_session(id)?
+    if found is .Some(s) && s.expires_at > visit.now { found } else { .None }
+}
+
+/// Keeps a step for this browser and returns its name.
+priv fn OpApp.keep(app: OpApp, mut visit: Visit, step: Step) -> str {
+    let browser = match visit.browser {
+        .Some(id) => id.clone()
+        .None => {
+            let id = visit.rng.token()
+            app.set(mut visit, "browser", id)
+            visit.browser = .Some(id.clone())
+            id
+        }
+    }
+    let txn = visit.rng.token()
+    let until = visit.now + app.options.page_ttl_secs.to_i64()
+    app.with_state { mut s =>
+        if s.waiting.len() >= MAX_ENTRIES {
+            let oldest: Option<str> = .None
+            let at: i64 = 0
+            s.waiting.for_each { k, w => if oldest.is_none() || w.expires_at < at {
+                oldest = .Some(k.clone())
+                at = w.expires_at
+            } }
+            if oldest is .Some(k) { let _ = s.waiting.remove(k) }
+        }
+        s.waiting.insert(txn.clone(), Waiting { browser: browser.clone(), step: step.clone(), expires_at: until })
+    }
+    txn
+}
+
+priv fn OpApp.pause(app: OpApp, mut visit: Visit, step: Step, path: str) -> http.Response {
+    let txn = app.keep(mut visit, step)
+    app.redirect("$path?txn=$txn")
+}
+
+priv fn txn_of(visit: Visit) -> str { if (try { visit.req.query()? }) is .Ok(q) { q.get("txn") ?? "" } else { "" } }
+
+/// The step the URL names, if it is this browser's.
+priv fn OpApp.waiting(app: OpApp, visit: Visit) -> Option<Step> {
+    let .Some(browser) = visit.browser else { return .None }
+    let txn = txn_of(visit)
+    let now = visit.now
+    let found = app.with_state { mut s => s.waiting.get_cloned(txn) }
+    if found is .Some(w) && w.expires_at > now && std.crypto.ct_eq(std.bytes.of_str(w.browser), std.bytes.of_str(browser)) { .Some(w.step.clone()) } else { .None }
+}
+
+/// Uses the step up. False when another request was faster.
+priv fn OpApp.finish(app: OpApp, visit: Visit) -> bool {
+    let txn = txn_of(visit)
+    app.with_state { mut s => s.waiting.remove(txn).is_some() }
+}
+
+priv fn name_of_client(client_id: str) -> str needs { serotype.op.ClientStore } fails { serotype.op.StoreError } {
+    let found = serotype.op.ClientStore.find_client(client_id)?
+    if found is .Some(c) && c.metadata.client_name is .Some(name) { name.clone() } else { client_id.clone() }
+}
+
+priv fn name_of_user(sub: str) -> str needs { serotype.op.UserStore } fails { serotype.op.StoreError } {
+    let .Some(user) = serotype.op.UserStore.find_user(sub)? else { return sub.clone() }
+    user.claims.name ?? user.username.clone()
+}
+
+// Rate limits.
+
+/// Counts an attempt before it is made, so that many at once cannot slip through. False when there were
+/// too many.
+priv fn OpApp.attempt(app: OpApp, key: str, now: i64) -> bool {
+    let (most, window) = (app.options.max_attempts, app.options.attempt_window_secs.to_i64())
+    app.with_state { mut s =>
+        let seen = s.attempts.get_cloned(key) ?? Attempts { count: 0, since: now }
+        if now - seen.since >= window { seen = Attempts { count: 0, since: now } }
+        if seen.count >= most { return false }
+        if s.attempts.len() >= MAX_ENTRIES && !s.attempts.contains(key) {
+            let oldest: Option<str> = .None
+            let at: i64 = 0
+            s.attempts.for_each { k, a => if oldest.is_none() || a.since < at {
+                oldest = .Some(k.clone())
+                at = a.since
+            } }
+            if oldest is .Some(k) { let _ = s.attempts.remove(k) }
+        }
+        seen.count += 1
+        s.attempts.insert(key.clone(), seen)
+        true
+    }
+}
+
+priv fn OpApp.forgive(app: OpApp, key: str) { app.with_state { mut s => { let _ = s.attempts.remove(key) } } }
+
+// Signing in.
+
+priv fn OpApp.show_login(app: OpApp, mut visit: Visit, error: Option<str>, status: u16) -> http.Response needs { serotype.op.ClientStore } fails { serotype.op.StoreError } {
+    let .Some(step) = app.waiting(visit) else { return app.expired() }
+    let txn = txn_of(visit)
+    let page = LoginPage { styles: app.styles(), action: "${app.mount}/login?txn=$txn", csrf: app.csrf(visit, "login:$txn"), error: error.clone(), status }
+    match step {
+        .Login(pending) => {
+            page.client_name = .Some(name_of_client(pending.client_id)?)
+            page.login_hint = pending.login_hint.clone()
+            page.form_target = .Some(pending.redirect_uri.clone())
+        }
+        .Device(_) => {}
+        _ => return app.expired()
+    }
+    login_page(page)
+}
+
+priv fn OpApp.sign_in(app: OpApp, mut visit: Visit) -> http.Response needs { serotype.op.Ports, std.Log } fails { serotype.op.StoreError } {
+    let .Ok(form) = (try { visit.req.form()? }) else { return app.refused() }
+    if !app.csrf_ok(visit, form, "login:${txn_of(visit)}") { return app.refused() }
+    let .Some(step) = app.waiting(visit) else { return app.expired() }
+    if !(step is .Login(_) | .Device(_)) { return app.expired() }
+    let name = form.get("username") ?? ""
+    let limit = "login:${std.text.ascii_lower_str(name.trim())}"
+    if name.len() > 256 || !app.attempt(limit, visit.now) {
+        std.Log.warn("sign-in refused: too many attempts")
+        return app.show_login(mut visit, .Some("Too many attempts. Wait a few minutes and try again."), 429)?.with_header("Retry-After", "${app.options.attempt_window_secs}")
+    }
+    let password = std.Redacted.new(form.get("password") ?? "")
+    let .Some(user) = serotype.op.authenticate_password(name, password, app.options.password_cost)? else {
+        std.Log.warn("sign-in failed")
+        return app.show_login(mut visit, .Some("The user name or password is not right."), 403)?
+    }
+    app.forgive(limit)
+    if !app.finish(visit) { return app.expired() }
+    app.open_session(mut visit, user.sub)?
+    match step {
+        .Login(pending) => {
+            let entropy = visit.rng.bytes()
+            app.settle(mut visit, serotype.op.complete_authorization(app.server, pending, visit.session_id, visit.now, entropy), true)?
+        }
+        .Device(user_code) => app.redirect(if user_code.is_empty() { "/device" } else { "/device?user_code=${serotype.core.percent_encode(user_code)}" })
+        _ => app.expired()
+    }
+}
+
+/// Starts the user's session. The same user signing in again keeps the old one, so clients that know it
+/// still hear of its end. Another user's is ended first.
+priv fn OpApp.open_session(app: OpApp, mut visit: Visit, sub: str) needs { serotype.op.Ports, std.Log } fails { serotype.op.StoreError } {
+    let session = serotype.op.Session { session_id: visit.rng.token(), sub: sub.clone(), auth_time: visit.now, acr: app.options.password_acr.clone(), amr: ["pwd"], expires_at: visit.now + app.options.session_ttl_secs.to_i64() }
+    if live_session(visit)? is .Some(old) {
+        if old.sub == sub {
+            session.session_id = old.session_id.clone()
+            session.clients = old.clients.clone()
+        } else {
+            let entropy = visit.rng.bytes()
+            match serotype.op.confirm_logout(app.server, serotype.op.PendingLogout {}, old.session_id, visit.now, entropy) {
+                .LoggedOut { backchannel, .. } => for message in backchannel { app.queue(message) }
+                .Failed { why, .. } => std.Log.error("ending a session failed", [.Str("why", why)])
+                _ => {}
+            }
+        }
+    }
+    serotype.op.SessionStore.save_session(session)?
+    app.set(mut visit, "session", session.session_id)
+    visit.session_id = .Some(session.session_id.clone())
+}
+
+// Consent.
+
+priv fn claim_names(request: serotype.core.ClaimsRequest) -> Vec<str> {
+    let out: Vec<str> = []
+    for list in [request.userinfo.clone(), request.id_token.clone()] {
+        for entry in list {
+            // These are about the sign-in, not the user.
+            if entry.name == "sub" || entry.name == "acr" || entry.name == "auth_time" || entry.name == "amr" || out.contains(entry.name) { continue }
+            out.push(entry.name.clone())
+        }
+    }
+    out
+}
+
+priv fn OpApp.show_consent(app: OpApp, mut visit: Visit) -> http.Response needs { serotype.op.ClientStore, serotype.op.UserStore } fails { serotype.op.StoreError } {
+    let .Some(.Consent { pending, sub }) = app.waiting(visit) else { return app.expired() }
+    let txn = txn_of(visit)
+    consent_page(ConsentPage {
+        styles: app.styles(), action: "${app.mount}/consent?txn=$txn", csrf: app.csrf(visit, "consent:$txn"), client_name: name_of_client(pending.client_id)?, user_name: name_of_user(sub)?,
+        scopes: pending.scopes.clone(), claims: claim_names(pending.claims), form_target: .Some(pending.redirect_uri.clone()),
+    })
+}
+
+priv fn OpApp.decide_consent(app: OpApp, mut visit: Visit) -> http.Response needs { serotype.op.Ports, std.Log } fails { serotype.op.StoreError } {
+    let .Ok(form) = (try { visit.req.form()? }) else { return app.refused() }
+    if !app.csrf_ok(visit, form, "consent:${txn_of(visit)}") { return app.refused() }
+    let .Some(.Consent { pending, sub }) = app.waiting(visit) else { return app.expired() }
+    let approved = match form.get("decision") ?? "" {
+        "approve" => true
+        "deny" => false
+        _ => return app.refused()
+    }
+    if !app.finish(visit) { return app.expired() }
+    let entropy = visit.rng.bytes()
+    if !approved { return app.settle(mut visit, serotype.op.deny_authorization(app.server, pending, visit.now, entropy), true)? }
+    let same = live_session(visit)? is .Some(s) && s.sub == sub
+    let outcome = if same { serotype.op.grant_consent(app.server, pending, [], visit.session_id, visit.now, entropy) } else { serotype.op.complete_authorization(app.server, pending, visit.session_id, visit.now, entropy) }
+    app.settle(mut visit, outcome, true)?
+}
+
+// Signing out.
+
+priv fn OpApp.decide_logout(app: OpApp, mut visit: Visit) -> http.Response needs { serotype.op.Ports, std.Log } fails { serotype.op.StoreError } {
+    let .Ok(form) = (try { visit.req.form()? }) else { return app.refused() }
+    if !app.csrf_ok(visit, form, "logout:${txn_of(visit)}") { return app.refused() }
+    let .Some(.Logout(pending)) = app.waiting(visit) else { return app.expired() }
+    if !app.finish(visit) { return app.expired() }
+    if form.get("decision") != .Some("confirm") { return app.message(200, "You are still signed in", "Nothing was changed. You can close this window.", .None) }
+    let entropy = visit.rng.bytes()
+    app.settle(mut visit, serotype.op.confirm_logout(app.server, pending, visit.session_id ?? "", visit.now, entropy), true)?
+}
+
+// Devices.
+
+priv fn OpApp.show_device(app: OpApp, mut visit: Visit, typed: str, error: Option<str>, status: u16) -> http.Response needs { serotype.op.SessionStore, serotype.op.UserStore } fails { serotype.op.StoreError } {
+    let .Ok(query) = (try { visit.req.query()? }) else { return app.expired() }
+    let linked = query.get("user_code") ?? ""
+    let user_code = if typed.is_empty() { linked } else { typed.clone() }
+    if user_code.len() > 64 { user_code = "" }
+    let .Some(session) = live_session(visit)? else { return app.pause(mut visit, .Device(user_code), "/login") }
+    if visit.browser.is_none() {
+        let id = visit.rng.token()
+        app.set(mut visit, "browser", id)
+        visit.browser = .Some(id)
+    }
+    device_page(DevicePage { styles: app.styles(), action: "${app.mount}/device", csrf: app.csrf(visit, "device:${session.session_id}"), user_name: name_of_user(session.sub)?, user_code, error: error.clone(), status })
+}
+
+/// Two steps: the code brings up what the device asks for, and only that page can approve it. Its token
+/// covers the code, so nothing is approved unseen.
+priv fn OpApp.decide_device(app: OpApp, mut visit: Visit) -> http.Response needs { serotype.op.Ports, std.Log } fails { serotype.op.StoreError } {
+    let .Ok(form) = (try { visit.req.form()? }) else { return app.refused() }
+    let .Some(session) = live_session(visit)? else { return app.pause(mut visit, .Device(""), "/login") }
+    let user_code = form.get("user_code") ?? ""
+    let decision = form.get("decision") ?? "review"
+    let shown = "device:${session.session_id}:${serotype.core.normalize_user_code(user_code)}"
+    if !app.csrf_ok(visit, form, if decision == "review" { "device:${session.session_id}" } else { shown }) { return app.refused() }
+    let limit = "device:${session.sub}"
+    if user_code.len() > 64 || !app.attempt(limit, visit.now) {
+        std.Log.warn("device code refused: too many attempts")
+        return app.show_device(mut visit, user_code, .Some("Too many attempts. Wait a few minutes and try again."), 429)?.with_header("Retry-After", "${app.options.attempt_window_secs}")
+    }
+    let unknown = "There is no such code, or it has expired. Check what your device shows."
+    let .Some(found) = serotype.op.find_device_request(user_code, visit.now)? else { return app.show_device(mut visit, user_code, .Some(unknown), 400)? }
+    app.forgive(limit)
+    let outcome = try {
+        match decision {
+            "approve" => {
+                serotype.op.approve_device_code(user_code, session.authentication(), visit.now)?
+                app.message(200, "Your device is connected", "You can close this window and go back to it.", .None)
+            }
+            "deny" => {
+                serotype.op.deny_device_code(user_code, visit.now)?
+                app.message(200, "Your device was not connected", "You can close this window.", .None)
+            }
+            _ => device_consent_page(DeviceConsentPage { styles: app.styles(), action: "${app.mount}/device", csrf: app.csrf(visit, shown), client_name: name_of_client(found.client_id)?, user_name: name_of_user(session.sub)?, user_code: user_code.clone(), scopes: found.scopes.clone() })
+        }
+    } catch {
+        serotype.op.StoreError { why } => fail serotype.op.StoreError { why }
+        serotype.core.OAuthError { .. } => app.show_device(mut visit, user_code, .Some(unknown), 400)?
+    }
+    outcome
+}
+
+// CIBA.
+
+/// The requests that wait for a user's approval on another device. How that user is reached and proves who
+/// they are is not part of this package: an operator's page or an app's API calls `decide_ciba`.
+pub fn OpApp.pending_ciba(app: OpApp) -> Vec<serotype.op.CibaPrompt> { app.with_state { mut s => s.ciba.clone() } }
+
+/// Approves or refuses in the name of the user the request is for, who must have authenticated just now.
+/// The client's notification, if it wants one, is queued. False when nothing waits under that name.
+pub fn OpApp.decide_ciba(app: OpApp, auth_req_id: std.Redacted<str>, approve: bool, acr: Option<str>, amr: Vec<str>) -> bool needs { serotype.op.Ports, std.sys.Clock, std.sys.Random, std.Log } {
+    let taken = app.with_state { mut s =>
+        let found: Option<serotype.op.CibaPrompt> = .None
+        let rest: Vec<serotype.op.CibaPrompt> = []
+        for p in s.ciba { if p.auth_req_id.eq_str(auth_req_id.expose().to_owned()) { found = .Some(p.clone()) } else { rest.push(p.clone()) } }
+        s.ciba = rest
+        found
+    }
+    let .Some(prompt) = taken else { return false }
+    let now = now_secs()
+    let why = try {
+        let notice = if approve { serotype.op.approve_ciba_request(app.server, auth_req_id, serotype.op.Authentication { sub: prompt.sub.clone(), auth_time: now, acr: acr.clone(), amr: amr.clone() }, now, std.sys.Random.bytes(32)?)? } else { serotype.op.deny_ciba_request(auth_req_id, now)? }
+        if notice is .Some(message) { app.queue(message) }
+        return true
+    } catch {
+        serotype.op.StoreError { why } => why
+        serotype.core.OAuthError { code, .. } => code.name()
+        std.os.Errno { .. } => "no random bytes"
+        e => e.message()
+    }
+    std.Log.warn("CIBA decision not recorded", [.Str("why", why)])
+    false
+}
+
+// Registration with documents.
+
+priv fn OpApp.register_with(app: OpApp, mut visit: Visit, urls: Vec<str>) -> http.Response needs { serotype.op.Ports, std.Log, http.Client } fails { serotype.op.StoreError } {
+    if !app.options.fetch_documents { return app.settle(mut visit, .NeedsDocuments(urls.clone()), false)? }
+    let documents: Vec<serotype.op.FetchedDocument> = []
+    for url in urls {
+        let fetched: Option<serotype.core.HttpResponse> = try { exchange(serotype.core.HttpRequest.get(url))? }
+        let .Some(resp) = fetched else { return refused_registration("a document this registration refers to cannot be fetched") }
+        if resp.status != 200 { return refused_registration("a document this registration refers to cannot be fetched") }
+        documents.push(serotype.op.FetchedDocument { url: url.clone(), body: resp.body })
+    }
+    let entropy = visit.rng.bytes()
+    app.settle(mut visit, serotype.op.complete_registration(app.server, visit.req, documents, visit.now, entropy), false)?
+}
+
+priv fn refused_registration(why: str) -> http.Response { http_response(serotype.core.OAuthError.new(.InvalidClientMetadata, why).to_response()) }
+
+// Messages to clients.
+
+/// Leaves a message for `run_outbox`. When clients are so slow that the queue is full it is dropped: a
+/// provider must not stop serving because a client does not answer.
+priv fn OpApp.queue(app: OpApp, message: serotype.core.HttpRequest) needs { std.Log } {
+    let sent = app.inner.with { i => i.outbox.try_send(message.clone()).is_ok() }
+    if !sent { std.Log.warn("message to a client dropped", [.Str("url", message.url)]) }
+}
+
+/// Delivers logout tokens and CIBA notifications until `close`. Run it in a task of its own, or in several
+/// so that one slow client does not hold up the others. The requests must not run on the thread that
+/// serves: a client on this same server could then never answer.
+pub fn OpApp.run_outbox(app: OpApp) needs { http.Client, std.Log } {
+    loop {
+        let next = app.inner.with { i => try { i.outbox.recv()? } }
+        let .Ok(message) = next else { return }
+        let why = try { if post_backchannel_logout(message)? { continue } else { "the client refused it" } } catch {
+            http.ClientError.Request { kind, .. } => "$kind"
+            http.ClientError.Response { kind, .. } => "$kind"
+            e => e.message()
+        }
+        std.Log.warn("message to a client failed", [.Str("url", message.url), .Str("why", why)])
+    }
+}
+
+/// Lets `run_outbox` return once it has delivered what is queued.
+pub fn OpApp.close(app: OpApp) { app.inner.with { i => i.outbox.close() } }

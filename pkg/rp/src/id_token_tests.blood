@@ -1,0 +1,111 @@
+/// Every check of an ID Token, each with a token that is wrong in just that way.
+namespace serotype.rp
+
+priv fn judged(token: str, rules: IdTokenRules) -> Result<VerifiedIdToken, RpError> fails { serotype.jose.JoseError } {
+    let keys = op_jwks()?
+    try { verify_id_token(client(), provider(), keys, token, rules, NOW)? }
+}
+
+test "a good ID Token, with what it says" {
+    let token = id_token([("nonce", "\"n1\""), ("auth_time", "${NOW - 5}"), ("acr", "\"gold\""), ("amr", "[\"pwd\",\"otp\"]"), ("sid", "\"s1\""), ("email", "\"alice@example.com\""), ("at_hash", hash_of(ACCESS)?)])?
+    let v = judged(token, IdTokenRules { nonce: .Some("n1"), max_age: .Some(10), access_token: .Some(ACCESS) })?
+    let .Ok(t) = v else { fail RpError.NonceMismatch }
+    assert t.sub == "alice" && t.nonce == .Some("n1") && t.auth_time == .Some(NOW - 5) && t.acr == .Some("gold") && t.amr == ["pwd", "otp"] && t.sid == .Some("s1") && t.token == token && t.alg is .ES256
+    assert t.user_claims(client())?.email == .Some("alice@example.com")
+}
+
+test "claims that make an ID Token unacceptable" {
+    for (name, value) in [
+        ("iss", "\"https://evil.example\""), ("iss", ""), ("iss", "\"https://op.example/\""), ("aud", "\"c2\""), ("aud", ""), ("aud", "[]"), ("sub", ""), ("sub", "\"\""), ("sub", "7"), ("exp", ""), ("exp", "${NOW - 61}"),
+        ("exp", "\"soon\""), ("iat", ""), ("iat", "${NOW + 61}"), ("nbf", "${NOW + 61}"), ("nonce", "\"stray\""), ("azp", "\"c2\""), ("aud", "[\"c1\",\"c2\"]"), ("azp", "7"), ("auth_time", "\"then\""), ("amr", "\"pwd\""), ("acr", "1"), ("sid", "1"),
+    ] { assert judged(id_token([(name.clone(), value.clone())])?, IdTokenRules {})? is .Err(_) }
+    let long = quoted("x".repeat(256))
+    assert judged(id_token([("sub", long)])?, IdTokenRules {})? is .Err(_)
+    // Within the clock skew, and several audiences with this client as the authorized party.
+    assert judged(id_token([("exp", "${NOW - 30}"), ("iat", "${NOW - 100}")])?, IdTokenRules {})? is .Ok(_)
+    assert judged(id_token([("aud", "[\"c2\",\"c1\"]"), ("azp", "\"c1\"")])?, IdTokenRules {})? is .Ok(_)
+}
+
+test "nonce" {
+    let rules = IdTokenRules { nonce: .Some("n1") }
+    assert judged(id_token([("nonce", "\"n1\"")])?, rules)? is .Ok(_)
+    assert judged(id_token([])?, rules)? is .Err(.NonceMismatch) && judged(id_token([("nonce", "\"n2\"")])?, rules)? is .Err(.NonceMismatch)
+    rules.nonce_optional = true
+    assert judged(id_token([])?, rules)? is .Ok(_) && judged(id_token([("nonce", "\"n2\"")])?, rules)? is .Err(.NonceMismatch)
+}
+
+test "max_age" {
+    let rules = IdTokenRules { max_age: .Some(100) }
+    assert judged(id_token([])?, rules)? is .Err(.Core(.Missing(_)))
+    assert judged(id_token([("auth_time", "${NOW - 160}")])?, rules)? is .Ok(_) && judged(id_token([("auth_time", "${NOW - 161}")])?, rules)? is .Err(.AuthenticationTooOld)
+    rules.max_age = .Some(std.u64.MAX)
+    assert judged(id_token([("auth_time", "${NOW - 1000}")])?, rules)? is .Ok(_)
+}
+
+test "hashes: wrong ones never pass, missing ones only on the back channel" {
+    let back = IdTokenRules { access_token: .Some(ACCESS), code: .Some("code-1"), state: .Some("state-1") }
+    let front = IdTokenRules { front_channel: true, ..back.clone() }
+    let at = ("at_hash", hash_of(ACCESS)?)
+    let c = ("c_hash", hash_of("code-1")?)
+    assert judged(id_token([])?, back)? is .Ok(_) && judged(id_token([at.clone(), c.clone()])?, front)? is .Ok(_)
+    assert judged(id_token([at.clone()])?, front)? is .Err(.Core(.Missing(_))) && judged(id_token([c.clone()])?, front)? is .Err(.Core(.Missing(_)))
+    for name in ["at_hash", "c_hash", "s_hash"] {
+        for rules in [back.clone(), front.clone()] {
+            let wrong: Vec<(str, str)> = [at.clone(), c.clone()].to_vec()
+            wrong.retain { x => x.0 != name }
+            wrong.push((name.clone(), hash_of("other")?))
+            assert judged(id_token(wrong)?, rules)? is .Err(.Core(.HashMismatch))
+        }
+    }
+}
+
+test "who signed it, and how" {
+    let claims = claims_with([])
+    let header = serotype.jose.JwsHeader { alg: .ES256 }
+    assert judged(serotype.jose.jwt_sign(header, claims, ec_key(2)?)?, IdTokenRules {})? is .Err(_)
+    assert judged(serotype.jose.jws_unsigned_compact(serotype.jose.JwsHeader { alg: .None }, std.bytes.of_str(claims))?, IdTokenRules {})? is .Err(_)
+    // HMAC with the public key or even the real secret: not in the allowed list.
+    let secret = serotype.core.client_secret_key(client().client_secret ?? std.Redacted.new(""))?
+    let mac = serotype.jose.jwt_sign(serotype.jose.JwsHeader { alg: .HS256 }, claims, secret)?
+    assert judged(mac, IdTokenRules {})? is .Err(_)
+    let registered = client()
+    registered.allowed_id_token_algs = [.HS256]
+    let keys = op_jwks()?
+    assert (try { verify_id_token(registered, provider(), keys, mac, IdTokenRules {}, NOW)? }) is .Ok(_)
+    registered.security_profile = .Strict
+    assert (try { verify_id_token(registered, provider(), keys, mac, IdTokenRules {}, NOW)? }) is .Err(_)
+    // Another kind of token under the same key.
+    for typ in ["at+jwt", "logout+jwt"] { assert judged(serotype.jose.jwt_sign(serotype.jose.JwsHeader { alg: .ES256, typ: .Some(typ.clone()) }, claims, op_key()?)?, IdTokenRules {})? is .Err(.Core(.Jose(.InvalidType(_)))) }
+    for junk in ["", ".", "a.b.c", "a.b.c.d.e", "{}"] { assert judged(junk, IdTokenRules {})? is .Err(_) }
+    let good = id_token([])?
+    assert judged("${good[..good.len() - 4]}AAAA", IdTokenRules {})? is .Err(_)
+}
+
+test "encrypted ID Tokens" {
+    let key = serotype.jose.Jwk.generate(.P256, seed(3))?
+    let c = client()
+    c.require_encrypted_id_token = true
+    c.client_decryption_keys = [key.clone()]
+    let plain = id_token([])?
+    let keys = op_jwks()?
+    let header = serotype.jose.JweHeader { alg: .EcdhEs, enc: .A256GCM, cty: .Some("JWT") }
+    let sealed = serotype.jose.jwt_encrypt(header, plain, key.to_public()?, seed(4))?
+    assert (try { verify_id_token(c, provider(), keys, sealed, IdTokenRules {}, NOW)? }) is .Ok(t) && t.token == plain
+    assert (try { verify_id_token(c, provider(), keys, plain, IdTokenRules {}, NOW)? }) is .Err(.NotAllowed(_))
+    // Encryption alone proves nothing about the sender.
+    let bare = serotype.jose.jwe_encrypt_compact(serotype.jose.JweHeader { alg: .EcdhEs, enc: .A256GCM }, std.bytes.of_str(claims_with([])), key.to_public()?, seed(5))?
+    assert (try { verify_id_token(c, provider(), keys, bare, IdTokenRules {}, NOW)? }) is .Err(.Core(.Jose(.NotNested)))
+    c.client_decryption_keys = [serotype.jose.Jwk.generate(.P256, seed(6))?]
+    assert (try { verify_id_token(c, provider(), keys, sealed, IdTokenRules {}, NOW)? }) is .Err(_)
+}
+
+test "a token bound to another key" {
+    let c = client()
+    c.dpop_key = .Some(ec_key(7)?)
+    let keys = op_jwks()?
+    for (n, fits) in [(7u64, true), (8, false)] {
+        let token = id_token([("cnf", "{\"jkt\":\"${ec_key(n)?.thumbprint_sha256()}\"}")])?
+        let r = try { verify_id_token(c, provider(), keys, token, IdTokenRules {}, NOW)? }
+        assert if fits { r is .Ok(_) } else { r is .Err(.KeyBindingMismatch) }
+    }
+}

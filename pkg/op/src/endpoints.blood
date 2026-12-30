@@ -1,0 +1,104 @@
+/// The small endpoints: what the provider publishes, and introspection and revocation.
+namespace serotype.op
+
+/// JSON anyone may see and keep for a few minutes.
+priv fn public_json(content_type: str, body: str) -> serotype.core.HttpResponse {
+    serotype.core.HttpResponse { status: 200, headers: [serotype.core.Header { name: "Content-Type", value: content_type.clone() }, serotype.core.Header { name: "Cache-Control", value: "public, max-age=300" }], body: std.bytes.of_str(body) }
+}
+
+priv fn discovery(server: Server) -> serotype.core.HttpResponse { public_json("application/json", build_discovery_metadata(server).to_json()) }
+
+priv fn published_keys(server: Server) -> serotype.core.HttpResponse fails { serotype.core.OidcError } {
+    let jwks = server.keys.public_jwks()?
+    public_json("application/jwk-set+json", jwks.to_public_json() catch { e => fail jose_failure(e) })
+}
+
+/// Issuer discovery (OpenID Connect Discovery §2) for any resource at this provider's own host. It never
+/// says whether such a user exists.
+priv fn webfinger(server: Server, req: serotype.core.HttpRequest) -> serotype.core.HttpResponse fails { serotype.core.OAuthError } {
+    let asked = serotype.core.webfinger_resource(req.url)?
+    let out = serotype.core.Jrd {}
+    if asked is .Some(resource) {
+        let target = serotype.core.WebFingerTarget.parse(resource) catch { e => fail e.to_oauth(.InvalidRequest) }
+        if target.host != url_authority(server.config.issuer) { return serotype.core.HttpResponse { status: 404 } }
+        out = serotype.core.Jrd.for_issuer(resource, server.config.issuer)
+    }
+    public_json("application/jrd+json", out.to_json())
+}
+
+/// The host of a URL, with its port when it names one.
+priv fn url_authority(url: str) -> str {
+    let from = (url.find("://") ?? 0) + 3
+    let rest: view str = url[from..]
+    rest[..rest.find("/") ?? rest.len()].clone()
+}
+
+/// A token found by its value, whichever kind it is.
+priv enum FoundToken {
+    Access { record: AccessRecord }
+    Refresh { record: RefreshRecord }
+}
+
+priv fn find_token(token: str) -> Option<FoundToken> needs { GrantStore } fails { StoreError } {
+    let key = handle_key(token)
+    if GrantStore.find_access(key)? is .Some(record) { return .Some(.Access(record.clone())) }
+    if GrantStore.find_refresh(key)? is .Some(record) { return .Some(.Refresh(record.clone())) }
+    .None
+}
+
+/// Token introspection (RFC 7662). A client learns about its own tokens, a resource server about
+/// every one, and for all others the answer is the one for a token that never existed.
+priv fn introspect(server: Server, req: serotype.core.HttpRequest, now: i64) -> serotype.core.HttpResponse needs { ClientStore, GrantStore } fails { StoreError, serotype.core.OAuthError, serotype.core.OidcError } {
+    let caller = authenticate_client(server, req, server.config.paths.introspect, now)?.client
+    if caller.is_public() { fail refuse(.InvalidClient, "introspection needs client authentication") }
+    let asked = serotype.core.TokenReference.parse(req.form()?)?
+    let out = serotype.core.IntrospectionResponse.inactive()
+    if find_token(asked.token.expose().to_owned())? is .Some(found) {
+        let kind: Option<str> = .None
+        let (grant, binding, issued_at, expires_at, live) = match found {
+            .Access(r) => {
+                kind = .Some(token_type(r.binding));
+                (r.grant.clone(), r.binding.clone(), r.issued_at, r.expires_at, now < r.expires_at)
+            }
+            .Refresh(r) => (r.grant.clone(), r.binding.clone(), r.issued_at, r.expires_at, now < r.expires_at && !r.used)
+        }
+        if live && (caller.introspects_all || caller.client_id == grant.client_id) && ClientStore.find_client(grant.client_id)? is .Some(owner) {
+            let sub = grant.client_id.clone()
+            if grant.sub is .Some(user) { sub = client_subject(owner, server.config, user)? }
+            out = serotype.core.IntrospectionResponse {
+                active: true, scope: if grant.scopes.is_empty() { .None } else { .Some(std.text.join(grant.scopes, " ")) }, client_id: .Some(grant.client_id.clone()),
+                token_type: kind, exp: .Some(expires_at), iat: .Some(issued_at), sub: .Some(sub), iss: .Some(server.config.issuer.clone()), cnf: confirmation(binding)?,
+            }
+        }
+    }
+    serotype.core.HttpResponse.json(200, out.to_json())
+}
+
+/// The binding as a `cnf` member.
+priv fn confirmation(binding: TokenBinding) -> Option<std.json.Value> fails { serotype.core.OidcError } {
+    if binding.jkt.is_none() && binding.x5t_s256.is_none() { return .None }
+    let w = serotype.jose.JsonWriter.new()
+    w.opt_str("jkt", binding.jkt)
+    w.opt_str("x5t#S256", binding.x5t_s256)
+    .Some(serotype.jose.json_object(std.bytes.of_str(w.finish())) catch { e => fail jose_failure(e) })
+}
+
+/// Token revocation (RFC 7009). A refresh token takes its whole grant with it. An unknown token is
+/// answered like a revoked one; one that belongs to another client is refused and stays.
+priv fn revoke(server: Server, req: serotype.core.HttpRequest, now: i64) -> serotype.core.HttpResponse needs { ClientStore, GrantStore } fails { StoreError, serotype.core.OAuthError } {
+    let caller = authenticate_client(server, req, server.config.paths.revoke, now)?.client
+    let asked = serotype.core.TokenReference.parse(req.form()?)?
+    let token = asked.token.expose().to_owned()
+    if find_token(token)? is .Some(found) {
+        let owner = match found {
+            .Access(r) => r.grant.client_id.clone()
+            .Refresh(r) => r.grant.client_id.clone()
+        }
+        if owner != caller.client_id { fail refuse(.UnauthorizedClient, "the token was issued to another client") }
+        match found {
+            .Access(_) => GrantStore.revoke_access(handle_key(token))?
+            .Refresh(r) => GrantStore.revoke_grant(r.grant.grant_id, grant_horizon(server.config, now))?
+        }
+    }
+    serotype.core.revocation_response()
+}

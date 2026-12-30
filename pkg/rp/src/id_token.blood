@@ -1,0 +1,105 @@
+/// ID Token validation (OpenID Connect Core §3.1.3.7, §3.2.2.11 and §3.3.2.11): one function for
+/// every flow, told what this flow makes mandatory.
+namespace serotype.rp
+
+/// An ID Token that passed every check.
+pub struct VerifiedIdToken {
+    /// The signed token, without its encryption: the value for an `id_token_hint`.
+    pub token: str
+    pub claims: serotype.jose.JwtClaims
+    pub alg: serotype.jose.JwsAlg
+    pub sub: str
+    /// The session at the provider, which logout requests name.
+    pub sid: Option<str>
+    pub nonce: Option<str>
+    pub auth_time: Option<i64>
+    pub acr: Option<str>
+    pub amr: Vec<str>
+}
+
+/// The claims about the user in the ID Token itself, for flows without a UserInfo request.
+pub fn VerifiedIdToken.user_claims(t: VerifiedIdToken, config: Config) -> serotype.core.StandardClaims fails { RpError } {
+    serotype.core.StandardClaims.from_value(t.claims.all, config.map_key) catch { e => fail core_error(e) }
+}
+
+/// What the flow already knows. A check applies when its value is present.
+priv struct IdTokenRules {
+    /// The nonce of the request. When none was sent, a token with one belongs to another request.
+    nonce: Option<str> = .None
+    /// A refreshed token may leave the nonce out (§12.2).
+    nonce_optional: bool = false
+    max_age: Option<u64> = .None
+    access_token: Option<str> = .None
+    code: Option<str> = .None
+    state: Option<str> = .None
+    /// The token came through the browser, so `at_hash` and `c_hash` are mandatory.
+    front_channel: bool = false
+    /// The user another token of the same flow already named.
+    sub: Option<str> = .None
+}
+
+priv fn claim_str(claims: serotype.jose.JwtClaims, name: str) -> Option<str> fails { RpError } {
+    serotype.jose.member_str(claims.all, name) catch { serotype.jose.BadMember { .. } => fail invalid(name) }
+}
+
+priv fn claim_date(claims: serotype.jose.JwtClaims, name: str) -> Option<i64> fails { RpError } {
+    serotype.jose.member_date(claims.all, name) catch { serotype.jose.BadMember { .. } => fail invalid(name) }
+}
+
+priv fn same_text(a: str, b: str) -> bool { std.crypto.ct_eq(std.bytes.of_str(a), std.bytes.of_str(b)) }
+
+priv fn verify_id_token(config: Config, meta: serotype.core.ProviderMetadata, jwks: serotype.jose.Jwks, token: str, rules: IdTokenRules, now: i64) -> VerifiedIdToken fails { RpError } {
+    if config.require_encrypted_id_token && !is_encrypted(token) { fail .NotAllowed("the ID Token is not encrypted") }
+    let signed = signed_part(config, token)?
+    let policy = serotype.jose.JwtValidationPolicy {
+        allowed_algs: profile_algs(config, config.allowed_id_token_algs), now_epoch: now, clock_skew_secs: skew(config),
+        expected_issuer: .Some(meta.issuer.clone()), expected_audience: .Some(config.client_id.clone()), required_claims: ["sub", "iat"],
+    }
+    let keys = verification_keys(config, jwks, signed)?
+    let v = serotype.jose.jwt_verify(signed, keys, policy) catch { e => fail .Core(.Jose(e)) }
+    // A logout token or access token signed with the same key is not an ID Token.
+    if v.header.typ is .Some(typ) && !serotype.jose.media_type_eq(typ, "JWT") { fail .Core(.Jose(.InvalidType("JWT"))) }
+    let claims = v.claims
+    let sub = claims.sub.clone() ?? ""
+    if sub.is_empty() || sub.len() > 255 { fail invalid("sub") }
+    if rules.sub is .Some(known) && known != sub { fail .SubjectMismatch }
+    let azp = claim_str(claims, "azp")?
+    if (claims.aud.len() > 1 && azp.is_none()) || (azp is .Some(party) && party != config.client_id) { fail .AuthorizedPartyMismatch }
+    if claims.iat is .Some(iat) && claims.exp is .Some(exp) && exp <= iat { fail invalid("exp") }
+    let nonce = claim_str(claims, "nonce")?
+    let expected = match rules.nonce {
+        .Some(sent) => if nonce is .Some(got) { same_text(got, sent) } else { rules.nonce_optional }
+        .None => nonce.is_none()
+    }
+    if !expected { fail .NonceMismatch }
+    let auth_time = claim_date(claims, "auth_time")?
+    if rules.max_age is .Some(max_age) {
+        let .Some(at) = auth_time else { fail missing("auth_time") }
+        let limit = std.i64.saturating_add(if max_age > 0xffff_ffff { 0xffff_ffff } else { max_age.to_i64() }, skew(config))
+        if std.i64.saturating_sub(now, at) > limit { fail .AuthenticationTooOld }
+    }
+    check_hash(claims, "at_hash", rules.access_token, v.header.alg, rules.front_channel)?
+    check_hash(claims, "c_hash", rules.code, v.header.alg, rules.front_channel)?
+    check_hash(claims, "s_hash", rules.state, v.header.alg, false)?
+    check_confirmation(config, claims)?
+    let amr = (serotype.jose.member_strs(claims.all, "amr") catch { serotype.jose.BadMember { .. } => fail invalid("amr") }) ?? []
+    VerifiedIdToken { token: signed, alg: v.header.alg, sub, sid: claim_str(claims, "sid")?, nonce, auth_time, acr: claim_str(claims, "acr")?, amr, claims }
+}
+
+/// A hash is checked whenever it is there and there is something to hash; `mandatory` refuses a token
+/// without it.
+priv fn check_hash(claims: serotype.jose.JwtClaims, name: str, value: Option<str>, alg: serotype.jose.JwsAlg, mandatory: bool) fails { RpError } {
+    let .Some(hashed) = value else { return }
+    match claim_str(claims, name)? {
+        .Some(hash) => serotype.core.verify_oidc_hash(hashed, hash, alg) catch { e => fail core_error(e) }
+        .None => if mandatory { fail missing(name) }
+    }
+}
+
+/// A `cnf.jkt` must name this client's key.
+priv fn check_confirmation(config: Config, claims: serotype.jose.JwtClaims) fails { RpError } {
+    let .Some(key) = config.dpop_key else { return }
+    let .Some(cnf) = claims.all.get_view("cnf") else { return }
+    let jkt = serotype.jose.member_str(cnf, "jkt") catch { serotype.jose.BadMember { .. } => fail invalid("cnf") }
+    if jkt is .Some(bound) && bound != key.thumbprint_sha256() { fail .KeyBindingMismatch }
+}

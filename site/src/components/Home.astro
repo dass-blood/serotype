@@ -1,0 +1,178 @@
+---
+import Copy from './Copy.astro';
+const base = import.meta.env.BASE_URL;
+const cards = [
+  {
+    href: 'guides/relying-party/',
+    title: 'Sign users in',
+    text: 'Discovery, code flow with PKCE, refresh and logout. State, nonce, issuer, hashes and signatures are checked before you see a user.',
+    code: 'serotype.rp',
+  },
+  {
+    href: 'guides/provider/',
+    title: 'Be the provider',
+    text: 'One function answers every endpoint, or says that it needs a login or a consent first. State goes through ports over your own database.',
+    code: 'serotype.op',
+  },
+  {
+    href: 'modules/web/',
+    title: 'Skip the pages',
+    text: "Login, consent, device and logout pages on Blood's http, with CSRF tokens, rate limits and no script.",
+    code: 'serotype.web',
+  },
+  {
+    href: 'modules/jose/',
+    title: 'Handle tokens and keys',
+    text: 'JWS, JWE, JWK and JWT on their own. The caller lists the algorithms. The token never picks one.',
+    code: 'serotype.jose',
+  },
+  {
+    href: 'guides/fapi2/',
+    title: 'Turn on FAPI 2.0',
+    text: 'One field on each side requires PAR, bound tokens and strong client authentication, and refuses the rest.',
+    code: 'security_profile = .Fapi2',
+  },
+  {
+    href: 'development/architecture/',
+    title: 'Test without a network',
+    text: 'The protocol does no I/O. Time, randomness and HTTP are plain values, so a whole sign-in fits in a unit test.',
+    code: 'server.handle(req, session_id, now, entropy)',
+  },
+];
+---
+
+<section aria-labelledby="start">
+  <h2 id="start">Where to start</h2>
+  <div class="cards">
+    {
+      cards.map((card) => (
+        <a href={base + card.href}>
+          <h3>{card.title}</h3>
+          <p>{card.text}</p>
+          <code>{card.code}</code>
+        </a>
+      ))
+    }
+  </div>
+</section>
+
+<section class="split">
+  <div>
+    <h2>See it run</h2>
+    <p>
+      One process with a provider and an application that signs in with it. Open the address it prints and sign in as{' '}
+      <code>alice</code> with <code>alice-pass</code>.
+    </p>
+    <p><a href={base + 'guides/demo-server/'}>What to try in the demo</a></p>
+  </div>
+  <div class="run" data-copy-scope>
+    <pre tabindex="0" aria-label="Commands">{`git clone https://github.com/dass-blood/serotype
+cd serotype
+blood pkg fetch
+blood run serotype.demo.main`}</pre>
+    <Copy from="pre" />
+  </div>
+</section>
+
+<section class="split">
+  <h2>What state it is in</h2>
+  <div>
+    <p>
+      Not ready for production. Blood 0.0.26 is pre-alpha, and neither its cryptography nor serotype has been audited.
+      The OpenID Foundation has not certified it. Its test plans were followed here in 71 of the project's 393 tests.
+    </p>
+    <p>
+      <a href={base + 'reference/security/'}>Security and known limits</a>, and the
+      {' '}<a href={base + 'reference/specifications/'}>specifications it covers</a>.
+    </p>
+  </div>
+</section>
+
+<style>
+  section {
+    margin-top: clamp(3.5rem, 8vw, 6rem);
+  }
+  h2 {
+    margin: 0;
+    color: var(--ink);
+    font-size: clamp(1.6rem, 3vw, 2.1rem);
+    line-height: 1.15;
+  }
+  p {
+    margin: 0.9rem 0 0;
+    color: var(--copy);
+    line-height: 1.6;
+    text-wrap: pretty;
+  }
+  p a {
+    color: var(--primary);
+    font-weight: 500;
+    text-underline-offset: 0.2em;
+  }
+  .cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr));
+    gap: 1rem;
+    margin-top: 1.6rem;
+  }
+  .cards a {
+    display: flex;
+    flex-direction: column;
+    padding: 1.3rem 1.4rem 1.4rem;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--surface);
+    text-decoration: none;
+  }
+  .cards a:hover {
+    border-color: var(--primary);
+  }
+  h3 {
+    margin: 0;
+    color: var(--ink);
+    font-size: 1.1875rem;
+    line-height: 1.3;
+  }
+  .cards p {
+    margin: 0.5rem 0 1.1rem;
+    font-size: 0.9688rem;
+    line-height: 1.55;
+  }
+  .cards code {
+    margin-top: auto;
+    color: var(--primary);
+    font: 500 0.8125rem/1.5 var(--sl-font-mono);
+    overflow-wrap: anywhere;
+  }
+  .split {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr);
+    gap: 1.5rem clamp(2rem, 5vw, 4.5rem);
+    align-items: start;
+  }
+  .split > div > p:first-child {
+    margin-top: 0;
+  }
+  .run {
+    display: flex;
+    align-items: flex-start;
+    gap: 1rem;
+    padding: 0.8rem 0.9rem 0.8rem 1.2rem;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--surface);
+  }
+  pre {
+    flex: 1;
+    margin: 0;
+    padding: 0.3rem 0;
+    overflow-x: auto;
+    color: var(--ink);
+    font: 450 0.875rem/1.7 var(--sl-font-mono);
+  }
+  @media (max-width: 50rem) {
+    .split {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+</style>

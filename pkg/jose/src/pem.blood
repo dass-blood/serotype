@@ -1,0 +1,132 @@
+/// Private keys from PEM: PKCS#8 (RFC 5958), PKCS#1 (RFC 8017 §A.1.2) and SEC 1 (RFC 5915), read with
+/// the strict DER reader of `tls`. Encrypted PEM is refused.
+namespace serotype.jose
+
+priv fn bad_pem() -> JoseError { JoseError.InvalidKey("malformed private key PEM") }
+
+/// The DER of the one PEM block in `text` and its label.
+priv fn pem_block(text: str) -> (str, Vec<u8>) fails { JoseError } {
+    let label = ""
+    let body = ""
+    let state: u64 = 0
+    for raw in text.lines() {
+        let line = raw.trim()
+        if state == 0 && line.starts_with("-----BEGIN ") && line.ends_with("-----") && line.len() > 16 {
+            label = line[11..line.len() - 5].clone()
+            state = 1
+            // An EC key file may open with its parameters; the key comes after them.
+            if label == "EC PARAMETERS" { state = 3 }
+        } else if state == 1 && line == "-----END $label-----" {
+            state = 2
+        } else if state == 3 && line.starts_with("-----END ") {
+            state = 0
+        } else if state == 1 {
+            body.push(line)
+        } else if state == 2 && !line.is_empty() {
+            fail bad_pem()
+        }
+    }
+    if state != 2 { fail bad_pem() }
+    let der = try { std.enc.base64_decode_vec(body, .Standard)? } catch { std.Malformed { .. } => fail bad_pem() };
+    (label, der)
+}
+
+/// Loads an RSA, EC (P-256, P-384), Ed25519 or X25519 private key.
+pub fn Jwk.from_pem(text: str) -> Jwk fails { JoseError } {
+    let (label, der) = pem_block(text)?
+    try {
+        match label {
+            "PRIVATE KEY" => jwk_from_pkcs8(der)?
+            "RSA PRIVATE KEY" => jwk_from_pkcs1(der)?
+            "EC PRIVATE KEY" => jwk_from_sec1(der, .None)?
+            _ => fail JoseError.InvalidKey("unsupported PEM label")
+        }
+    } catch {
+        tls.BadDer { .. } => fail bad_pem()
+        e => fail e
+    }
+}
+
+/// Opens the single SEQUENCE that makes up `der`.
+priv fn der_fields(der: [u8]) -> tls.DerReader fails { tls.BadDer } {
+    let top = tls.DerReader.new(der)
+    let seq = top.expect(der, 0x30)?
+    top.finish()?
+    top.enter(seq)?
+}
+
+priv fn span_vec(der: [u8], s: std.bytes.Span) -> Vec<u8> {
+    let from = s.off.to_u64()
+    der[from..from + s.len.to_u64()].to_vec()
+}
+
+priv const OID_RSA: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01]
+priv const OID_EC: [u8; 7] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]
+priv const OID_P256: [u8; 8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]
+priv const OID_P384: [u8; 5] = [0x2b, 0x81, 0x04, 0x00, 0x22]
+priv const OID_X25519: [u8; 3] = [0x2b, 0x65, 0x6e]
+priv const OID_ED25519: [u8; 3] = [0x2b, 0x65, 0x70]
+
+priv fn curve_of_oid(oid: [u8]) -> tls.Curve fails { JoseError } {
+    if oid.eq(OID_P256) { .P256 } else if oid.eq(OID_P384) { .P384 } else { fail .InvalidKey("unsupported EC curve") }
+}
+
+priv fn jwk_from_pkcs8(der: [u8]) -> Jwk fails { JoseError, tls.BadDer } {
+    let fields = der_fields(der)?
+    let version = tls.der_u64(der, fields.expect(der, 0x02)?)?
+    if version > 1 { fail bad_pem() }
+    let alg = fields.enter(fields.expect(der, 0x30)?)?
+    let oid = span_vec(der, tls.der_oid(der, alg.expect(der, 0x06)?)?)
+    let inner = span_vec(der, fields.expect(der, 0x04)?.body)
+    if oid.view_of().eq(OID_RSA) {
+        tls.der_null(der, alg.expect(der, 0x05)?)?
+        alg.finish()?
+        return jwk_from_pkcs1(inner)?
+    }
+    if oid.view_of().eq(OID_EC) {
+        let curve = curve_of_oid(span_vec(der, tls.der_oid(der, alg.expect(der, 0x06)?)?))?
+        alg.finish()?
+        return jwk_from_sec1(inner, .Some(curve))?
+    }
+    alg.finish()?
+    let crv: OkpCurve = if oid.view_of().eq(OID_ED25519) { .Ed25519 } else if oid.view_of().eq(OID_X25519) { .X25519 } else { fail JoseError.InvalidKey("unsupported private key algorithm") }
+    // CurvePrivateKey ::= OCTET STRING, itself inside the PKCS#8 OCTET STRING (RFC 8410 §7).
+    let key = tls.DerReader.new(inner)
+    let raw = key.expect(inner, 0x04)?
+    key.finish()?
+    Jwk.from_okp_private(crv, span_vec(inner, raw.body))?
+}
+
+priv fn jwk_from_pkcs1(der: [u8]) -> Jwk fails { JoseError, tls.BadDer } {
+    let fields = der_fields(der)?
+    if tls.der_u64(der, fields.expect(der, 0x02)?)? != 0 { fail JoseError.InvalidKey("multi-prime RSA is not supported") }
+    let parts: Vec<Vec<u8>> = []
+    for _ in 0u64..8 { parts.push(span_vec(der, tls.der_uint(der, fields.expect(der, 0x02)?)?)) }
+    fields.finish()?
+    Jwk.from_rsa_private(RsaPrivateKey.new(parts[0], parts[1], parts[2], parts[3], parts[4], parts[5], parts[6], parts[7])?)
+}
+
+/// `expected` is the curve the PKCS#8 wrapper named; bare SEC 1 must name its own.
+priv fn jwk_from_sec1(der: [u8], expected: Option<tls.Curve>) -> Jwk fails { JoseError, tls.BadDer } {
+    let fields = der_fields(der)?
+    if tls.der_u64(der, fields.expect(der, 0x02)?)? != 1 { fail bad_pem() }
+    let d = span_vec(der, fields.expect(der, 0x04)?.body)
+    let curve = expected
+    if fields.peek(der) is .Some(tag) && tag == tls.der_context(0, true) {
+        let params = fields.enter(fields.next(der)?)?
+        let named = curve_of_oid(span_vec(der, tls.der_oid(der, params.expect(der, 0x06)?)?))?
+        params.finish()?
+        if expected is .Some(e) && e != named { fail JoseError.InvalidKey("EC curve parameters disagree") }
+        curve = .Some(named)
+    }
+    let .Some(crv) = curve else { fail JoseError.InvalidKey("EC key does not name its curve") }
+    let key = Jwk.from_ec_private(crv, d)?
+    if fields.peek(der) is .Some(tag) && tag == tls.der_context(1, true) {
+        let public = fields.enter(fields.next(der)?)?
+        let bits = tls.der_bits(der, public.expect(der, 0x03)?)?
+        public.finish()?
+        if bits.unused != 0 || span_vec(der, bits.bytes) != ec_public_point(crv, d) { fail JoseError.InvalidKey("private and public parts do not match") }
+    }
+    fields.finish()?
+    key
+}

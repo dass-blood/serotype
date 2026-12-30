@@ -1,0 +1,13 @@
+// `.Fs` is here for one reason: `tls`, which `serotype.jose` uses for curve, RSA and DER arithmetic,
+// declares it for `TrustStore.system()`, and a package must hold every capability its dependencies
+// hold. `.Random` is inherited the same way, from `random_entropy` in `serotype.jose`. This package does
+// no I/O at all: no file, no socket, no clock. Callers pass the time, the entropy and every HTTP
+// message in.
+Package {
+    name: "serotype.core"
+    version: "0.1.0"
+    caps: [.Fs, .Random]
+    deps: [
+        Dep { name: "serotype.jose", caps: [.Fs, .Random] }
+    ]
+}

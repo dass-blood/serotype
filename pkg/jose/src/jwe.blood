@@ -1,0 +1,240 @@
+/// JSON Web Encryption, compact serialization (RFC 7516), for every pair of `JWE_ALGS` and `JWE_ENCS`.
+///
+/// Decryption reports every failure that depends on secret data as `DecryptionFailed` and nothing
+/// more (RFC 7516 §11.5). A malformed token or one the policy refuses gets its own error, since
+/// anyone holding the token can see that much.
+namespace serotype.jose
+
+pub struct JweHeader {
+    pub alg: JweAlg
+    pub enc: JweEnc
+    pub typ: Option<str> = .None
+    pub cty: Option<str> = .None
+    pub kid: Option<str> = .None
+    /// The sender's ephemeral public key. Set by `jwe_encrypt_compact`, never by its caller.
+    pub epk: Option<Jwk> = .None
+    /// PartyUInfo and PartyVInfo, decoded.
+    pub apu: Option<Vec<u8>> = .None
+    pub apv: Option<Vec<u8>> = .None
+    /// `DEF` or nothing. Compressing data an attacker can influence leaks it through its length.
+    pub zip: Option<str> = .None
+    pub crit: Vec<str> = []
+    pub extra: Vec<ExtraParam> = []
+}
+
+pub struct JwePolicy {
+    pub allowed_algs: Vec<JweAlg>
+    pub allowed_encs: Vec<JweEnc>
+    pub required_typ: Option<str> = .None
+    pub understood_crit: Vec<str> = []
+    /// Accepts `zip: "DEF"`.
+    pub allow_deflate: bool = false
+    /// Bounds what a compressed plaintext may expand to.
+    pub max_inflated: u64 = 1_048_576
+    pub max_len: u64 = DEFAULT_MAX_TOKEN
+}
+
+pub struct DecryptedJwe { pub header: JweHeader, pub plaintext: Vec<u8> }
+
+priv const JWE_PARAMS: [str; 10] = ["alg", "enc", "typ", "cty", "kid", "epk", "apu", "apv", "zip", "crit"]
+
+// Headers.
+
+pub fn JweHeader.to_json(h: JweHeader) -> str fails { JoseError } {
+    let w = JsonWriter.new()
+    w.str("alg", h.alg.name())
+    w.str("enc", h.enc.name())
+    w.opt_str("typ", h.typ)
+    w.opt_str("cty", h.cty)
+    w.opt_str("kid", h.kid)
+    if h.epk is .Some(k) {
+        if k.is_private() { fail .InvalidHeader("epk") }
+        w.raw("epk", k.to_public_json()?)
+    }
+    if h.apu is .Some(u) { w.str("apu", base64url_encode(u)) }
+    if h.apv is .Some(v) { w.str("apv", base64url_encode(v)) }
+    w.opt_str("zip", h.zip)
+    check_own_crit(h.crit, h.extra, false)?
+    w.some_strs("crit", h.crit)
+    write_extras(mut w, h.extra, JWE_PARAMS)?
+    w.finish()
+}
+
+priv fn jwe_header(v: std.json.Value, crit: Vec<str>) -> JweHeader fails { JoseError } {
+    try {
+        let .Some(alg) = member_str(v, "alg")? else { fail JoseError.InvalidHeader("alg") }
+        let .Some(enc) = member_str(v, "enc")? else { fail JoseError.InvalidHeader("enc") }
+        let epk: Option<Jwk> = match v.get_view("epk") {
+            .None => .None
+            .Some(m) => {
+                if jwk_value_is_private(m) { fail JoseError.InvalidHeader("epk") }
+                .Some(Jwk.from_value(m)?)
+            }
+        }
+        let zip = member_str(v, "zip")?
+        if zip is .Some(z) && z != "DEF" { fail JoseError.InvalidHeader("zip") }
+        JweHeader {
+            alg: JweAlg.parse(alg)?, enc: JweEnc.parse(enc)?, typ: member_str(v, "typ")?, cty: member_str(v, "cty")?,
+            kid: member_str(v, "kid")?, epk, apu: party_info(v, "apu")?, apv: party_info(v, "apv")?, zip,
+            crit: crit.clone(), extra: extra_params(v, JWE_PARAMS),
+        }
+    } catch {
+        BadMember { name } => fail .InvalidHeader(name)
+        e => fail e
+    }
+}
+
+priv fn party_info(v: std.json.Value, name: str) -> Option<Vec<u8>> fails { JoseError, BadMember } {
+    match member_str(v, name)? {
+        .None => .None
+        .Some(text) => .Some(base64url_decode(text)?)
+    }
+}
+
+/// Reads the header of a token WITHOUT decrypting it. Nothing in it is authentic yet.
+pub fn jwe_unverified_header(compact: str, max_len: u64) -> JweHeader fails { JoseError } {
+    let parts = split_compact(compact, 5, max_len)?
+    let v = protected_header(parts[0])?
+    let crit = try { member_strs(v, "crit")? ?? [] } catch { BadMember { .. } => fail .InvalidCrit("not an array of strings") }
+    jwe_header(v, crit)?
+}
+
+// Encryption.
+
+/// The random inputs of one encryption. Only the tests build it from fixed values.
+priv struct JweRandom { cek: Vec<u8>, iv: Vec<u8>, oaep_seed: Vec<u8>, ephemeral: Option<Jwk> }
+
+/// Encrypts `plaintext` to `recipient`. `entropy` is at least 32 fresh random bytes; `random_entropy`
+/// draws them.
+///
+/// The content key, IV, OAEP seed and ephemeral key are derived from the entropy together with the
+/// header and plaintext, so even a repeated entropy value cannot make two different messages share a
+/// key and an IV.
+pub fn jwe_encrypt_compact(header: JweHeader, plaintext: [u8], recipient: Jwk, entropy: [u8]) -> str fails { JoseError } {
+    if entropy.len() < MIN_ENTROPY { fail .WeakEntropy }
+    if header.epk.is_some() { fail .InvalidHeader("epk") }
+    let bound = std.slice.to_vec(std.crypto.sha512(header.to_json()?))
+    bound.push_bytes(plaintext)
+    let seed = std.crypto.hmac_sha512(entropy, bound)
+    std.mem.volatile_zero(mut bound)
+    let ephemeral: Option<Jwk> = if header.alg.is_ecdh() { .Some(ephemeral_key(recipient, seed)?) } else { .None }
+    let random = JweRandom {
+        cek: derive_bytes(seed, "jwe cek", header.enc.key_len())?, iv: derive_bytes(seed, "jwe iv", header.enc.iv_len())?,
+        oaep_seed: derive_bytes(seed, "jwe oaep", if header.alg is .RsaOaep { 20 } else { 32 })?, ephemeral,
+    }
+    std.mem.volatile_zero(mut seed)
+    jwe_encrypt_with(header, plaintext, recipient, random)?
+}
+
+priv fn ephemeral_key(recipient: Jwk, seed: [u8]) -> Jwk fails { JoseError } {
+    let kind: KeyGen = match jwk_ecdh_curve(recipient)? {
+        .P256 => .P256
+        .P384 => .P384
+        .X25519 => .X25519
+    }
+    Jwk.generate(kind, seed)?
+}
+
+priv fn jwe_encrypt_with(header: JweHeader, plaintext: [u8], recipient: Jwk, random: JweRandom) -> str fails { JoseError } {
+    if !recipient.can_encrypt(header.alg, header.enc) { fail .KeyMismatch(header.alg.name()) }
+    let h = header.clone()
+    if random.ephemeral is .Some(k) && h.epk.is_none() { h.epk = .Some(k.to_public()?) }
+    let cek: Vec<u8> = random.cek.clone()
+    let encrypted: Vec<u8> = []
+    match h.alg {
+        .Dir => {
+            cek = jwk_oct_bytes(recipient)?
+            if cek.len() != h.enc.key_len() { fail .InvalidKey("dir needs a key exactly as long as enc uses") }
+        }
+        .A128KW | .A256KW => { encrypted = aes_kw_wrap(kw_key(h.alg, jwk_oct_bytes(recipient)?)?, cek)? }
+        .RsaOaep => { encrypted = rsa_oaep_encrypt(jwk_rsa_public(recipient)?, .Sha1, cek, random.oaep_seed)? }
+        .RsaOaep256 => { encrypted = rsa_oaep_encrypt(jwk_rsa_public(recipient)?, .Sha256, cek, random.oaep_seed)? }
+        .EcdhEs | .EcdhEsA128KW | .EcdhEsA256KW => {
+            let .Some(mine) = random.ephemeral else { fail .PrivateKeyRequired }
+            let agreed = agreed_key(h, mine, recipient)?
+            if h.alg is .EcdhEs { cek = agreed } else { encrypted = aes_kw_wrap(agreed, cek)? }
+        }
+    }
+    let content: Vec<u8> = match h.zip {
+        .None => plaintext.to_vec()
+        .Some(z) => if z == "DEF" { std.compress.deflate.deflate(plaintext) } else { fail .InvalidHeader("zip") }
+    }
+    let head = base64url_encode(std.bytes.of_str(h.to_json()?))
+    let sealed = content_encrypt(h.enc, cek, random.iv, head, content)?
+    std.mem.volatile_zero(mut cek)
+    "$head.${base64url_encode(encrypted)}.${base64url_encode(random.iv)}.${base64url_encode(sealed.ciphertext)}.${base64url_encode(sealed.tag)}"
+}
+
+/// The key-encryption key, whose length the algorithm fixes.
+priv fn kw_key(alg: JweAlg, move k: Vec<u8>) -> Vec<u8> fails { JoseError } {
+    let want: u64 = if alg is .A128KW { 16 } else { 32 }
+    if k.len() != want { fail .InvalidKey("key wrapping key has the wrong length") }
+    k
+}
+
+/// The Concat KDF output of ECDH-ES: the content key itself, or the key that wraps it.
+priv fn agreed_key(h: JweHeader, mine: Jwk, peer: Jwk) -> Vec<u8> fails { JoseError } {
+    let z = jwk_agree(mine, peer)?
+    let (len, id) = match h.alg {
+        .EcdhEsA128KW => (16u64, h.alg.name())
+        .EcdhEsA256KW => (32u64, h.alg.name())
+        _ => (h.enc.key_len(), h.enc.name())
+    }
+    let out = concat_kdf(z, len, id, h.apu ?? [], h.apv ?? [])
+    std.mem.volatile_zero(mut z)
+    out
+}
+
+// Decryption.
+
+/// Decrypts a compact JWE with one private or symmetric `Jwk`, or with the first key of a `Jwks` that
+/// opens it. Keys are chosen by `kid`, type, `use`, `key_ops` and `alg` as for signatures.
+pub fn jwe_decrypt_compact<K: KeySource>(compact: str, keys: K, policy: JwePolicy) -> DecryptedJwe fails { JoseError } {
+    let parts = split_compact(compact, 5, policy.max_len)?
+    let v = protected_header(parts[0])?
+    let crit = checked_crit(v, policy.understood_crit, false)?
+    let header = jwe_header(v, crit)?
+    if !policy.allowed_algs.contains(header.alg) { fail .AlgNotAllowed(header.alg.name()) }
+    if !policy.allowed_encs.contains(header.enc) { fail .AlgNotAllowed(header.enc.name()) }
+    if header.zip.is_some() && !policy.allow_deflate { fail .CompressionNotAllowed }
+    if policy.required_typ is .Some(want) {
+        let ok = header.typ is .Some(have) && media_type_eq(have, want)
+        if !ok { fail .InvalidType(want.clone()) }
+    }
+    if header.alg.is_ecdh() && header.epk.is_none() { fail .InvalidHeader("epk") }
+    let encrypted = base64url_decode(parts[1])?
+    let iv = base64url_decode(parts[2])?
+    let ciphertext = base64url_decode(parts[3])?
+    let tag = base64url_decode(parts[4])?
+    // RFC 7516 §5.2 step 10: these two modes have no encrypted key, and the others must have one.
+    if (header.alg is .Dir | .EcdhEs) != encrypted.is_empty() { fail .MalformedToken("unexpected or missing encrypted key") }
+    if iv.len() != header.enc.iv_len() { fail .MalformedToken("wrong initialization vector length") }
+    if tag.len() != header.enc.tag_len() { fail .MalformedToken("wrong authentication tag length") }
+    for k in keys.decryption_keys(header.kid, header.alg, header.enc)? {
+        if (try { jwe_open(k, header, encrypted, iv, parts[0], ciphertext, tag)? }) is .Ok(content) {
+            let plaintext = if header.zip.is_some() { inflated(content, policy.max_inflated)? } else { content.clone() }
+            return DecryptedJwe { header, plaintext }
+        }
+    }
+    fail .DecryptionFailed
+}
+
+priv fn inflated(content: [u8], max_out: u64) -> Vec<u8> fails { JoseError } {
+    try { std.compress.deflate.inflate_raw(content, max_out)? } catch { _ => fail .CompressionFailed }
+}
+
+priv fn jwe_open(k: Jwk, h: JweHeader, encrypted: [u8], iv: [u8], aad: str, ciphertext: [u8], tag: [u8]) -> Vec<u8> fails { JoseError } {
+    let cek: Vec<u8> = match h.alg {
+        .Dir => jwk_oct_bytes(k)?
+        .A128KW | .A256KW => aes_kw_unwrap(kw_key(h.alg, jwk_oct_bytes(k)?)?, encrypted)?
+        .RsaOaep => rsa_oaep_decrypt(jwk_rsa_private(k)?, .Sha1, encrypted, h.enc.key_len())?
+        .RsaOaep256 => rsa_oaep_decrypt(jwk_rsa_private(k)?, .Sha256, encrypted, h.enc.key_len())?
+        .EcdhEs | .EcdhEsA128KW | .EcdhEsA256KW => {
+            let .Some(peer) = h.epk else { fail .DecryptionFailed }
+            let agreed = agreed_key(h, k, peer)?
+            if h.alg is .EcdhEs { agreed } else { aes_kw_unwrap(agreed, encrypted)? }
+        }
+    }
+    defer { std.mem.volatile_zero(mut cek) }
+    content_decrypt(h.enc, cek, iv, aad, ciphertext, tag)?
+}

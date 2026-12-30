@@ -1,0 +1,24 @@
+namespace serotype.jose
+
+test "alg: every name parses back to its algorithm, case-sensitively" {
+    for a in JWS_ALGS { assert JwsAlg.parse(a.name())? == a }
+    for a in JWE_ALGS { assert JweAlg.parse(a.name())? == a }
+    for e in JWE_ENCS { assert JweEnc.parse(e.name())? == e }
+    assert JwsAlg.parse("none")? is .None
+    for bad in ["None", "NONE", "nOnE", "hs256", "ES512", "ES256K", ""] {
+        assert (try { JwsAlg.parse(bad)? }) is .Err(.UnsupportedAlg(_))
+    }
+    for bad in ["RSA1_5", "A128GCMKW", "PBES2-HS256+A128KW", "DIR"] { assert (try { JweAlg.parse(bad)? }) is .Err(_) }
+    assert (try { JweEnc.parse("A192GCM")? }) is .Err(_)
+}
+
+test "alg: classification" {
+    for a in JWS_ALGS { assert a.is_symmetric() != a.is_asymmetric() }
+    assert !JwsAlg.None.is_symmetric() && !JwsAlg.None.is_asymmetric()
+    let fapi: Vec<str> = []
+    for a in JWS_ALGS { if a.is_fapi2_allowed() { fapi.push(a.name()) } }
+    assert std.text.join(fapi, " ") == "PS256 ES256 EdDSA"
+    assert !JwsAlg.None.is_fapi2_allowed()
+    assert (try { JwsAlg.None.hash()? }) is .Err(.UnsignedToken)
+    for a in JWS_ALGS { assert a.hash()?.len() == a.hash_len() }
+}

@@ -1,0 +1,113 @@
+/// Everything that can go wrong for a relying party, and how HTTP responses turn into it.
+namespace serotype.rp
+
+@derive(Eq)
+pub enum RpError {
+    /// A message that does not parse or breaks a rule every party must follow.
+    Core { error: serotype.core.OidcError }
+    /// The provider answered with a protocol error.
+    Provider { error: serotype.core.OAuthError }
+    /// The server wants this nonce in the DPoP proof. Build the same request again with it, once.
+    UseDpopNonce { nonce: str }
+    /// A failed response that says nothing in the protocol's terms.
+    Http { status: u16 }
+    /// The response is not the answer to this transaction (RFC 6749 §10.12).
+    StateMismatch
+    NonceMismatch
+    /// The user is not the one the ID Token named, or not the one from before.
+    SubjectMismatch
+    /// `azp` is missing or names another client.
+    AuthorizedPartyMismatch
+    /// The user authenticated longer ago than `max_age` allows.
+    AuthenticationTooOld
+    /// The tokens are not bound to this client's DPoP key.
+    KeyBindingMismatch
+    /// A `jti` that was used before.
+    Replayed
+    /// The configuration, the security profile or the provider's metadata rules this out.
+    NotAllowed { why: str }
+}
+
+pub fn RpError.message(e: RpError) -> str {
+    match e {
+        .Core(error) => error.message()
+        .Provider(error) => "provider error: $error"
+        .UseDpopNonce(_) => "the server requires a DPoP nonce"
+        .Http(status) => "unexpected HTTP status $status"
+        .StateMismatch => "state mismatch"
+        .NonceMismatch => "nonce mismatch"
+        .SubjectMismatch => "subject mismatch"
+        .AuthorizedPartyMismatch => "authorized party mismatch"
+        .AuthenticationTooOld => "authentication is too old"
+        .KeyBindingMismatch => "token is not bound to the DPoP key"
+        .Replayed => "token was used before"
+        .NotAllowed(why) => "not allowed: $why"
+    }
+}
+
+impl Show for RpError {
+    fn show(x: Self, mut s: str) { s.push(x.message()) }
+}
+
+/// A failure of `serotype.core`, with the provider's own errors told apart from local ones.
+priv fn core_error(e: serotype.core.OidcError) -> RpError { if e is .OAuth(error) { .Provider(error.clone()) } else { .Core(e.clone()) } }
+
+/// A failure raised on this side in the provider's vocabulary, for example by a parser.
+priv fn local_error(e: serotype.core.OAuthError) -> RpError { .Core(.Malformed("message: $e")) }
+
+priv fn invalid(name: str) -> RpError { .Core(.Invalid(name.clone())) }
+
+priv fn missing(name: str) -> RpError { .Core(.Missing(name.clone())) }
+
+// Responses.
+
+/// Passes a 2xx response. Anything else becomes the protocol error in its body or in
+/// `WWW-Authenticate`, and a demand for a DPoP nonce comes with the nonce to use.
+priv fn check_success(resp: serotype.core.HttpResponse) fails { RpError } {
+    if resp.status >= 200 && resp.status < 300 { return }
+    let body = try { serotype.core.OAuthError.parse(resp.body)? }
+    let found: Option<serotype.core.OAuthError> = if body is .Ok(e) { .Some(e.clone()) } else { challenge_error(resp) }
+    let .Some(error) = found else { fail .Http(resp.status) }
+    if error.code is .UseDpopNonce {
+        let .Some(nonce) = dpop_nonce(resp)? else { fail missing("DPoP-Nonce") }
+        fail .UseDpopNonce(nonce)
+    }
+    fail .Provider(error)
+}
+
+/// The nonce to use in the next proof for this server (RFC 9449 §8.2).
+priv fn dpop_nonce(resp: serotype.core.HttpResponse) -> Option<str> fails { RpError } { resp.header("DPoP-Nonce") catch { e => fail core_error(e) } }
+
+/// The error of the first challenge that has one (RFC 6750 §3).
+priv fn challenge_error(resp: serotype.core.HttpResponse) -> Option<serotype.core.OAuthError> {
+    for h in resp.headers {
+        if !std.text.eq_ignore_ascii_case(h.name, "WWW-Authenticate") { continue }
+        if challenge_param(h.value, "error") is .Some(code) {
+            return .Some(serotype.core.OAuthError { code: serotype.core.ErrorCode.parse(code), description: challenge_param(h.value, "error_description"), uri: challenge_param(h.value, "error_uri") })
+        }
+    }
+    .None
+}
+
+/// One quoted parameter of a challenge. The name must stand alone, so `error` does not find
+/// `my_error`.
+priv fn challenge_param(value: str, name: str) -> Option<str> {
+    let wanted = "$name=\""
+    let from: u64 = 0
+    while (try { value.find_from(wanted, from)? }) is .Ok(at) {
+        let start = at + wanted.len()
+        if at == 0 || value[at - 1..at] == " " || value[at - 1..at] == "," {
+            let end = value.find_from("\"", start) ?? value.len()
+            return .Some(value[start..end].clone())
+        }
+        from = start
+    }
+    .None
+}
+
+/// Whether the response declares this media type, parameters aside.
+priv fn has_media_type(resp: serotype.core.HttpResponse, name: str) -> bool fails { RpError } {
+    let kind = (resp.header("Content-Type") catch { e => fail core_error(e) }) ?? ""
+    let end = kind.find(";") ?? kind.len()
+    std.text.eq_ignore_ascii_case(kind[..end].trim(), name)
+}

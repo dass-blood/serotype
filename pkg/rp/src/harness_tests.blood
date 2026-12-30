@@ -1,0 +1,96 @@
+/// A provider made by hand, so the tests of this package can send what a real one never would. The
+/// flows against `serotype.op` are tested in that package, which depends on this one.
+namespace serotype.rp
+
+priv const ISSUER: str = "https://op.example"
+priv const REDIRECT: str = "https://rp.example/cb"
+priv const NOW: i64 = 1_800_000_000
+priv const ACCESS: str = "access-1"
+
+priv fn map_key() -> std.crypto.SipKey { std.crypto.SipKey.from_bytes([7u8; 16]) }
+
+/// Entropy that is different for every `n`.
+priv fn seed(n: u64) -> Vec<u8> {
+    let out = Vec.filled<u8>(24, 9)
+    out.push_u64_be(n)
+    out
+}
+
+priv fn ec_key(n: u64) -> serotype.jose.Jwk fails { serotype.jose.JoseError } { serotype.jose.Jwk.generate(.P256, seed(n))?.with_thumbprint_kid() }
+
+/// What the provider signs with, and what the client knows of it.
+priv fn op_key() -> serotype.jose.Jwk fails { serotype.jose.JoseError } { ec_key(1)? }
+
+priv fn op_jwks() -> serotype.jose.Jwks fails { serotype.jose.JoseError } { serotype.jose.Jwks.new([op_key()?]).to_public_jwks()? }
+
+priv fn provider() -> serotype.core.ProviderMetadata {
+    let m = serotype.core.ProviderMetadata.new(ISSUER)
+    m.authorization_endpoint = .Some("$ISSUER/authorize")
+    m.token_endpoint = .Some("$ISSUER/token")
+    m.userinfo_endpoint = .Some("$ISSUER/userinfo")
+    m.jwks_uri = .Some("$ISSUER/jwks")
+    m.registration_endpoint = .Some("$ISSUER/register")
+    m.introspection_endpoint = .Some("$ISSUER/introspect")
+    m.revocation_endpoint = .Some("$ISSUER/revoke")
+    m.pushed_authorization_request_endpoint = .Some("$ISSUER/par")
+    m.device_authorization_endpoint = .Some("$ISSUER/device_authorization")
+    m.backchannel_authentication_endpoint = .Some("$ISSUER/bc-authorize")
+    m.end_session_endpoint = .Some("$ISSUER/logout")
+    for t in serotype.core.RESPONSE_TYPES { m.response_types_supported.push(t.name()) }
+    for r in serotype.core.RESPONSE_MODES { m.response_modes_supported.push(r.name()) }
+    m.id_token_signing_alg_values_supported = ["ES256"]
+    m.subject_types_supported = ["public"]
+    m.authorization_response_iss_parameter_supported = .Some(true)
+    m
+}
+
+priv fn client() -> Config {
+    let c = Config.new("c1", REDIRECT, map_key())
+    c.client_secret = .Some(std.Redacted.new("a client secret of at least thirty-two characters"))
+    c
+}
+
+/// Good ID Token claims with some replaced: each change is a name and raw JSON, or nothing to leave the
+/// claim out.
+priv fn claims_with(changes: Vec<(str, str)>) -> str {
+    let all: Vec<(str, str)> = [("iss", "\"$ISSUER\""), ("sub", "\"alice\""), ("aud", "\"c1\""), ("exp", "${NOW + 600}"), ("iat", "$NOW")]
+    for (name, value) in changes {
+        all.retain { x => x.0 != name }
+        if value != "" { all.push((name.clone(), value.clone())) }
+    }
+    let w = serotype.jose.JsonWriter.new()
+    for (name, value) in all { w.raw(name, value) }
+    (move w).finish()
+}
+
+/// Signed as the provider would, however odd the claims are.
+priv fn signed(claims: str) -> str fails { serotype.jose.JoseError } { serotype.jose.jws_sign_compact(serotype.jose.JwsHeader { alg: .ES256, kid: op_key()?.kid.clone() }, std.bytes.of_str(claims), op_key()?)? }
+
+priv fn id_token(changes: Vec<(str, str)>) -> str fails { serotype.jose.JoseError } { signed(claims_with(changes))? }
+
+priv fn quoted(text: str) -> str { "\"$text\"" }
+
+priv fn hash_of(value: str) -> str fails { serotype.core.OidcError } { quoted(serotype.core.compute_oidc_hash(value, .ES256)?) }
+
+/// A started authentication and its transaction.
+priv fn started_tx(options: AuthStartOptions) -> AuthTransaction fails { RpError } { build_authorization_request(client(), provider(), options, NOW, seed(50))?.1 }
+
+/// A token response with this ID Token, or with none.
+priv fn tokens_with(token: str) -> serotype.core.HttpResponse {
+    let w = serotype.jose.JsonWriter.new()
+    w.str("access_token", ACCESS)
+    w.str("token_type", "Bearer")
+    w.uint("expires_in", 60)
+    if token != "" { w.str("id_token", token) }
+    serotype.core.HttpResponse.json(200, (move w).finish())
+}
+
+priv fn json(status: u16, body: str) -> serotype.core.HttpResponse { serotype.core.HttpResponse.json(status, body) }
+
+/// The failure of a verification that must not succeed, as text.
+priv fn why<T>(r: Result<T, RpError>) -> str {
+    match r {
+        .Ok(_) => "accepted"
+        .Err(e) => e.message()
+    }
+}

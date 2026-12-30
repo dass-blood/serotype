@@ -1,0 +1,252 @@
+namespace serotype.jose
+
+priv fn allow(algs: Vec<JwsAlg>) -> JwsPolicy { JwsPolicy { allowed_algs: algs.clone() } }
+
+priv fn allow_all() -> JwsPolicy { allow(JWS_ALGS.to_vec()) }
+
+/// A compact token with an arbitrary header text and a signature that would be right for it.
+priv fn forged(header: str, payload: str, secret: [u8]) -> str fails { JoseError } {
+    let input = "${base64url_encode(std.bytes.of_str(header))}.${base64url_encode(std.bytes.of_str(payload))}"
+    "$input.${base64url_encode(hmac_sign(.Sha256, secret, input)?)}"
+}
+
+priv const SECRET: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+priv fn key_for(alg: JwsAlg) -> Jwk fails { JoseError } {
+    let e = Vec.filled<u8>(32, 0x44)
+    if alg.is_symmetric() { return Jwk.from_oct(SECRET)? }
+    if alg.is_rsa() { return Jwk.from_pem(PEM_RSA2048)? }
+    let kind: KeyGen = if alg is .ES256 { .P256 } else if alg is .ES384 { .P384 } else { .Ed25519 }
+    Jwk.generate(kind, e)?
+}
+
+test "JWS: RFC 7515 A.1, A.2 and A.3 verify" {
+    for (token, key) in [(T7515_HS256, K7515_HS256), (T7515_RS256, K7515_RS256), (T7515_ES256, K7515_ES256)] {
+        let v = jws_verify_compact(token, Jwk.parse(key)?, allow_all())?
+        assert std.text.from_utf8(v.payload)?.contains("\"http://example.com/is_root\":true")
+        assert v.key.is_some() == !v.header.alg.is_symmetric()
+    }
+}
+
+test "JWS: RFC 7520 §4.1, §4.2 and §4.4 verify, and RS256 and HS256 reproduce" {
+    let rsa = Jwk.parse(K7520_RSA)?
+    assert std.text.from_utf8(jws_verify_compact(T7520_RS256, Jwk.parse(K7520_RSA_PUB)?, allow([.RS256]))?.payload)? == P7520_JWS
+    assert std.text.from_utf8(jws_verify_compact(T7520_PS384, rsa, allow([.PS384]))?.payload)? == P7520_JWS
+    let mac = Jwk.parse(K7520_HMAC)?
+    assert std.text.from_utf8(jws_verify_compact(T7520_HS256, mac, allow([.HS256]))?.payload)? == P7520_JWS
+    assert jws_sign_compact(JwsHeader { alg: .RS256, kid: rsa.kid.clone() }, P7520_JWS, rsa)? == T7520_RS256
+    assert jws_sign_compact(JwsHeader { alg: .HS256, kid: mac.kid.clone() }, P7520_JWS, mac)? == T7520_HS256
+}
+
+test "JWS: RFC 8037 A.4 reproduces byte for byte" {
+    let key = Jwk.from_okp_private(.Ed25519, base64url_decode("nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A")?)?
+    assert jws_sign_compact(JwsHeader { alg: .EdDSA }, "Example of Ed25519 signing", key)? == T8037
+    assert jws_verify_compact(T8037, key.to_public()?, allow([.EdDSA]))?.payload == std.bytes.of_str("Example of Ed25519 signing")
+}
+
+/// Round-trips the RSA algorithms or all the others, and refuses every tampered part.
+priv fn check_every_jws(rsa: bool) fails { JoseError } {
+    for alg in JWS_ALGS {
+        if alg.is_rsa() != rsa { continue }
+        let key = key_for(alg)?
+        let verifier = if alg.is_symmetric() { key.clone() } else { key.to_public()? }
+        let token = jws_sign_compact(JwsHeader { alg, typ: .Some("JWT") }, "payload", key)?
+        let v = jws_verify_compact(token, verifier, allow([alg]))?
+        assert v.payload == std.bytes.of_str("payload") && v.header.alg == alg && v.header.typ == .Some("JWT")
+        let parts = split_compact(token, 3, 100_000)?
+        let other = jws_sign_compact(JwsHeader { alg }, "payloae", key)?
+        let swapped = split_compact(other, 3, 100_000)?
+        assert (try { jws_verify_compact("${parts[0]}.${swapped[1]}.${parts[2]}", verifier, allow([alg]))? }) is .Err(.BadSignature)
+        assert (try { jws_verify_compact("${swapped[0]}.${parts[1]}.${parts[2]}", verifier, allow([alg]))? }) is .Err(.BadSignature)
+        assert (try { jws_verify_compact("${parts[0]}.${parts[1]}.${swapped[2]}", verifier, allow([alg]))? }) is .Err(.BadSignature)
+        assert (try { jws_verify_compact("${parts[0]}.${parts[1]}.", verifier, allow([alg]))? }) is .Err(.BadSignature)
+        // Allowed algorithms are a closed list.
+        for a in JWS_ALGS {
+            if a != alg { assert (try { jws_verify_compact(token, verifier, allow([a]))? }) is .Err(.AlgNotAllowed(_)) }
+        }
+        assert (try { jws_verify_compact(token, verifier, allow([]))? }) is .Err(.AlgNotAllowed(_))
+    }
+}
+
+test "JWS: every RSA algorithm round-trips and rejects tampering" { check_every_jws(true)? }
+
+test "JWS: every other algorithm round-trips and rejects tampering" { check_every_jws(false)? }
+
+test "JWS: alg none is refused unless the policy opts in" {
+    assert (try { jws_verify_compact(T7515_NONE, key_for(.HS256)?, allow_all())? }) is .Err(.UnsignedToken)
+    // Listing `None` as an allowed algorithm is not an opt-in.
+    assert (try { jws_verify_compact(T7515_NONE, key_for(.HS256)?, allow([.None]))? }) is .Err(.UnsignedToken)
+    let open = JwsPolicy { allowed_algs: [], allow_unsigned: true }
+    let v = jws_verify_compact(T7515_NONE, Jwks.new([]), open)?
+    assert v.header.alg is .None && v.key.is_none()
+    // With a signature attached it is not an unsecured JWS.
+    assert (try { jws_verify_compact("${T7515_NONE}AAAA", Jwks.new([]), open)? }) is .Err(.BadSignature)
+    for name in ["None", "NONE", "nOnE"] {
+        let token = "${base64url_encode(std.bytes.of_str("{\"alg\":\"$name\"}"))}.e30."
+        assert (try { jws_verify_compact(token, key_for(.HS256)?, open)? }) is .Err(.UnsupportedAlg(_))
+    }
+    assert (try { jws_sign_compact(JwsHeader { alg: .None }, "x", key_for(.HS256)?)? }) is .Err(.UnsignedToken)
+    assert jws_unsigned_compact(JwsHeader { alg: .None }, "{}")? == "eyJhbGciOiJub25lIn0.e30."
+    assert (try { jws_unsigned_compact(JwsHeader { alg: .HS256 }, "{}")? }) is .Err(_)
+}
+
+test "JWS: public keys never act as HMAC secrets" {
+    for alg in [JwsAlg.RS256, JwsAlg.ES256, JwsAlg.ES384, JwsAlg.EdDSA] {
+        let public = key_for(alg)?.to_public()?.with_kid("k")
+        // The attacker MACs with every public encoding a verifier might confuse for a secret.
+        for secret in [public.to_public_json()?, public.thumbprint_sha256().clone(), PEM_RSA2048.clone()] {
+            for h in ["{\"alg\":\"HS256\"}", "{\"alg\":\"HS256\",\"kid\":\"k\"}"] {
+                let token = forged(h, "{}", secret)?
+                assert (try { jws_verify_compact(token, public, allow_all())? }) is .Err(.KeyMismatch(_))
+                assert (try { jws_verify_compact(token, Jwks.of(public.clone()), allow_all())? }) is .Err(.NoMatchingKey)
+            }
+        }
+    }
+    // And the other way round: an HMAC key is never tried for an asymmetric algorithm.
+    let rs = jws_sign_compact(JwsHeader { alg: .RS256 }, "x", key_for(.RS256)?)?
+    assert (try { jws_verify_compact(rs, key_for(.HS256)?, allow_all())? }) is .Err(.KeyMismatch(_))
+    assert (try { jws_sign_compact(JwsHeader { alg: .HS256 }, "x", key_for(.RS256)?)? }) is .Err(.KeyMismatch(_))
+}
+
+test "JWS: malformed compact forms" {
+    let key = Jwk.from_oct(SECRET)?
+    let good = jws_sign_compact(JwsHeader { alg: .HS256 }, "hello", key)?
+    let parts = split_compact(good, 3, 100_000)?
+    let (h, p, s) = (parts[0].clone(), parts[1].clone(), parts[2].clone())
+    for bad in [
+        "", ".", "..", "$h.$p", "$h.$p.$s.", ".$h.$p.$s", "$h.$p.$s.$s.$s", "$h=.$p.$s", "$h.$p=.$s", "$h.$p.$s=", " $good", "$good ", "$h.$p\n.$s", ".$p.$s", "$h.${p}A.$s",
+        // The last character of a 32-byte signature carries two unused bits, which must be zero.
+        "$h.$p.${s[..s.len() - 1]}_",
+    ] {
+        assert (try { jws_verify_compact(bad, key, allow_all())? }) is .Err(_)
+    }
+    let small = JwsPolicy { allowed_algs: [.HS256], max_len: good.len() - 1 }
+    assert (try { jws_verify_compact(good, key, small)? }) is .Err(.TokenTooLarge)
+}
+
+test "JWS: malformed headers" {
+    let key = Jwk.from_oct(SECRET)?
+    for bad in [
+        "", "[]", "{", "null", "{}", "{\"alg\":1}", "{\"alg\":null}", "{\"alg\":[\"HS256\"]}", "{\"alg\":\"HS256\",\"alg\":\"none\"}", "{\"alg\":\"none\",\"alg\":\"HS256\"}",
+        "{\"alg\":\"HS256\",\"kid\":1}", "{\"alg\":\"HS256\",\"typ\":{}}", "{\"alg\":\"HS256\",\"b64\":\"false\"}", "{\"alg\":\"HS256\",\"x5c\":\"a\"}", "{\"alg\":\"HS256\",\"jwk\":\"x\"}",
+        "{\"alg\":\"HS256\",\"jwk\":{\"kty\":\"oct\",\"k\":\"AAAA\"}}",
+    ] {
+        assert (try { jws_verify_compact(forged(bad, "{}", SECRET)?, key, allow_all())? }) is .Err(_)
+    }
+    let _ = jws_verify_compact(forged("{\"alg\":\"HS256\"}", "{}", SECRET)?, key, allow_all())?
+}
+
+test "JWS: a header never carries a private key" {
+    let key = key_for(.ES256)?
+    assert (try { jws_sign_compact(JwsHeader { alg: .ES256, jwk: .Some(key.clone()) }, "x", key)? }) is .Err(.InvalidHeader(_))
+    let token = jws_sign_compact(JwsHeader { alg: .ES256, jwk: .Some(key.to_public()?) }, "x", key)?
+    let v = jws_verify_compact(token, key.to_public()?, allow_all())?
+    assert v.header.jwk is .Some(k) && k.thumbprint_sha256() == key.thumbprint_sha256()
+    // The embedded key is reported and never trusted.
+    assert (try { jws_verify_compact(token, Jwks.new([]), allow_all())? }) is .Err(.NoMatchingKey)
+    let private = "{\"alg\":\"HS256\",\"jwk\":${key.to_private_json()}}"
+    assert (try { jws_unverified_header(forged(private, "{}", SECRET)?, 10_000)? }) is .Err(.InvalidHeader("jwk"))
+}
+
+test "crit: RFC 7515 §4.1.11" {
+    let key = Jwk.from_oct(SECRET)?
+    let knows = JwsPolicy { allowed_algs: [.HS256], understood_crit: ["exp", "ext"] }
+    for bad in [
+        "\"crit\":[]", "\"crit\":\"exp\",\"exp\":1", "\"crit\":[1]", "\"crit\":null", "\"crit\":[\"exp\"]", "\"crit\":[\"exp\",\"exp\"],\"exp\":1",
+        "\"crit\":[\"other\"],\"other\":1", "\"crit\":[\"exp\",\"other\"],\"exp\":1,\"other\":1", "\"crit\":[\"alg\"]", "\"crit\":[\"kid\"],\"kid\":\"a\"", "\"crit\":[\"b64\"],\"b64\":true",
+    ] {
+        let r = try { jws_verify_compact(forged("{\"alg\":\"HS256\",$bad}", "{}", SECRET)?, key, knows)? }
+        assert r is .Err(.InvalidCrit(_) | .UnknownCrit(_))
+    }
+    let ok = forged("{\"alg\":\"HS256\",\"crit\":[\"exp\",\"ext\"],\"exp\":1,\"ext\":{\"a\":[1]}}", "{}", SECRET)?
+    let v = jws_verify_compact(ok, key, knows)?
+    assert v.header.crit.len() == 2 && v.header.extra.len() == 2 && v.header.extra[1].value.encode() == "{\"a\":[1]}"
+    assert (try { jws_verify_compact(ok, key, allow_all())? }) is .Err(.UnknownCrit("exp"))
+    // A producer cannot make a header its own verifier would refuse.
+    assert (try { jws_sign_compact(JwsHeader { alg: .HS256, crit: ["ext"] }, "x", key)? }) is .Err(.InvalidCrit(_))
+}
+
+test "extra: custom parameters round-trip and cannot shadow real ones" {
+    let key = Jwk.from_oct(SECRET)?
+    let h = JwsHeader { alg: .HS256, extra: [ExtraParam { name: "nonce", value: .Str("n-1") }], crit: ["nonce"] }
+    let v = jws_verify_compact(jws_sign_compact(h, "x", key)?, key, JwsPolicy { allowed_algs: [.HS256], understood_crit: ["nonce"] })?
+    assert v.header.extra[0].name == "nonce" && v.header.extra[0].value.as_str() == .Some("n-1")
+    for name in ["alg", "kid", "b64"] {
+        assert (try { jws_sign_compact(JwsHeader { alg: .HS256, extra: [ExtraParam { name: name.clone(), value: .Null }] }, "x", key)? }) is .Err(.InvalidHeader(_))
+    }
+}
+
+test "b64: RFC 7797 §4 examples, and off by default" {
+    let key = Jwk.parse(K7515_HS256)?
+    let control = jws_sign_compact(JwsHeader { alg: .HS256 }, "$$.02", key)?
+    assert control == "eyJhbGciOiJIUzI1NiJ9.JC4wMg.5mvfOroL-g7HyqJoozehmsaqmvTYGEq5jTI1gVvoEoQ"
+    let detached = "eyJhbGciOiJIUzI1NiIsImI2NCI6ZmFsc2UsImNyaXQiOlsiYjY0Il19..A5dxf2s96_n5FLueVuW1Z_vh161FwXZC4YLPff6dmDY"
+    let on = JwsPolicy { allowed_algs: [.HS256], allow_unencoded_payload: true }
+    assert jws_verify_detached(detached, "$$.02", key, on)?.payload == std.bytes.of_str("$$.02")
+    assert (try { jws_verify_detached(detached, "$$.03", key, on)? }) is .Err(.BadSignature)
+    assert (try { jws_verify_detached(detached, "$$.02", key, allow_all())? }) is .Err(.UnknownCrit("b64"))
+    // `b64: false` that is not critical would be misread by verifiers that ignore it.
+    assert (try { jws_verify_compact(forged("{\"alg\":\"HS256\",\"b64\":false}", "{}", SECRET)?, Jwk.from_oct(SECRET)?, on)? }) is .Err(.InvalidCrit(_))
+    assert (try { jws_verify_compact(forged("{\"alg\":\"HS256\",\"b64\":false}", "{}", SECRET)?, Jwk.from_oct(SECRET)?, allow_all())? }) is .Err(.UnencodedPayload)
+    let raw = JwsHeader { alg: .HS256, b64: .Some(false), crit: ["b64"] }
+    let inline = jws_sign_compact(raw, "plain text", key)?
+    assert inline.contains(".plain text.") && jws_verify_compact(inline, key, on)?.payload == std.bytes.of_str("plain text")
+    assert (try { jws_sign_compact(raw, "$$.02", key)? }) is .Err(.MalformedToken(_))
+    assert jws_verify_detached(jws_sign_detached(raw, "a.b\n", key)?, "a.b\n", key, on)?.header.b64 is .Some(false)
+    assert (try { jws_sign_compact(JwsHeader { alg: .HS256, b64: .Some(false) }, "x", key)? }) is .Err(.InvalidCrit(_))
+}
+
+test "detached: RFC 7515 appendix F" {
+    let key = key_for(.EdDSA)?
+    let token = jws_sign_detached(JwsHeader { alg: .EdDSA }, "body", key)?
+    assert jws_verify_detached(token, "body", key, allow_all())?.payload == std.bytes.of_str("body")
+    assert (try { jws_verify_detached(token, "Body", key, allow_all())? }) is .Err(.BadSignature)
+    assert (try { jws_verify_compact(token, key, allow_all())? }) is .Err(.BadSignature)
+    assert (try { jws_verify_detached(T8037, "body", key, allow_all())? }) is .Err(.MalformedToken(_))
+}
+
+test "typ: compared as a media type" {
+    let key = Jwk.from_oct(SECRET)?
+    for (have, want, ok) in [
+        ("at+jwt", "at+jwt", true), ("AT+JWT", "at+jwt", true), ("application/at+jwt", "at+jwt", true), ("at+jwt", "Application/AT+jwt", true),
+        ("JWT", "at+jwt", false), ("application/x/at+jwt", "x/at+jwt", false), ("at+jwt ", "at+jwt", false), ("application/", "", false),
+    ] {
+        let token = jws_sign_compact(JwsHeader { alg: .HS256, typ: .Some(have.clone()) }, "x", key)?
+        let p = JwsPolicy { allowed_algs: [.HS256], required_typ: .Some(want.clone()) }
+        let r = try { jws_verify_compact(token, key, p)? }
+        assert if ok { r is .Ok(_) } else { r is .Err(.InvalidType(_)) }
+    }
+    let bare = jws_sign_compact(JwsHeader { alg: .HS256 }, "x", key)?
+    assert (try { jws_verify_compact(bare, key, JwsPolicy { allowed_algs: [.HS256], required_typ: .Some("JWT") })? }) is .Err(.InvalidType(_))
+}
+
+test "keys: kid selection, and trying every compatible key without one" {
+    let a = Jwk.generate(.P256, Vec.filled<u8>(32, 1))?.with_kid("a")
+    let b = Jwk.generate(.P256, Vec.filled<u8>(32, 2))?.with_kid("b")
+    let set = Jwks.new([a.to_public()?, b.to_public()?])
+    let with_b = jws_sign_compact(JwsHeader { alg: .ES256, kid: .Some("b") }, "x", b)?
+    assert jws_verify_compact(with_b, set, allow_all())?.key is .Some(k) && k.kid == .Some("b")
+    let lies = jws_sign_compact(JwsHeader { alg: .ES256, kid: .Some("a") }, "x", b)?
+    assert (try { jws_verify_compact(lies, set, allow_all())? }) is .Err(.BadSignature)
+    assert (try { jws_verify_compact(lies, b, allow_all())? }) is .Err(.NoMatchingKey)
+    let unknown = jws_sign_compact(JwsHeader { alg: .ES256, kid: .Some("c") }, "x", b)?
+    assert (try { jws_verify_compact(unknown, set, allow_all())? }) is .Err(.NoMatchingKey)
+    let anonymous = jws_sign_compact(JwsHeader { alg: .ES256 }, "x", b)?
+    assert jws_verify_compact(anonymous, set, allow_all())?.key is .Some(k) && k.kid == .Some("b")
+    let stranger = jws_sign_compact(JwsHeader { alg: .ES256 }, "x", Jwk.generate(.P256, Vec.filled<u8>(32, 3))?)?
+    assert (try { jws_verify_compact(stranger, set, allow_all())? }) is .Err(.BadSignature)
+}
+
+test "keys: weak HMAC keys and restricted keys are refused" {
+    let weak = Jwk.from_oct("0123456789abcdef")?
+    assert (try { jws_sign_compact(JwsHeader { alg: .HS256 }, "x", weak)? }) is .Err(.WeakKey(_))
+    assert (try { jws_verify_compact(T7515_HS256, weak, allow_all())? }) is .Err(.WeakKey(_))
+    let k32 = Jwk.from_oct("0123456789abcdef0123456789abcdef")?
+    assert (try { jws_sign_compact(JwsHeader { alg: .HS384 }, "x", k32)? }) is .Err(.WeakKey(_))
+    let enc_only = key_for(.ES256)?.with_use(.Enc)
+    assert (try { jws_sign_compact(JwsHeader { alg: .ES256 }, "x", enc_only)? }) is .Err(.KeyMismatch(_))
+    let ps_only = key_for(.PS256)?.with_alg("PS256")
+    assert (try { jws_sign_compact(JwsHeader { alg: .RS256 }, "x", ps_only)? }) is .Err(.KeyMismatch(_))
+    let rs = jws_sign_compact(JwsHeader { alg: .RS256 }, "x", key_for(.RS256)?)?
+    assert (try { jws_verify_compact(rs, ps_only, allow_all())? }) is .Err(.KeyMismatch(_))
+}

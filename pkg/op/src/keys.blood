@@ -1,0 +1,90 @@
+/// The provider's own keys.
+namespace serotype.op
+
+pub struct KeyRing {
+    priv signing: serotype.jose.Jwks
+    priv retired: serotype.jose.Jwks
+    priv decryption: serotype.jose.Jwks
+}
+
+/// `signing` are the keys in use, preferred first: with one per algorithm family every client gets the
+/// algorithm it registered. `retired` keys sign nothing any more but still verify what they signed; keep
+/// a key here until its last ID Token has expired. `decryption` opens encrypted request objects.
+/// A key without a `kid` gets its thumbprint. Public and symmetric keys are refused.
+pub fn KeyRing.new(signing: Vec<serotype.jose.Jwk>, retired: Vec<serotype.jose.Jwk>, decryption: Vec<serotype.jose.Jwk>) -> KeyRing fails { serotype.core.OidcError } {
+    if signing.is_empty() { fail .Missing("signing key") }
+    let ring = KeyRing { signing: named(signing, .Sig)?, retired: named(retired, .Sig)?, decryption: named(decryption, .Enc)? }
+    if ring.signing_algs(.Standard).is_empty() { fail .Invalid("signing key") }
+    ring
+}
+
+priv fn named(keys: Vec<serotype.jose.Jwk>, key_use: serotype.jose.KeyUse) -> serotype.jose.Jwks fails { serotype.core.OidcError } {
+    let out: Vec<serotype.jose.Jwk> = []
+    for k in keys {
+        if k.is_symmetric() || !k.is_private() { fail .Invalid("provider key") }
+        let key = k.clone().with_use(key_use)
+        if key.kid.is_none() { key = (move key).with_thumbprint_kid() }
+        for other in out {
+            if other.kid == key.kid { fail .Invalid("repeated kid") }
+        }
+        out.push(key)
+    }
+    serotype.jose.Jwks.new(out)
+}
+
+/// What to publish: the public half of every key, retired ones included.
+pub fn KeyRing.public_jwks(r: KeyRing) -> serotype.jose.Jwks fails { serotype.core.OidcError } {
+    let all: Vec<serotype.jose.Jwk> = []
+    for set in [r.signing.clone(), r.retired.clone(), r.decryption.clone()] {
+        for k in set.keys { all.push(k.clone()) }
+    }
+    serotype.jose.Jwks.new(all).to_public_jwks() catch { e => fail jose_failure(e) }
+}
+
+/// The algorithms the active keys can sign with under `profile`, in the order of the keys.
+pub fn KeyRing.signing_algs(r: KeyRing, profile: serotype.core.SecurityProfile) -> Vec<serotype.jose.JwsAlg> {
+    let out: Vec<serotype.jose.JwsAlg> = []
+    for k in r.signing.keys {
+        for a in profile.allowed_jws_algs() {
+            if a.is_asymmetric() && k.can_sign(a) && !out.contains(a) { out.push(a) }
+        }
+    }
+    out
+}
+
+/// The ways clients can encrypt a request object to this provider.
+pub fn KeyRing.decryption_algs(r: KeyRing) -> Vec<serotype.jose.JweAlg> {
+    let out: Vec<serotype.jose.JweAlg> = []
+    for a in serotype.jose.JWE_ALGS {
+        // SHA-1 only for signatures of old: nothing new needs RSA-OAEP with it.
+        if a is .RsaOaep || !a.is_asymmetric() { continue }
+        for k in r.decryption.keys {
+            if k.can_decrypt(a, .A256GCM) && !out.contains(a) { out.push(a) }
+        }
+    }
+    out
+}
+
+/// The active key for `alg`.
+pub fn KeyRing.signing_key(r: KeyRing, alg: serotype.jose.JwsAlg) -> serotype.jose.Jwk fails { serotype.core.OidcError } {
+    r.signing.find_signing_key(alg) catch { e => fail jose_failure(e) }
+}
+
+/// What verifies the tokens this provider issued.
+priv fn verification_keys(r: KeyRing) -> serotype.jose.Jwks {
+    let all = r.signing.keys.clone()
+    for k in r.retired.keys { all.push(k.clone()) }
+    serotype.jose.Jwks.new(all)
+}
+
+/// How request objects encrypted to this provider are opened; none without a decryption key.
+priv fn request_opener(r: KeyRing) -> Option<serotype.core.Decryption> {
+    if r.decryption.keys.is_empty() { return .None }
+    let encs: Vec<serotype.jose.JweEnc> = []
+    for e in serotype.jose.JWE_ENCS { encs.push(e) }
+    .Some(serotype.core.Decryption { keys: r.decryption.clone(), policy: serotype.jose.JwePolicy { allowed_algs: r.decryption_algs(), allowed_encs: encs } })
+}
+
+impl Show for KeyRing {
+    fn show(x: Self, mut s: str) { s.push("KeyRing(${x.signing.keys.len()} signing, ${x.retired.keys.len()} retired, ${x.decryption.keys.len()} decryption)") }
+}

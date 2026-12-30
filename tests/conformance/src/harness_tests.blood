@@ -1,0 +1,355 @@
+/// The real provider and the real client, and a browser that carries messages between them, seen only
+/// through their public API. What the tests check they read from the wire themselves.
+namespace serotype.conformance
+
+priv const ISSUER: str = "https://op.example"
+priv const REDIRECT: str = "https://rp.example/cb"
+priv const NOW: i64 = 1_800_000_000
+
+priv fn map_key() -> std.crypto.SipKey { std.crypto.SipKey.from_bytes([7u8; 16]) }
+
+/// Entropy that is different for every `n`.
+priv fn seed(n: u64) -> Vec<u8> {
+    let out = Vec.filled<u8>(24, 9)
+    out.push_u64_be(n)
+    out
+}
+
+priv fn ec_key(n: u64) -> serotype.jose.Jwk fails { serotype.jose.JoseError } { serotype.jose.Jwk.generate(.P256, seed(1000 + n))?.with_thumbprint_kid() }
+
+priv fn ed_key(n: u64) -> serotype.jose.Jwk fails { serotype.jose.JoseError } { serotype.jose.Jwk.generate(.Ed25519, seed(2000 + n))?.with_thumbprint_kid() }
+
+priv fn op_keys() -> serotype.op.KeyRing fails { serotype.jose.JoseError, serotype.core.OidcError } { serotype.op.KeyRing.new([rsa_key()?, ec_key(1)?, ed_key(1)?], [], [serotype.jose.Jwk.generate(.P256, seed(3001))?])? }
+
+priv fn op_config() -> serotype.op.Config { serotype.op.Config.new(ISSUER, std.Redacted.new(Vec.filled<u8>(32, 5)), map_key()) }
+
+priv fn op_server(config: serotype.op.Config) -> serotype.op.Server fails { serotype.jose.JoseError, serotype.core.OidcError } { serotype.op.Server.new(config.clone(), op_keys()?)? }
+
+/// Metadata of a client that may use everything a test does not say otherwise about.
+priv fn client_metadata() -> serotype.core.ClientMetadata {
+    serotype.core.ClientMetadata {
+        redirect_uris: [REDIRECT.clone()], grant_types: ["authorization_code", "implicit", "refresh_token", "client_credentials", serotype.core.GrantType.DeviceCode.name(), serotype.core.GrantType.Ciba.name()],
+        response_types: ["code", "id_token", "id_token token", "code id_token", "code token", "code id_token token"], id_token_signed_response_alg: .Some("ES256"),
+        backchannel_token_delivery_mode: .Some("poll"),
+    }
+}
+
+/// A user with every standard claim there is.
+priv fn alice() -> serotype.op.UserRecord {
+    let c = serotype.core.StandardClaims.new("alice-1", map_key())
+    c.name = .Some("Alice Q. Example")
+    c.given_name = .Some("Alice")
+    c.family_name = .Some("Example")
+    c.middle_name = .Some("Q.")
+    c.nickname = .Some("Al")
+    c.preferred_username = .Some("alice")
+    c.profile = .Some("https://alice.example/")
+    c.picture = .Some("https://alice.example/me.png")
+    c.website = .Some("https://alice.example/blog")
+    c.gender = .Some("female")
+    c.birthdate = .Some("1990-04-01")
+    c.zoneinfo = .Some("Europe/Paris")
+    c.locale = .Some("fr-FR")
+    c.updated_at = .Some(NOW - 5000)
+    c.email = .Some("alice@example.com")
+    c.email_verified = .Some(true)
+    c.phone_number = .Some("+1 555 0100")
+    c.phone_number_verified = .Some(false)
+    c.address = .Some(serotype.core.AddressClaim { locality: .Some("Paris"), country: .Some("FR") })
+    c.extra.insert("department", std.json.Value.Str("research"))
+    serotype.op.UserRecord { sub: "alice-1", username: "alice", claims: c }
+}
+
+priv fn bob() -> serotype.op.UserRecord { serotype.op.UserRecord { sub: "bob-1", username: "bob", claims: serotype.core.StandardClaims.new("bob-1", map_key()) } }
+
+/// A state with both users in it.
+priv fn new_state() -> std.sync.Shared<std.sync.Mutex<serotype.op.MemoryState>> {
+    let s = serotype.op.MemoryState.new(map_key())
+    s.add_user(alice())
+    s.add_user(bob())
+    s.add_hint_token("hint-for-alice", "alice-1")
+    (move s).shared()
+}
+
+priv fn alice_session(auth_time: i64) -> serotype.op.Session { serotype.op.Session { session_id: "session-alice", sub: "alice-1", auth_time, acr: .Some("urn:mace:incommon:iap:silver"), amr: ["pwd"], expires_at: auth_time + 86_400 } }
+
+/// One client on both sides.
+priv struct Pair { server: serotype.op.Server, client: serotype.rp.Config, meta: serotype.core.ProviderMetadata, jwks: serotype.jose.Jwks }
+
+/// Registers a client with `metadata`, signs Alice in, and lets the client discover the provider over
+/// the wire.
+priv fn pair(config: serotype.op.Config, metadata: serotype.core.ClientMetadata) -> Pair needs { serotype.op.Ports } fails { serotype.op.StoreError, serotype.jose.JoseError, serotype.core.OidcError, serotype.core.OAuthError, serotype.rp.RpError } { pair_named(config, metadata, "c1")? }
+
+priv const SECRET: str = "a secret of more than sixty-four characters, which is what HS512 needs to work"
+
+priv fn pair_named(config: serotype.op.Config, metadata: serotype.core.ClientMetadata, client_id: str) -> Pair needs { serotype.op.Ports } fails { serotype.op.StoreError, serotype.jose.JoseError, serotype.core.OidcError, serotype.core.OAuthError, serotype.rp.RpError } {
+    let server = op_server(config)?
+    let secret: Option<std.Redacted<str>> = if needs_secret(metadata) { .Some(std.Redacted.new(SECRET.clone())) } else { .None }
+    let registered = serotype.op.RegisteredClient.new(server, client_id, secret, metadata)?
+    serotype.op.ClientStore.save_client(registered)?
+    serotype.op.SessionStore.save_session(alice_session(NOW - 100))?
+    let client = serotype.rp.Config.new(client_id, metadata.redirect_uris[0], map_key())
+    client.client_secret = secret
+    client.auth_method = registered.auth_method
+    client.security_profile = config.security_profile
+    client.allow_insecure_loopback = config.allow_insecure_loopback
+    let meta = serotype.rp.accept_discovery_response(client, config.issuer, sent(server, serotype.rp.build_discovery_request(client, config.issuer)?, 1))?
+    let cache = serotype.rp.JwksCache.new()
+    cache.accept_response(sent(server, serotype.rp.build_jwks_request(meta)?, 2), NOW)?
+    Pair { server, client, meta, jwks: cache.jwks.clone() }
+}
+
+/// Sends a request that is answered at once.
+priv fn sent(server: serotype.op.Server, req: serotype.core.HttpRequest, n: u64) -> serotype.core.HttpResponse needs { serotype.op.Ports } { answered(server.handle(req, .None, NOW, seed(n))) }
+
+priv fn answered(o: serotype.op.Outcome) -> serotype.core.HttpResponse { o.response() ?? serotype.core.HttpResponse { status: 0 } }
+
+priv fn body_text(r: serotype.core.HttpResponse) -> str { std.text.from_utf8_lossy(r.body) }
+
+priv fn location(r: serotype.core.HttpResponse) -> str fails { serotype.core.OidcError } { r.header("Location")? ?? "" }
+
+/// What the browser brings to the client, by whichever mode the provider chose. A fragment is sent on
+/// by the client's own page.
+priv fn delivered(r: serotype.core.HttpResponse) -> serotype.rp.AuthCallback fails { serotype.core.OidcError, serotype.core.OAuthError } {
+    if r.status == 303 {
+        let url = location(r)?
+        let hash = url.find("#") ?? url.len()
+        if hash < url.len() { return .Received(serotype.core.Params.parse(url[hash + 1..])?) }
+        return .Request(serotype.core.HttpRequest.get(url))
+    }
+    .Request(serotype.core.HttpRequest.post_form(REDIRECT, form_fields(body_text(r))))
+}
+
+/// The hidden fields of a `form_post` page.
+priv fn form_fields(html: str) -> serotype.core.Params {
+    let out = serotype.core.Params.new()
+    for line in html.split("\n") {
+        if !line.starts_with("<input type=\"hidden\"") { continue }
+        let parts = line.split("\"")
+        out.add(unescaped(parts[3]), unescaped(parts[5]))
+    }
+    out
+}
+
+priv fn unescaped(text: str) -> str { text.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&") }
+
+/// Takes the client's plan to the provider as Alice's browser would, pushing first when the plan says
+/// so.
+priv fn browse(p: Pair, plan: serotype.rp.AuthRequestPlan, n: u64) -> serotype.op.Outcome needs { serotype.op.Ports } fails { serotype.rp.RpError } {
+    let url = match plan {
+        .Redirect(url) => url.clone()
+        .Push(request) => serotype.rp.finish_par_response(p.client, p.meta, sent(p.server, request, n + 5000))?
+    }
+    p.server.handle(serotype.core.HttpRequest.get(url), .Some("session-alice"), NOW, seed(n))
+}
+
+/// The same with consent given on the way, down to what the client's callback receives.
+priv fn authorized(p: Pair, plan: serotype.rp.AuthRequestPlan, n: u64) -> serotype.rp.AuthCallback needs { serotype.op.Ports } fails { serotype.rp.RpError, serotype.core.OidcError, serotype.core.OAuthError } {
+    let out = browse(p, plan, n)?
+    if out is .NeedsConsent(pending) { return delivered(answered(serotype.op.grant_consent(p.server, pending, [], .Some("session-alice"), NOW, seed(n + 1))))? }
+    delivered(answered(out))?
+}
+
+/// A finished login: what the callback and the token endpoint gave the client.
+priv struct Login { tx: serotype.rp.AuthTransaction, front: serotype.rp.CallbackResult, tokens: serotype.rp.TokenExchangeResult }
+
+priv fn login(p: Pair, options: serotype.rp.AuthStartOptions, n: u64) -> Login needs { serotype.op.Ports } fails { serotype.rp.RpError, serotype.core.OidcError, serotype.core.OAuthError } {
+    let (plan, tx) = serotype.rp.build_authorization_request(p.client, p.meta, options, NOW, seed(n))?
+    let front = serotype.rp.verify_authorization_callback(p.client, p.meta, p.jwks, tx, authorized(p, plan, n + 10)?, NOW)?
+    let tokens = exchanged(p, tx, front, n + 20)?
+    Login { tx, front, tokens }
+}
+
+/// Redeems the code of a callback, answering a demand for a DPoP nonce once.
+priv fn exchanged(p: Pair, tx: serotype.rp.AuthTransaction, front: serotype.rp.CallbackResult, n: u64) -> serotype.rp.TokenExchangeResult needs { serotype.op.Ports } fails { serotype.rp.RpError } {
+    let code = front.code.clone() ?? ""
+    let sub: Option<str> = match front.id_token {
+        .Some(t) => .Some(t.sub.clone())
+        .None => .None
+    }
+    let first = sent(p.server, with_cert(p, serotype.rp.build_token_exchange_request(p.client, p.meta, tx, code, .None, NOW, seed(n))?), n + 1)
+    serotype.rp.verify_token_response(p.client, p.meta, p.jwks, tx, first, sub, NOW) catch {
+        serotype.rp.RpError.UseDpopNonce(nonce) => {
+            let again = serotype.rp.build_token_exchange_request(p.client, p.meta, tx, code, .Some(nonce.clone()), NOW, seed(n + 2))?
+            serotype.rp.verify_token_response(p.client, p.meta, p.jwks, tx, sent(p.server, with_cert(p, again), n + 3), sub, NOW)?
+        }
+        _ => ?
+    }
+}
+
+priv const CERT: str = "stands in for a DER certificate"
+
+/// Puts the client's certificate on the connection when it authenticates with one.
+priv fn with_cert(p: Pair, req: serotype.core.HttpRequest) -> serotype.core.HttpRequest {
+    let out = req.clone()
+    if p.client.uses_mtls() { out.client_cert = .Some(std.bytes.of_str(CERT)) }
+    out
+}
+
+priv fn user_claims(p: Pair, tokens: serotype.rp.TokenExchangeResult, n: u64) -> serotype.core.StandardClaims needs { serotype.op.Ports } fails { serotype.rp.RpError } {
+    let sub = if tokens.id_token is .Some(t) { t.sub.clone() } else { "" }
+    let req = serotype.rp.build_userinfo_request(p.client, p.meta, tokens.access_token, tokens.dpop_nonce, NOW, seed(n))?
+    serotype.rp.verify_userinfo_response(p.client, p.meta, p.jwks, sub, sent(p.server, with_cert(p, req), n + 1), NOW)?
+}
+
+/// The `error` of a JSON error response, or its status.
+priv fn error_of(r: serotype.core.HttpResponse) -> str {
+    if (try { serotype.core.OAuthError.parse(r.body)? }) is .Ok(e) { e.code.name() } else { "status ${r.status}" }
+}
+
+/// The `error` the provider sent back through the browser.
+priv fn redirected_error(o: serotype.op.Outcome) -> str fails { serotype.core.OidcError, serotype.core.OAuthError } {
+    let r = answered(o)
+    if r.status != 303 { return "status ${r.status}" }
+    let params = match delivered(r)? {
+        .Received(params) => params.clone()
+        .Request(request) => request.query()?
+    }
+    params.get("error") ?? "no error"
+}
+
+/// Made with openssl for these tests, as in `serotype.jose`. The keys protect nothing.
+priv const PEM_RSA2048: str = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQDjEnbBjPpCpSYb\ntc31awsNwOMDBulsDQP1JXFYLP7XD9wZ3u9IsFGXEuznIccn15u9GVqZGtG0mDKo\nIKoN7PbUIplvM9IwhGLMbSOWH0etu3yzlE4yDYIr3WM/ln3EdzByxv5PlcaJX4zU\nCMErOwyM8vgA4GuCwiq26P9K6FRd6NRgwxAH9kqScW9PYkXAae3vmJJODQZgEzIq\n7ZBtrlV3RosXJaW8thm1OtC3uIOR4DcwY+0pg6NS5k/6LQJfYBeothjRN1eP8O79\nfk045PjTrH9zgENuV4GqWQZXmENSOBYopCURC7uKzf/KsUFDw396cddUxCk5O/Ui\nAGBiF2cXAgMBAAECggEAb68jLeuTI7hq1/JBzNXLaAZZIaICqRx1t9uktgPbjBfG\n4AqgkpX2a2Hpl30roVMQzJ9tyiRAxJyfPcZjHdpRROGHqgRI+4gBuB5uBGZ6MN8o\nZIMrOr8eKUkIibwRO9KLx8hMSQSX0/VlJNzxdbvjXmgaxwOanYO20qQi/MrsxArV\nRUK3C7WyOCgzWZvwam8NH5GIVFtIQQnJ8wfMG+LHmq+PiXLpgOFL0paq9PbAiQHB\n4SxIxz8rhZmVkhGMOng7g/tRCUbGiYXV3SbeI2e9nzPSf0xaMVW3DRnKylLJUlqn\n6JPfSa3QSAm3jTfASCxhJ/M5WS1QNoQjdoeEUNnuoQKBgQD1QgKDz6Osd2ifTcQE\n43QTYwvszHMjuNgrefOso1/eef2aN1AC/4UpJIp7eID9fxO5r8Vy8MO8EG9Na9tV\nhCiosl3ZAuSYDI7fLu7b7rkmMgcVRHE8li3zdbKiwE2OOJC5WC/Tg/iHtptUtmRH\nBLIonTEBohUhKiGX+SmBcblwuQKBgQDtBIs9NdrWisYi04NUfhszPVDH9Y5pkXAF\nz6puA5etcYeRtMkkt90ddDB0qwns2Aa2oRWXPsUff4ueMEstJmgybV8mj9JgVbbK\ng4DZ1cZ5xQovLqu1hYT2x0hv2ja+hrJSAOLOxFuiFHK3GJAngAL0MPE274udhwHj\nFjtIJo+OTwKBgFnrZbil/EBTV0xw2plgO0KQYeLj4qMKNldaUvjMvW14FH7iILe4\nrz2yZAN43vISEU1XIHFPzLO64tPj43qrBa00GCxkXyNQF2HEd1azY7aZSPeHLG0m\nMpq8YE5DayvlmUobBw3pqMk5LiIU7RcMpbU2TK1om46ZP8/UTl9jLrYhAoGABjWp\nRDhF/Hr0R/NMrIkFQ2lm1WZMjd1+lthi+bDkZ2njCGE5J9odU+k4X8YfY3IhcuVz\ngFvnpDSePs27Gnq4HiIZbRQ1icqVGGcrmAluwr/zzVqmqwHNgv2jmzKXXpR+1YEq\ncApa8Dsi6kMde7tx2F3z4+GQwdbIqN9rPC+ucScCgYEA05sqK8qttAl0RYkwrP2j\ntf721y06jjW1EsX/cUKnMSsQ3uvdzw09JEQ9t7/m6ESCwN5OmXEb9BjWaWk4zDHe\n3Oc2YMoLji7IFhA6YVVvQxa0lYsPmSIlATFS+euW/EySGw1rrzcUVo6VdcL2nXTC\nIunEZ0PY9XaN7nJUx+LUXME=\n-----END PRIVATE KEY-----\n"
+
+priv const PEM_RSA1024: str = "-----BEGIN PRIVATE KEY-----\nMIICdQIBADANBgkqhkiG9w0BAQEFAASCAl8wggJbAgEAAoGBAM/od/gJh2jws97W\n1K/rwK9g6kW66eUdL9Tjdoc1zkqOh5pi6i00G+YuE7C4YbVYtQ5i5jfusdlU1jKE\nvvDwu6CsZVNcj+IEnTRjsuAw3o7KDS8DAiffRNhk31Ey3gjbUBHZ+wVly7ZSLIiv\nVixWb0F3WuNOKiCGxSF446KcqnrLAgMBAAECgYBGlDxlz5ZQYaYuN+/r6LR41QWy\ntklApi/erXlHXVSyqsAOARZOUipGcc3taCqDTaHpSFmvEzD8/nfYnofTc2W+AQVk\nXY7hTjbwoMs8TQKllHD3GblzxYwpCR58+N39xOvXuMflemBue1ShoPeyThW2L193\nB2HWHbWXHVECAMeuwQJBAPALhDehWPx9VXCzrPw94+/tEGjgSNT+cpfErv5qms5T\nWKKcy9J0f64JPjWxNHDvYTjGynmbtQ69KzEkkzhzkMUCQQDduiB8QMB7MC15QhBo\nGPN+FsgKhd6u9X/Kn8O4PKyFd2CEDYOm+NlZFCMaoVcydLA56Swsu70gE9+aCl4T\njnZPAkBvheo3rk6Zf+FiKxgDWP29SnaFQy6TRmQW/toOeZjSowZbBl3ruRRY1xJ/\n/4RNs+mHZ1RKi3zjDCA1BLkhUQ/BAkAX0yIed8627exU9TZSGSxAxi3kg5Hz9sku\nepBLQanABZ3HUrRswpyIJ9PFzsRR1ZwB/P4UKHAf/EKwiKCnNU2dAkAxDFJhddwZ\nGOn+sEHonBNGZ7Zn4tqXQExScf12xUKeNxCytGwfkS37iL2cADcs6/IrqYJpIs/z\nvlPgT1SDbapd\n-----END PRIVATE KEY-----\n"
+
+/// RS256 is the one algorithm every provider must have (OpenID Connect Core §15.1).
+priv fn rsa_key() -> serotype.jose.Jwk fails { serotype.jose.JoseError } { serotype.jose.Jwk.from_pem(PEM_RSA2048)?.with_thumbprint_kid() }
+
+test "Basic OP: the published keys are public, distinct and named" {
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let doc = json_of(sent(op_server(op_config())?, serotype.core.HttpRequest.get("$ISSUER/jwks"), 1))?
+        let keys = doc.get("keys")?
+        assert keys.len() == 4
+        let kids: Vec<str> = []
+        for i in 0..keys.len() {
+            let k = keys.at(i)?
+            for secret in ["d", "p", "q", "dp", "dq", "qi", "oth", "k"] { assert k.get_view(secret).is_none() }
+            assert text(k, "use") == (if i == 3 { "enc" } else { "sig" })
+            let kid = text(k, "kid")
+            assert kid != "" && !kids.contains(kid)
+            kids.push(kid)
+        }
+        assert text(keys.at(0)?, "kty") == "RSA" && text(keys.at(1)?, "kty") == "EC" && text(keys.at(2)?, "kty") == "OKP"
+    }
+}
+
+// Reading the wire without the library's verifiers.
+
+/// Part `i` of a compact token, decoded.
+priv fn part_of(token: str, i: u64) -> std.json.Value fails { serotype.jose.JoseError } { serotype.jose.json_object(serotype.jose.base64url_decode(std.bytes.of_str(token.split(".")[i]))?)? }
+
+priv fn header_of(token: str) -> std.json.Value fails { serotype.jose.JoseError } { part_of(token, 0)? }
+
+priv fn claims_of(token: str) -> std.json.Value fails { serotype.jose.JoseError } { part_of(token, 1)? }
+
+priv fn json_of(r: serotype.core.HttpResponse) -> std.json.Value fails { serotype.jose.JoseError } { serotype.jose.json_object(r.body)? }
+
+/// A member as text: a string as it is, anything else as JSON, and "" when it is missing.
+priv fn text(v: std.json.Value, name: str) -> str {
+    let .Some(m) = v.get_view(name) else { return "" }
+    m.as_str() ?? m.encode()
+}
+
+/// The names of the members, sorted.
+priv fn names(v: std.json.Value) -> str {
+    let out: Vec<str> = []
+    if v is .Object { keys, .. } {
+        for i in 0..keys.len() { out.push(keys[i].clone()) }
+    }
+    out.sort()
+    std.text.join(out, " ")
+}
+
+/// OpenID Connect Core §3.3.2.11, for the algorithms with SHA-256.
+priv fn left_half(value: str) -> str {
+    let digest = std.crypto.sha256(value)
+    serotype.jose.base64url_encode(digest[..16])
+}
+
+/// A well-formed authorization request by hand.
+priv fn plain_request() -> serotype.core.Params {
+    let p = serotype.core.Params.new()
+    for (name, value) in [("client_id", "c1"), ("response_type", "code"), ("redirect_uri", REDIRECT.clone()), ("scope", "openid"), ("state", "s-1"), ("nonce", "n-1"), ("code_challenge", CHALLENGE.clone()), ("code_challenge_method", "S256")] { p.add(name, value) }
+    p
+}
+
+/// RFC 7636 appendix B.
+priv const VERIFIER: str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+priv const CHALLENGE: str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+
+/// `p` with one parameter replaced, added, or for an empty value left out.
+priv fn changed(p: serotype.core.Params, name: str, value: str) -> serotype.core.Params {
+    let out = serotype.core.Params.new()
+    for x in p.items {
+        if x.name != name { out.items.push(x.clone()) }
+    }
+    if value != "" { out.add(name, value) }
+    out
+}
+
+/// Opens the authorization endpoint in the browser that holds `session`.
+priv fn asked_as(server: serotype.op.Server, params: serotype.core.Params, session: Option<str>, n: u64) -> serotype.op.Outcome needs { serotype.op.Ports } {
+    server.handle(serotype.core.HttpRequest.get(serotype.core.append_query("$ISSUER/authorize", params)), session, NOW, seed(n))
+}
+
+priv fn asked(server: serotype.op.Server, params: serotype.core.Params, n: u64) -> serotype.op.Outcome needs { serotype.op.Ports } { asked_as(server, params, .Some("session-alice"), n) }
+
+/// What comes back when Alice approves everything: the parameters, wherever they were put.
+priv fn approved(server: serotype.op.Server, params: serotype.core.Params, n: u64) -> serotype.core.Params needs { serotype.op.Ports } fails { serotype.core.OidcError, serotype.core.OAuthError } {
+    let out = asked(server, params, n)
+    let r = if out is .NeedsConsent(pending) { answered(serotype.op.grant_consent(server, pending, [], .Some("session-alice"), NOW, seed(n + 1))) } else { answered(out) }
+    params_of(delivered(r)?)?
+}
+
+priv fn params_of(back: serotype.rp.AuthCallback) -> serotype.core.Params fails { serotype.core.OAuthError } {
+    match back {
+        .Received(params) => params.clone()
+        .Request(r) => if r.method is .Post { r.form()? } else { r.query()? }
+    }
+}
+
+/// Redeems `code` by hand with the verifier of `plain_request`.
+priv fn redeemed(p: Pair, code: str, n: u64) -> serotype.core.HttpResponse needs { serotype.op.Ports } fails { serotype.core.OidcError } {
+    let form = serotype.core.Params.new()
+    for (name, value) in [("grant_type", "authorization_code"), ("code", code.clone()), ("redirect_uri", REDIRECT.clone()), ("code_verifier", VERIFIER.clone())] { form.add(name, value) }
+    let req = serotype.core.HttpRequest.post_form("$ISSUER/token", form)
+    req.add_header("Authorization", serotype.core.client_secret_basic(p.client.client_id, p.client.client_secret ?? std.Redacted.new("")))?
+    sent(p.server, req, n)
+}
+
+/// The token response to `params`, by hand from the browser to the code.
+priv fn granted(p: Pair, params: serotype.core.Params, n: u64) -> std.json.Value needs { serotype.op.Ports } fails { serotype.jose.JoseError, serotype.core.OidcError, serotype.core.OAuthError } {
+    json_of(redeemed(p, approved(p.server, params, n)?.get("code") ?? "", n + 5)?)?
+}
+
+/// UserInfo by hand.
+priv fn userinfo(p: Pair, token: str, n: u64) -> serotype.core.HttpResponse needs { serotype.op.Ports } fails { serotype.core.OidcError } {
+    let req = serotype.core.HttpRequest.get("$ISSUER/userinfo")
+    req.add_header("Authorization", "Bearer $token")?
+    sent(p.server, req, n)
+}
+
+/// `metadata` with the public halves of `keys` registered.
+priv fn with_client_keys(metadata: serotype.core.ClientMetadata, keys: Vec<serotype.jose.Jwk>) -> serotype.core.ClientMetadata fails { serotype.jose.JoseError } {
+    let m = metadata.clone()
+    m.jwks = .Some(serotype.jose.json_object(std.bytes.of_str(serotype.jose.Jwks.new(keys.clone()).to_public_jwks()?.to_public_json()?))?)
+    m
+}
+
+priv fn needs_secret(m: serotype.core.ClientMetadata) -> bool {
+    (m.token_endpoint_auth_method ?? "client_secret_basic").starts_with("client_secret_") || (m.id_token_signed_response_alg ?? "").starts_with("HS")
+}
+
+/// The ID Token of a login, verified by the client.
+priv fn id_of(done: Login) -> serotype.rp.VerifiedIdToken fails { serotype.rp.RpError } {
+    let .Some(t) = done.tokens.id_token else { fail serotype.rp.RpError.NonceMismatch }
+    t.clone()
+}
+
+priv fn active(p: Pair, token: std.Redacted<str>, n: u64) -> bool needs { serotype.op.Ports } fails { serotype.rp.RpError } {
+    serotype.rp.accept_introspection_response(sent(p.server, with_cert(p, serotype.rp.build_introspection_request(p.client, p.meta, serotype.core.TokenReference { token: token.clone() }, NOW, seed(n))?), n + 1))?.active
+}
+
+/// What a failed scenario stops with.
+priv fn stop(why: str) -> serotype.op.StoreError { serotype.op.StoreError { why: why.clone() } }

@@ -1,0 +1,588 @@
+/// `serotype.op` against the plans of the OpenID Foundation's conformance suite for providers: Basic,
+/// Implicit, Hybrid, Form Post, Dynamic, Logout, and the extensions up to FAPI 2.0. The names in the
+/// comments are those of the suite's modules. Requests go out and answers are read by hand wherever
+/// `serotype.rp` could hide what is on the wire.
+namespace serotype.conformance
+
+// Basic OP.
+
+test "Basic OP: discovery is complete and truthful" {
+    // oidcc-discovery-endpoint-verification
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let config = op_config()
+        config.allow_dynamic_registration = true
+        config.acr_values_supported = [SILVER.clone()]
+        let server = op_server(config)?
+        let r = sent(server, serotype.core.HttpRequest.get("$ISSUER/.well-known/openid-configuration"), 1)
+        assert r.status == 200 && r.header("Content-Type")? == .Some("application/json")
+        let doc = json_of(r)?
+        assert text(doc, "issuer") == ISSUER
+        for name in ["authorization_endpoint", "token_endpoint", "userinfo_endpoint", "jwks_uri", "registration_endpoint", "end_session_endpoint", "introspection_endpoint", "revocation_endpoint", "pushed_authorization_request_endpoint", "device_authorization_endpoint", "backchannel_authentication_endpoint"] {
+            let url = text(doc, name)
+            assert url.starts_with("$ISSUER/")
+            // What is announced is there: a GET is answered or told to be a POST.
+            assert sent(server, serotype.core.HttpRequest.get(url), 2).status != 404
+        }
+        for (name, wanted) in [
+            ("response_types_supported", ["code", "id_token", "id_token token", "code id_token", "code token", "code id_token token"].to_vec()), ("response_modes_supported", ["query", "fragment", "form_post", "jwt", "query.jwt", "fragment.jwt", "form_post.jwt"].to_vec()),
+            ("grant_types_supported", ["authorization_code", "implicit", "refresh_token", "client_credentials", "urn:ietf:params:oauth:grant-type:device_code", "urn:openid:params:grant-type:ciba"].to_vec()),
+            ("subject_types_supported", ["public", "pairwise"].to_vec()), ("id_token_signing_alg_values_supported", ["RS256", "ES256", "EdDSA"].to_vec()), ("scopes_supported", ["openid", "profile", "email", "address", "phone", "offline_access"].to_vec()),
+            ("token_endpoint_auth_methods_supported", ["client_secret_basic", "client_secret_post", "client_secret_jwt", "private_key_jwt", "tls_client_auth", "self_signed_tls_client_auth", "none"].to_vec()),
+            ("claims_supported", ["sub", "iss", "auth_time", "acr", "name", "email", "address", "phone_number"].to_vec()), ("acr_values_supported", [SILVER.clone()].to_vec()), ("code_challenge_methods_supported", ["S256"].to_vec()),
+        ] {
+            let listed = serotype.jose.member_strs(doc, name)? ?? []
+            for one in wanted { assert listed.contains(one) }
+            assert !listed.contains("plain")
+        }
+        assert !(serotype.jose.member_strs(doc, "id_token_signing_alg_values_supported")? ?? []).contains("none")
+        for name in ["claims_parameter_supported", "request_parameter_supported", "authorization_response_iss_parameter_supported", "frontchannel_logout_supported", "frontchannel_logout_session_supported", "backchannel_logout_supported", "backchannel_logout_session_supported"] { assert text(doc, name) == "true" }
+        assert text(doc, "request_uri_parameter_supported") == "false"
+    }
+}
+
+test "Basic OP: code flow with PKCE, checked claim by claim" {
+    // oidcc-server
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let metadata = client_metadata()
+        // The default: RS256.
+        metadata.id_token_signed_response_alg = .None
+        let p = pair(op_config(), metadata)?
+        let back = approved(p.server, plain_request(), 1)?
+        assert back.get("state") == .Some("s-1") && back.get("iss") == .Some(ISSUER) && !back.has("access_token") && !back.has("id_token") && !back.has("error")
+        let r = redeemed(p, back.get("code") ?? "", 5)?
+        assert r.status == 200 && r.header("Content-Type")? == .Some("application/json") && r.header("Cache-Control")? == .Some("no-store") && r.header("Pragma")? == .Some("no-cache")
+        let got = json_of(r)?
+        assert text(got, "token_type") == "Bearer" && text(got, "expires_in") == "3600" && text(got, "scope") == "openid" && text(got, "refresh_token") != ""
+        let token = text(got, "id_token")
+        let head = header_of(token)?
+        assert text(head, "alg") == "RS256" && text(head, "kid") == (rsa_key()?.kid ?? "?")
+        let id = claims_of(token)?
+        for (name, value) in [("iss", ISSUER.clone()), ("sub", "alice-1"), ("aud", "c1"), ("nonce", "n-1"), ("iat", "$NOW"), ("exp", "${NOW + 3600}"), ("auth_time", "${NOW - 100}"), ("at_hash", left_half(text(got, "access_token")))] { assert text(id, name) == value }
+        let info = userinfo(p, text(got, "access_token"), 10)?
+        assert info.status == 200 && info.header("Content-Type")? == .Some("application/json") && body_text(info) == "{\"sub\":\"alice-1\"}"
+    }
+}
+
+/// A login with the client configured as `method` says, and its secret or key.
+priv fn login_with(method: str, client_id: str, secret: str, n: u64) -> Login needs { serotype.op.Ports } fails { serotype.op.StoreError, serotype.jose.JoseError, serotype.core.OidcError, serotype.core.OAuthError, serotype.rp.RpError } {
+    let key = ec_key(30)?
+    let metadata = with_client_keys(client_metadata(), [key.clone()])?
+    metadata.token_endpoint_auth_method = .Some(method.clone())
+    let p = pair_named(op_config(), metadata, client_id)?
+    p.client.client_signing_key = .Some(key)
+    if secret != "" {
+        let registered = serotype.op.RegisteredClient.new(p.server, client_id, .Some(std.Redacted.new(secret.clone())), metadata)?
+        serotype.op.ClientStore.save_client(registered)?
+        p.client.client_secret = .Some(std.Redacted.new(secret.clone()))
+    }
+    login(p, serotype.rp.AuthStartOptions {}, n)?
+}
+
+test "Basic OP: client_secret_basic, _post, _jwt and private_key_jwt" {
+    // oidcc-server for each variant of client_auth_type, oidcc-server-client-secret-post
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let odd = "p:a+s%s&w=o r/d?#\"<>é€ and at least thirty-two bytes"
+        let n: u64 = 0
+        for (method, client_id, secret) in [("client_secret_basic", "c1", ""), ("client_secret_basic", "https://client.example/a?b=c&d", odd.clone()), ("client_secret_post", "c 2+%", odd.clone()), ("client_secret_jwt", "c3", ""), ("private_key_jwt", "c4", "")] {
+            n += 100
+            assert id_of(login_with(method, client_id, secret, n)?)?.sub == "alice-1"
+        }
+        // On the wire the parts are form-encoded before Base64 (RFC 6749 §2.3.1).
+        let line = serotype.core.client_secret_basic("a:b", std.Redacted.new("c d+%"))
+        // "a%3Ab:c+d%2B%25"
+        assert line == "Basic YSUzQWI6YytkJTJCJTI1"
+        assert serotype.core.parse_client_secret_basic(line)? == ("a:b", "c d+%")
+    }
+}
+
+test "Basic OP: each scope releases its claims at UserInfo and nothing else" {
+    // oidcc-scope-profile, -email, -address, -phone, -all, oidcc-ensure-other-scope-order-succeeds
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let p = pair(op_config(), client_metadata())?
+        let profile = "birthdate family_name gender given_name locale middle_name name nickname picture preferred_username profile sub updated_at website zoneinfo"
+        let n: u64 = 0
+        for (scope, wanted) in [
+            ("openid", "sub"), ("openid profile", profile), ("openid email", "email email_verified sub"), ("openid address", "address sub"), ("openid phone", "phone_number phone_number_verified sub"), ("email openid", "email email_verified sub"),
+            ("openid profile email address phone", "address birthdate email email_verified family_name gender given_name locale middle_name name nickname phone_number phone_number_verified picture preferred_username profile sub updated_at website zoneinfo"),
+        ] {
+            n += 100
+            let got = granted(p, changed(plain_request(), "scope", scope), n)?
+            assert names(json_of(userinfo(p, text(got, "access_token"), n + 10)?)?) == wanted
+            // There is a UserInfo request to be made, so the ID Token stays small (§5.4).
+            assert names(claims_of(text(got, "id_token"))?) == "acr amr at_hash aud auth_time exp iat iss nonce sid sub"
+        }
+        let info = json_of(userinfo(p, text(granted(p, changed(plain_request(), "scope", "openid address phone"), 900)?, "access_token"), 950)?)?
+        assert text(info, "address") == "{\"locality\":\"Paris\",\"country\":\"FR\"}" && text(info, "phone_number_verified") == "false"
+    }
+}
+
+test "Basic OP: the claims parameter, essential and voluntary, for both destinations" {
+    // oidcc-claims-essential
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let p = pair(op_config(), client_metadata())?
+        let claims = r#"{"userinfo":{"name":{"essential":true},"department":null,"shoe_size":{"essential":true}},"id_token":{"email":{"essential":true},"locale":null,"auth_time":{"essential":true},"shoe_size":null}}"#
+        let got = granted(p, changed(plain_request(), "claims", claims), 1)?
+        // A claim the provider does not have is left out, not made up, and is no error (§5.5.1).
+        assert body_text(userinfo(p, text(got, "access_token"), 10)?) == "{\"sub\":\"alice-1\",\"name\":\"Alice Q. Example\",\"department\":\"research\"}"
+        let id = claims_of(text(got, "id_token"))?
+        assert text(id, "email") == "alice@example.com" && text(id, "locale") == "fr-FR" && text(id, "auth_time") == "${NOW - 100}" && text(id, "name") == "" && text(id, "shoe_size") == ""
+        // Asking for a protocol claim does not let a value of the request in.
+        let forced = granted(p, changed(plain_request(), "claims", r#"{"id_token":{"iss":{"value":"https://evil.example"},"nonce":{"value":"x"}}}"#), 20)?
+        assert text(claims_of(text(forced, "id_token"))?, "iss") == ISSUER && text(claims_of(text(forced, "id_token"))?, "nonce") == "n-1"
+        // For another user than the one who is here, somebody has to sign in.
+        let for_bob = changed(plain_request(), "claims", r#"{"id_token":{"sub":{"value":"bob-1"}}}"#)
+        assert asked(p.server, for_bob, 30) is .NeedsLogin(_) && redirected_error(asked(p.server, changed(for_bob, "prompt", "none"), 31))? == "login_required"
+    }
+}
+
+test "Basic OP: max_age and auth_time" {
+    // oidcc-max-age-1, oidcc-max-age-10000
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let p = pair(op_config(), client_metadata())?
+        let relaxed = granted(p, changed(plain_request(), "max_age", "10000"), 1)?
+        assert text(claims_of(text(relaxed, "id_token"))?, "auth_time") == "${NOW - 100}"
+        let .NeedsLogin(pending) = asked(p.server, changed(plain_request(), "max_age", "1"), 20) else { fail stop("no login page") }
+        serotype.op.SessionStore.save_session(alice_session(NOW))?
+        let back = params_of(delivered(answered(serotype.op.complete_authorization(p.server, pending, .Some("session-alice"), NOW, seed(21))))?)?
+        let id = claims_of(text(json_of(redeemed(p, back.get("code") ?? "", 22)?)?, "id_token"))?
+        // Later than the first one, and recent enough.
+        assert text(id, "auth_time") == "$NOW"
+    }
+}
+
+test "Basic OP: prompt=none answers at once, one way or the other" {
+    // oidcc-prompt-none-not-logged-in, oidcc-prompt-none-logged-in
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let p = pair(op_config(), client_metadata())?
+        let silent = changed(plain_request(), "prompt", "none")
+        let r = answered(asked_as(p.server, silent, .None, 1))
+        assert r.status == 303 && location(r)?.starts_with("$REDIRECT?error=login_required&") && location(r)?.contains("state=s-1")
+        assert redirected_error(asked_as(p.server, silent, .Some("no such session"), 2))? == "login_required"
+        assert redirected_error(asked(p.server, silent, 3))? == "consent_required"
+        let first = granted(p, plain_request(), 4)?
+        let second = granted(p, silent, 20)?
+        assert text(claims_of(text(first, "id_token"))?, "sub") == text(claims_of(text(second, "id_token"))?, "sub") && text(claims_of(text(second, "id_token"))?, "auth_time") == "${NOW - 100}"
+    }
+}
+
+test "Basic OP: prompt=login, prompt=consent, and prompts that contradict each other" {
+    // oidcc-prompt-login
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let p = pair(op_config(), client_metadata())?
+        let _ = granted(p, plain_request(), 1)?
+        assert asked(p.server, plain_request(), 10) is .Respond(_)
+        assert asked(p.server, changed(plain_request(), "prompt", "consent"), 11) is .NeedsConsent(_)
+        let .NeedsLogin(pending) = asked(p.server, changed(plain_request(), "prompt", "login"), 12) else { fail stop("no login page") }
+        assert serotype.op.complete_authorization(p.server, pending, .Some("session-alice"), NOW, seed(13)) is .NeedsLogin(_)
+        serotype.op.SessionStore.save_session(alice_session(NOW))?
+        assert redirected_error(serotype.op.complete_authorization(p.server, pending, .Some("session-alice"), NOW, seed(14)))? == "no error"
+        for prompt in ["none login", "none consent", "login none", "none select_account"] { assert redirected_error(asked(p.server, changed(plain_request(), "prompt", prompt), 15))? == "invalid_request" }
+    }
+}
+
+priv const SILVER: str = "urn:mace:incommon:iap:silver"
+
+test "Basic OP: id_token_hint, acr_values, and parameters that only advise" {
+    // oidcc-id-token-hint, oidcc-ensure-request-with-acr-values-succeeds, oidcc-login-hint,
+    // oidcc-ui-locales, oidcc-claims-locales, oidcc-display-page, oidcc-display-popup,
+    // oidcc-ensure-request-with-unknown-parameter-succeeds
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let p = pair(op_config(), client_metadata())?
+        let hint = text(granted(p, plain_request(), 1)?, "id_token")
+        let silent = changed(changed(plain_request(), "prompt", "none"), "id_token_hint", hint)
+        assert redirected_error(asked(p.server, silent, 10))? == "no error"
+        serotype.op.SessionStore.save_session(serotype.op.Session { session_id: "session-bob", sub: "bob-1", auth_time: NOW, expires_at: NOW + 1000 })?
+        assert redirected_error(asked_as(p.server, silent, .Some("session-bob"), 11))? == "login_required"
+
+        let n: u64 = 20
+        for (name, value) in [("acr_values", SILVER.clone()), ("acr_values", "1 2"), ("login_hint", "bob"), ("ui_locales", "se"), ("claims_locales", "se"), ("display", "page"), ("display", "popup"), ("extra", "foobar"), ("nonce", "")] {
+            n += 10
+            let id = claims_of(text(granted(p, changed(plain_request(), name, value), n)?, "id_token"))?
+            // The context that was reached, whatever was asked for.
+            assert text(id, "acr") == SILVER && text(id, "sub") == "alice-1" && text(id, "nonce") == if name == "nonce" { "" } else { "n-1" }
+        }
+        let essential = changed(plain_request(), "claims", r#"{"id_token":{"acr":{"essential":true,"values":["urn:mace:incommon:iap:gold"]}}}"#)
+        assert asked(p.server, essential, 200) is .NeedsLogin(_) && redirected_error(asked(p.server, changed(essential, "prompt", "none"), 201))? == "unmet_authentication_requirements"
+    }
+}
+
+test "Basic OP: requests without what they need" {
+    // oidcc-response-type-missing, oidcc-ensure-registered-redirect-uri, oidcc-codereuse
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let p = pair(op_config(), client_metadata())?
+        assert redirected_error(asked(p.server, changed(plain_request(), "response_type", ""), 1))? == "invalid_request"
+        let astray = answered(asked(p.server, changed(plain_request(), "redirect_uri", "https://rp.example/other"), 2))
+        assert astray.status == 400 && astray.header("Location")?.is_none()
+        let code = approved(p.server, plain_request(), 3)?.get("code") ?? ""
+        assert redeemed(p, code, 10)?.status == 200
+        let again = redeemed(p, code, 11)?
+        assert again.status == 400 && error_of(again) == "invalid_grant" && again.is_no_store()
+    }
+}
+
+test "Basic OP: UserInfo by GET, by POST with a header, and by POST with a body" {
+    // oidcc-userinfo-get, oidcc-userinfo-post-header, oidcc-userinfo-post-body
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let p = pair(op_config(), client_metadata())?
+        let got = granted(p, changed(plain_request(), "scope", "openid email"), 1)?
+        let token = text(got, "access_token")
+        let by_get = userinfo(p, token, 10)?
+        let empty = serotype.core.HttpRequest.post_form("$ISSUER/userinfo", serotype.core.Params.new())
+        empty.add_header("Authorization", "Bearer $token")?
+        let form = serotype.core.Params.new()
+        form.add("access_token", token)
+        for r in [sent(p.server, empty, 11), sent(p.server, serotype.core.HttpRequest.post_form("$ISSUER/userinfo", form), 12)] { assert r.status == 200 && r.body == by_get.body }
+        // The subject is that of the ID Token (§5.3.2).
+        assert text(json_of(by_get)?, "sub") == text(claims_of(text(got, "id_token"))?, "sub")
+        let none = sent(p.server, serotype.core.HttpRequest.get("$ISSUER/userinfo"), 13)
+        // One challenge for each way to present a token.
+        assert none.status == 401 && challenges(none) == ["Bearer", "DPoP"]
+    }
+}
+
+/// The schemes the response asks for.
+priv fn challenges(r: serotype.core.HttpResponse) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in r.headers {
+        if std.text.ascii_lower_str(h.name) == "www-authenticate" { out.push(h.value.split(" ")[0].clone()) }
+    }
+    out
+}
+
+test "Basic OP: pairwise subjects with a sector_identifier_uri" {
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let config = op_config()
+        config.allow_dynamic_registration = true
+        let server = op_server(config)?
+        let subs: Vec<str> = []
+        let n: u64 = 0
+        for (sector, hosts) in [("https://sector.example/uris.json", ["https://one.example/cb", "https://two.example/cb"]), ("https://sector.example/uris.json", ["https://three.example/cb", "https://four.example/cb"]), ("https://other.example/uris.json", ["https://one.example/cb", "https://two.example/cb"])] {
+            n += 100
+            let wanted = client_metadata()
+            wanted.redirect_uris = hosts.to_vec()
+            wanted.subject_type = .Some("pairwise")
+            wanted.sector_identifier_uri = .Some(sector.clone())
+            let req = serotype.core.HttpRequest { method: .Post, url: "$ISSUER/register", headers: [serotype.core.Header { name: "Content-Type", value: "application/json" }], body: std.bytes.of_str(wanted.to_json()) }
+            let .NeedsDocuments(urls) = server.handle(req, .None, NOW, seed(n)) else { fail stop("the document was not asked for") }
+            assert urls == [sector.clone()]
+            // A document that does not list every redirect URI stops the registration (§8.1).
+            let partial = serotype.op.FetchedDocument { url: sector.clone(), body: std.bytes.of_str("[\"${hosts[0]}\"]") }
+            assert error_of(answered(serotype.op.complete_registration(server, req, [partial], NOW, seed(n + 1)))) == "invalid_client_metadata"
+            let full = serotype.op.FetchedDocument { url: sector.clone(), body: std.bytes.of_str("[\"${hosts[0]}\",\"${hosts[1]}\"]") }
+            let made = serotype.rp.accept_registration_response(answered(serotype.op.complete_registration(server, req, [full], NOW, seed(n + 2))))?
+            serotype.op.SessionStore.save_session(alice_session(NOW - 100))?
+            let client = serotype.rp.Config.new(made.client_id, hosts[0], map_key())
+            client.client_secret = made.client_secret.clone()
+            let p = Pair { server: server.clone(), client, meta: serotype.op.build_discovery_metadata(server), jwks: server.keys.public_jwks()? }
+            let done = login(p, serotype.rp.AuthStartOptions {}, n + 10)?
+            assert user_claims(p, done.tokens, n + 50)?.sub == id_of(done)?.sub
+            subs.push(id_of(done)?.sub.clone())
+        }
+        assert subs[0] == subs[1] && subs[0] != subs[2] && !subs.contains("alice-1")
+    }
+}
+
+// Implicit OP.
+
+test "Implicit OP: id_token and id_token token come in the fragment" {
+    // oidcc-server with response_type id_token and id_token token
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let p = pair(op_config(), client_metadata())?
+        let n: u64 = 0
+        for kind in ["id_token", "id_token token"] {
+            n += 100
+            let asking = changed(changed(plain_request(), "response_type", kind), "scope", "openid email")
+            let out = asked(p.server, asking, n)
+            let r = if out is .NeedsConsent(pending) { answered(serotype.op.grant_consent(p.server, pending, [], .Some("session-alice"), NOW, seed(n + 1))) } else { answered(out) }
+            assert location(r)?.starts_with("$REDIRECT#") && r.is_no_store()
+            let back = params_of(delivered(r)?)?
+            let id = claims_of(back.get("id_token") ?? "")?
+            assert !back.has("code") && back.get("state") == .Some("s-1") && text(id, "nonce") == "n-1" && text(id, "aud") == "c1" && text(id, "c_hash") == ""
+            if kind == "id_token" {
+                // No access token to fetch the claims with, so they are here (§5.4).
+                assert !back.has("access_token") && !back.has("token_type") && text(id, "at_hash") == "" && text(id, "email") == "alice@example.com"
+            } else {
+                assert back.get("token_type") == .Some("Bearer") && back.get("expires_in") == .Some("3600") && !back.has("refresh_token")
+                assert text(id, "at_hash") == left_half(back.get("access_token") ?? "") && text(id, "email") == ""
+                assert text(json_of(userinfo(p, back.get("access_token") ?? "", n + 5)?)?, "email") == "alice@example.com"
+            }
+            // oidcc-ensure-request-without-nonce-fails: in the fragment too.
+            let refused = answered(asked(p.server, changed(asking, "nonce", ""), n + 6))
+            assert location(refused)?.starts_with("$REDIRECT#error=invalid_request&") && location(refused)?.contains("state=s-1")
+            assert location(answered(asked(p.server, changed(asking, "response_mode", "query"), n + 7)))?.starts_with("$REDIRECT#error=invalid_request&")
+        }
+    }
+}
+
+// Hybrid OP.
+
+test "Hybrid OP: every combination, its hashes, and one subject on both channels" {
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let p = pair(op_config(), client_metadata())?
+        let n: u64 = 0
+        for (kind, with_id, with_token) in [("code id_token", true, false), ("code token", false, true), ("code id_token token", true, true)] {
+            n += 100
+            let asking = changed(plain_request(), "response_type", kind)
+            let back = approved(p.server, asking, n)?
+            let code = back.get("code") ?? ""
+            assert code != "" && back.has("id_token") == with_id && back.has("access_token") == with_token
+            let front = if with_id { claims_of(back.get("id_token") ?? "")? } else { serotype.jose.json_object(std.bytes.of_str("{}"))? }
+            if with_id { assert text(front, "c_hash") == left_half(code) && text(front, "s_hash") == left_half("s-1") && text(front, "nonce") == "n-1" && text(front, "at_hash") == if with_token { left_half(back.get("access_token") ?? "") } else { "" } }
+            let got = json_of(redeemed(p, code, n + 5)?)?
+            let id = claims_of(text(got, "id_token"))?
+            assert text(id, "nonce") == "n-1" && text(id, "at_hash") == left_half(text(got, "access_token"))
+            if with_id {
+                for same in ["iss", "sub", "aud", "auth_time", "sid"] { assert text(id, same) == text(front, same) }
+            }
+            if with_token { assert back.get("access_token") != .Some(text(got, "access_token")) && userinfo(p, back.get("access_token") ?? "", n + 6)?.status == 200 }
+            // oidcc-ensure-request-without-nonce-fails, for everything but the code flow
+            assert redirected_error(asked(p.server, changed(asking, "nonce", ""), n + 7))? == "invalid_request"
+        }
+    }
+}
+
+// Form Post OP.
+
+test "Form Post OP: a page that submits itself, for every response type" {
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let p = pair(op_config(), client_metadata())?
+        let _ = granted(p, plain_request(), 1)?
+        let n: u64 = 10
+        for kind in ["code", "id_token", "id_token token", "code id_token", "code token", "code id_token token"] {
+            n += 10
+            let r = answered(asked(p.server, changed(changed(plain_request(), "response_type", kind), "response_mode", "form_post"), n))
+            let html = body_text(r)
+            assert r.status == 200 && r.header("Location")?.is_none() && r.is_no_store() && (r.header("Content-Type")? ?? "").starts_with("text/html")
+            assert html.contains("method=\"post\"") && html.contains("action=\"$REDIRECT\"") && html.contains("submit()") && html.split("<form").len() == 2
+            // Only its own script runs, and the form goes only where the response does.
+            let csp = r.header("Content-Security-Policy")? ?? ""
+            assert csp.contains("default-src 'none'") && csp.contains("script-src 'sha256-") && !csp.contains("unsafe-inline")
+            let fields = form_fields(html)
+            for part in ["code", "id_token", "token"] {
+                let name = if part == "token" { "access_token" } else { part }
+                assert fields.has(name) == kind.split(" ").contains(part)
+            }
+            assert fields.get("state") == .Some("s-1") && fields.get("iss") == .Some(ISSUER)
+        }
+        let refused = form_fields(body_text(answered(asked(p.server, changed(changed(plain_request(), "response_mode", "form_post"), "prompt", "none login"), 200))))
+        assert refused.get("error") == .Some("invalid_request") && refused.get("state") == .Some("s-1") && !refused.has("code")
+    }
+}
+
+test "Form Post OP: hostile values stay values" {
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let p = pair(op_config(), client_metadata())?
+        let _ = granted(p, plain_request(), 1)?
+        let clean = body_text(answered(asked(p.server, changed(plain_request(), "response_mode", "form_post"), 10)))
+        for state in ["\"><script>alert(1)</script>", "' onfocus='alert(1)", "</form><form action=https://evil.example>", "&quot;&#x3e;", "a\u{2028}b"] {
+            let html = body_text(answered(asked(p.server, changed(changed(plain_request(), "response_mode", "form_post"), "state", state), 11)))
+            assert form_fields(html).get("state") == .Some(state.clone())
+            for tag in ["<script", "<form", "<input", "alert(1)</script>"] { assert html.split(tag).len() == clean.split(tag).len() }
+        }
+    }
+}
+
+// Dynamic OP.
+
+priv fn open_server() -> serotype.op.Server fails { serotype.jose.JoseError, serotype.core.OidcError } {
+    let config = op_config()
+    config.allow_dynamic_registration = true
+    op_server(config)?
+}
+
+priv fn json_request(method: serotype.core.HttpMethod, url: str, token: str, body: str) -> serotype.core.HttpRequest fails { serotype.core.OidcError } {
+    let req = serotype.core.HttpRequest { method, url: url.clone(), body: std.bytes.of_str(body) }
+    if body != "" { req.add_header("Content-Type", "application/json")? }
+    if token != "" { req.add_header("Authorization", "Bearer $token")? }
+    req
+}
+
+test "Dynamic OP: WebFinger" {
+    // oidcc-discovery-issuer via acct: and https: identifiers
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let server = open_server()?
+        for resource in ["acct:alice@op.example", "https://op.example/alice"] {
+            let q = serotype.core.Params.new()
+            q.add("resource", resource)
+            q.add("rel", "http://openid.net/specs/connect/1.0/issuer")
+            let r = sent(server, serotype.core.HttpRequest.get(serotype.core.append_query("$ISSUER/.well-known/webfinger", q)), 1)
+            let doc = json_of(r)?
+            assert r.header("Content-Type")? == .Some("application/jrd+json") && text(doc, "subject") == resource && text(doc.get("links")?.at(0)?, "href") == ISSUER
+        }
+        assert sent(server, serotype.core.HttpRequest.get("$ISSUER/.well-known/webfinger?resource=acct%3Aalice%40elsewhere.example"), 2).status == 404
+    }
+}
+
+test "Dynamic OP: register, then read, update and delete the registration" {
+    // oidcc-registration-*, RFC 7591 and RFC 7592
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let server = open_server()?
+        let wanted = r#"{"redirect_uris":["https://rp.example/cb"],"client_name":"Example","logo_uri":"https://rp.example/logo.png","policy_uri":"https://rp.example/policy","tos_uri":"https://rp.example/tos","contacts":["ops@rp.example"],"extra_member":1}"#
+        let r = sent(server, json_request(.Post, "$ISSUER/register", "", wanted)?, 1)
+        assert r.status == 201 && r.is_no_store()
+        let made = json_of(r)?
+        let id = text(made, "client_id")
+        let (url, token) = (text(made, "registration_client_uri"), text(made, "registration_access_token"))
+        // The defaults of OpenID Connect Registration §2 are filled in and said.
+        for (name, value) in [("client_secret_expires_at", "0"), ("client_id_issued_at", "$NOW"), ("token_endpoint_auth_method", "client_secret_basic"), ("id_token_signed_response_alg", "RS256"), ("response_types", "[\"code\"]"), ("grant_types", "[\"authorization_code\"]"), ("client_name", "Example"), ("logo_uri", "https://rp.example/logo.png"), ("policy_uri", "https://rp.example/policy"), ("tos_uri", "https://rp.example/tos")] { assert text(made, name) == value }
+        assert id != "" && text(made, "client_secret").len() >= 32 && url == "$ISSUER/register/$id" && token != ""
+
+        assert text(json_of(sent(server, json_request(.Get, url, token, "")?, 2))?, "client_name") == "Example"
+        let update = "{\"client_id\":\"$id\",\"redirect_uris\":[\"https://rp.example/cb2\"],\"client_name\":\"Renamed\"}"
+        let updated = json_of(sent(server, json_request(.Put, url, token, update)?, 3))?
+        assert text(updated, "client_name") == "Renamed" && text(updated, "redirect_uris") == "[\"https://rp.example/cb2\"]" && text(updated, "logo_uri") == ""
+        // Another client's name, or its token, changes nothing.
+        assert sent(server, json_request(.Put, url, token, update.replace(id, "c1"))?, 4).status == 400
+        for bad in ["", "guessed"] { assert sent(server, json_request(.Get, url, bad, "")?, 5).status == 401 }
+        assert sent(server, json_request(.Delete, url, token, "")?, 6).status == 204 && sent(server, json_request(.Get, url, token, "")?, 7).status == 401
+
+        for (body, error) in [
+            (r#"{"redirect_uris":["https://rp.example/cb#x"]}"#, "invalid_redirect_uri"), (r#"{"redirect_uris":["javascript:alert(1)"]}"#, "invalid_redirect_uri"), (r#"{"redirect_uris":[]}"#, "invalid_redirect_uri"),
+            (r#"{"redirect_uris":["https://rp.example/cb"],"logo_uri":"javascript:alert(1)"}"#, "invalid_client_metadata"), (r#"{"redirect_uris":["https://rp.example/cb"],"id_token_signed_response_alg":"none"}"#, "invalid_client_metadata"),
+            (r#"{"redirect_uris":["https://rp.example/cb"],"token_endpoint_auth_method":"private_key_jwt"}"#, "invalid_client_metadata"),
+        ] { assert error_of(sent(server, json_request(.Post, "$ISSUER/register", "", body)?, 8)) == error }
+    }
+}
+
+test "Dynamic OP: encrypted ID Tokens are a JWS inside a JWE" {
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let ec = serotype.jose.Jwk.generate(.P256, seed(50))?.with_kid("enc-ec").with_use(.Enc)
+        let rsa = serotype.jose.Jwk.from_pem(PEM_RSA2048)?.with_kid("enc-rsa").with_use(.Enc)
+        let n: u64 = 0
+        for (alg, enc, key) in [("RSA-OAEP", "A256GCM", rsa.clone()), ("RSA-OAEP-256", "A128CBC-HS256", rsa), ("ECDH-ES", "A128GCM", ec.clone()), ("ECDH-ES+A256KW", "A256CBC-HS512", ec)] {
+            n += 100
+            let metadata = with_client_keys(client_metadata(), [key.clone()])?
+            metadata.id_token_encrypted_response_alg = .Some(alg.clone())
+            metadata.id_token_encrypted_response_enc = .Some(enc.clone())
+            let p = pair(op_config(), metadata)?
+            let token = text(granted(p, plain_request(), n)?, "id_token")
+            let head = header_of(token)?
+            assert token.split(".").len() == 5 && text(head, "alg") == alg && text(head, "enc") == enc && text(head, "kid") == (key.kid ?? "?") && text(head, "cty") == "JWT" && text(head, "zip") == ""
+            let policy = serotype.jose.JwePolicy { allowed_algs: [serotype.jose.JweAlg.parse(alg)?], allowed_encs: [serotype.jose.JweEnc.parse(enc)?] }
+            let inner = std.text.from_utf8_lossy(serotype.jose.jwe_decrypt_compact(token, key, policy)?.plaintext)
+            assert inner.split(".").len() == 3 && text(header_of(inner)?, "alg") == "ES256" && text(claims_of(inner)?, "sub") == "alice-1"
+            p.client.client_decryption_keys = [key.clone()]
+            p.client.require_encrypted_id_token = true
+            assert id_of(login(p, serotype.rp.AuthStartOptions {}, n + 20)?)?.token.split(".").len() == 3
+        }
+    }
+}
+
+test "Dynamic OP: signed and encrypted UserInfo" {
+    // oidcc-userinfo-rs256
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let key = serotype.jose.Jwk.generate(.P256, seed(50))?.with_kid("enc-1").with_use(.Enc)
+        let n: u64 = 0
+        for (alg, encrypted) in [("RS256", false), ("ES256", false), ("EdDSA", true), ("", true)] {
+            n += 100
+            let metadata = with_client_keys(client_metadata(), [key.clone()])?
+            if alg != "" { metadata.userinfo_signed_response_alg = .Some(alg.clone()) }
+            if encrypted { metadata.userinfo_encrypted_response_alg = .Some("ECDH-ES") }
+            let p = pair(op_config(), metadata)?
+            p.client.client_decryption_keys = [key.clone()]
+            let done = login(p, serotype.rp.AuthStartOptions { scopes: ["openid", "email"] }, n)?
+            let r = userinfo(p, done.tokens.access_token.expose().to_owned(), n + 50)?
+            assert r.header("Content-Type")? == .Some("application/jwt")
+            let token = body_text(r)
+            assert token.split(".").len() == if encrypted { 5 } else { 3 }
+            // Signed responses say who they are from and for (§5.3.2).
+            if !encrypted { assert text(header_of(token)?, "alg") == alg && text(claims_of(token)?, "iss") == ISSUER && text(claims_of(token)?, "aud") == "c1" && text(claims_of(token)?, "sub") == "alice-1" }
+            assert user_claims(p, done.tokens, n + 60)?.email == .Some("alice@example.com")
+        }
+    }
+}
+
+// Logout and Session OP.
+
+priv const BYE: str = "https://rp.example/bye"
+
+priv fn logout_metadata() -> serotype.core.ClientMetadata {
+    let m = client_metadata()
+    m.post_logout_redirect_uris = [BYE.clone(), "$BYE?from=op"]
+    m
+}
+
+/// The end-session endpoint in Alice's browser.
+priv fn left(p: Pair, params: serotype.core.Params, n: u64) -> serotype.op.Outcome needs { serotype.op.Ports } {
+    p.server.handle(serotype.core.HttpRequest.get(serotype.core.append_query("$ISSUER/logout", params)), .Some("session-alice"), NOW, seed(n))
+}
+
+test "Logout OP: RP-initiated, with a hint, an exact address and the state back" {
+    // oidcc-rp-initiated-logout and its -bad-*, -no-*, -modified-* variants
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let p = pair(op_config(), logout_metadata())?
+        let hint = text(granted(p, plain_request(), 1)?, "id_token")
+        let good = serotype.core.Params.new()
+        for (name, value) in [("id_token_hint", hint.clone()), ("post_logout_redirect_uri", BYE.clone()), ("state", "a&b=c")] { good.add(name, value) }
+        let tampered = "${hint[..hint.len() - 6]}AAAAAA"
+        for (name, value) in [("post_logout_redirect_uri", "https://evil.example/"), ("post_logout_redirect_uri", "$BYE/"), ("post_logout_redirect_uri", "$BYE?x=1"), ("post_logout_redirect_uri", REDIRECT.clone()), ("id_token_hint", tampered), ("id_token_hint", "junk"), ("client_id", "c2")] {
+            let r = answered(left(p, changed(good, name, value), 10))
+            assert r.status == 400 && r.header("Location")?.is_none()
+        }
+        assert serotype.op.SessionStore.find_session("session-alice")?.is_some()
+        // Without a hint the user is asked, and nothing has happened yet.
+        assert left(p, changed(changed(good, "id_token_hint", ""), "client_id", "c1"), 11) is .NeedsLogoutConfirmation(_) && left(p, serotype.core.Params.new(), 12) is .NeedsLogoutConfirmation(_)
+        let .LoggedOut { response, .. } = left(p, good, 13) else { fail stop("still signed in") }
+        assert response.status == 303 && location(response)? == "$BYE?state=a%26b%3Dc" && serotype.op.SessionStore.find_session("session-alice")?.is_none()
+        assert redirected_error(asked(p.server, changed(plain_request(), "prompt", "none"), 14))? == "login_required"
+        // An address that has a query of its own keeps it.
+        let .LoggedOut { response, .. } = left(p, changed(good, "post_logout_redirect_uri", "$BYE?from=op"), 15) else { fail stop("no answer") }
+        assert location(response)? == "$BYE?from=op&state=a%26b%3Dc"
+    }
+}
+
+test "Logout OP: front-channel frames carry iss and sid" {
+    // oidcc-frontchannel-rp-initiated-logout
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let ids: Vec<std.json.Value> = []
+        let pairs: Vec<Pair> = []
+        for (id, host) in [("c1", "one"), ("c2", "two")] {
+            let metadata = logout_metadata()
+            metadata.redirect_uris = ["https://$host.example/cb"]
+            metadata.frontchannel_logout_uri = .Some("https://$host.example/front?x=1&y=2")
+            metadata.frontchannel_logout_session_required = .Some(true)
+            pairs.push(pair_named(op_config(), metadata, id)?)
+        }
+        for p in pairs { ids.push(claims_of(id_of(login(p, serotype.rp.AuthStartOptions {}, 100 * (ids.len() + 1))?)?.token)?) }
+        let .LoggedOut { response, backchannel } = serotype.op.confirm_logout(pairs[0].server, serotype.op.PendingLogout {}, "session-alice", NOW, seed(1)) else { fail stop("still signed in") }
+        let html = body_text(response)
+        assert response.status == 200 && response.is_no_store() && backchannel.is_empty() && html.split("<iframe").len() == 3
+        for (i, host) in [(0u64, "one"), (1, "two")] {
+            let sid = text(ids[i], "sid")
+            assert sid != "" && html.contains("src=\"https://$host.example/front?x=1&amp;y=2&amp;iss=https%3A%2F%2Fop.example&amp;sid=${serotype.core.form_encode(sid)}\"")
+            assert (response.header("Content-Security-Policy")? ?? "").contains("https://$host.example")
+        }
+    }
+}
+
+test "Logout OP: the back-channel Logout Token" {
+    // oidcc-backchannel-rp-initiated-logout
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let metadata = logout_metadata()
+        metadata.backchannel_logout_uri = .Some("https://rp.example/backchannel")
+        metadata.backchannel_logout_session_required = .Some(true)
+        let p = pair(op_config(), metadata)?
+        let id = claims_of(text(granted(p, plain_request(), 1)?, "id_token"))?
+        let .LoggedOut { backchannel, .. } = serotype.op.confirm_logout(p.server, serotype.op.PendingLogout {}, "session-alice", NOW, seed(20)) else { fail stop("still signed in") }
+        assert backchannel.len() == 1 && backchannel[0].method is .Post && backchannel[0].url == "https://rp.example/backchannel" && backchannel[0].header("Content-Type")? == .Some("application/x-www-form-urlencoded")
+        let form = backchannel[0].form()?
+        assert form.items.len() == 1
+        let token = form.get("logout_token") ?? ""
+        let (head, claims) = (header_of(token)?, claims_of(token)?)
+        assert text(head, "typ") == "logout+jwt" && text(head, "alg") == "ES256" && text(head, "kid") == (ec_key(1)?.kid ?? "?")
+        for (name, value) in [("iss", ISSUER.clone()), ("aud", "c1"), ("sub", "alice-1"), ("sid", text(id, "sid")), ("iat", "$NOW"), ("events", "{\"http://schemas.openid.net/event/backchannel-logout\":{}}")] { assert text(claims, name) == value }
+        // A nonce would let it pass for an ID Token (Back-Channel Logout §2.4).
+        assert text(claims, "jti") != "" && claims.get_view("nonce").is_none() && (serotype.jose.member_date(claims, "exp")? ?? 0) <= NOW + 120
+    }
+}
+
+test "Session OP: session_state depends on the client, its origin, the browser state and the salt" {
+    // Session Management §3.2. The value is computed for an application that serves
+    // `check_session_iframe`; the provider itself announces none.
+    let b = serotype.core.SessionBinding { client_id: "c1", origin: "https://rp.example", op_browser_state: "opbs-1" }
+    let state = serotype.core.session_state(b, "salt-1")
+    let digest = std.crypto.sha256("c1 https://rp.example opbs-1 salt-1")
+    assert state == "${serotype.jose.base64url_encode(digest)}.salt-1" && serotype.core.verify_session_state(b, state)
+    for other in [serotype.core.SessionBinding { client_id: "c2", ..b.clone() }, serotype.core.SessionBinding { origin: "https://rp.example:8443", ..b.clone() }, serotype.core.SessionBinding { op_browser_state: "opbs-2", ..b.clone() }] { assert !serotype.core.verify_session_state(other, state) }
+    for bad in ["", ".", "$state-2", state.split(".")[0].clone()] { assert !serotype.core.verify_session_state(b, bad) }
+}

@@ -1,0 +1,523 @@
+/// Endpoints reached without a browser: introspection (RFC 7662), revocation (RFC 7009), the device
+/// flow (RFC 8628) and client-initiated backchannel authentication (CIBA Core 1.0).
+namespace serotype.core
+
+// Introspection and revocation.
+
+/// The request of both endpoints: a token, and maybe what kind it is. The hint only speeds up the
+/// search; a wrong one changes nothing.
+pub struct TokenReference { pub token: std.Redacted<str>, pub token_type_hint: Option<str> = .None }
+
+pub fn TokenReference.to_params(r: TokenReference) -> Params {
+    let p = Params.new()
+    p.add("token", r.token.expose().to_owned())
+    p.add_opt("token_type_hint", r.token_type_hint)
+    p
+}
+
+pub fn TokenReference.parse(form: Params) -> TokenReference fails { OAuthError } {
+    TokenReference { token: std.Redacted.new(form.require("token")?), token_type_hint: form.get("token_type_hint") }
+}
+
+/// What a resource server learns about a token.
+pub struct IntrospectionResponse {
+    pub active: bool
+    pub scope: Option<str> = .None
+    pub client_id: Option<str> = .None
+    pub username: Option<str> = .None
+    pub token_type: Option<str> = .None
+    pub exp: Option<i64> = .None
+    pub iat: Option<i64> = .None
+    pub nbf: Option<i64> = .None
+    pub sub: Option<str> = .None
+    pub aud: Vec<str> = []
+    pub iss: Option<str> = .None
+    pub jti: Option<str> = .None
+    /// The key or certificate the token is bound to, an object with `jkt` or `x5t#S256`.
+    pub cnf: Option<std.json.Value> = .None
+    pub extra: Vec<serotype.jose.ExtraParam> = []
+}
+
+priv const INTROSPECTION_MEMBERS: [str; 13] = ["active", "scope", "client_id", "username", "token_type", "exp", "iat", "nbf", "sub", "aud", "iss", "jti", "cnf"]
+
+priv fn is_introspection_member(name: str) -> bool {
+    for k in INTROSPECTION_MEMBERS {
+        if k == name { return true }
+    }
+    false
+}
+
+/// The answer for a token that is unknown, expired, revoked, or none of the caller's business.
+pub fn IntrospectionResponse.inactive() -> IntrospectionResponse { IntrospectionResponse { active: false } }
+
+/// An inactive token is `{"active":false}` and nothing more, whatever else is set (RFC 7662 §2.2).
+pub fn IntrospectionResponse.to_json(r: IntrospectionResponse) -> str {
+    let w = serotype.jose.JsonWriter.new()
+    w.bool("active", r.active)
+    if !r.active { return w.finish() }
+    w.opt_str("scope", r.scope)
+    w.opt_str("client_id", r.client_id)
+    w.opt_str("username", r.username)
+    w.opt_str("token_type", r.token_type)
+    w.opt_int("exp", r.exp)
+    w.opt_int("iat", r.iat)
+    w.opt_int("nbf", r.nbf)
+    w.opt_str("sub", r.sub)
+    if r.aud.len() == 1 { w.str("aud", r.aud[0]) } else { w.some_strs("aud", r.aud) }
+    w.opt_str("iss", r.iss)
+    w.opt_str("jti", r.jti)
+    if r.cnf is .Some(cnf) { w.value("cnf", cnf) }
+    for x in r.extra {
+        if !is_introspection_member(x.name) { w.value(x.name, x.value) }
+    }
+    w.finish()
+}
+
+pub fn IntrospectionResponse.parse(json: [u8]) -> IntrospectionResponse fails { OidcError } {
+    let v = json_doc(json)?
+    let .Some(active) = bool_field(v, "active")? else { fail .Missing("active") }
+    if !active { return IntrospectionResponse.inactive() }
+    let r = IntrospectionResponse {
+        active, scope: str_field(v, "scope")?, client_id: str_field(v, "client_id")?, username: str_field(v, "username")?,
+        token_type: str_field(v, "token_type")?, exp: date_field(v, "exp")?, iat: date_field(v, "iat")?, nbf: date_field(v, "nbf")?,
+        sub: str_field(v, "sub")?, iss: str_field(v, "iss")?, jti: str_field(v, "jti")?,
+    }
+    r.aud = (serotype.jose.member_str_or_strs(v, "aud") catch { serotype.jose.BadMember { .. } => fail .Invalid("aud") }) ?? []
+    if v.get_view("cnf") is .Some(cnf) {
+        if !cnf.is_object() { fail .Invalid("cnf") }
+        r.cnf = .Some(cnf.to_owned())
+    }
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !is_introspection_member(keys[i]) { r.extra.push(serotype.jose.ExtraParam { name: keys[i].clone(), value: values[i].clone() }) }
+        }
+    }
+    r
+}
+
+/// Whether to accept the token now: active, inside its dates, and meant for `audience` when the
+/// server names audiences at all. A bound token still needs its proof checked against `cnf`.
+pub fn IntrospectionResponse.is_usable(r: IntrospectionResponse, now_epoch: i64, audience: str) -> bool {
+    if !r.active { return false }
+    if r.exp is .Some(exp) && now_epoch >= exp { return false }
+    if r.nbf is .Some(nbf) && now_epoch < nbf { return false }
+    r.aud.is_empty() || r.aud.contains(audience)
+}
+
+/// RFC 7009 §2.2: 200 with an empty body, for a token that was unknown just as for one now revoked.
+pub fn revocation_response() -> HttpResponse {
+    let r = HttpResponse { status: 200 }
+    r.set_no_store()
+    r
+}
+
+// Waiting for a decision made elsewhere: shared by the device flow and CIBA.
+
+/// Seconds between polls when the server names none, and by how much `slow_down` lengthens them.
+pub const DEFAULT_POLL_INTERVAL: u64 = 5
+
+/// How the server's record of a pending grant stands.
+@derive(Copy, Eq)
+pub enum GrantDecision { Pending, Approved, Denied }
+
+/// The server's record of a grant being polled for.
+@derive(Copy)
+pub struct PendingGrant {
+    pub decision: GrantDecision = .Pending
+    pub expires_at: i64
+    pub interval: u64 = DEFAULT_POLL_INTERVAL
+    pub last_poll: Option<i64> = .None
+}
+
+/// Answers one token request for a pending grant (RFC 8628 §3.5, CIBA Core §11). It returns when the
+/// tokens may be issued, once: the caller must then delete the record. Otherwise it fails with
+/// `expired_token`, `access_denied`, `slow_down` or `authorization_pending`. It records the poll, and
+/// one that came too early lengthens the interval.
+pub fn PendingGrant.poll(mut g: PendingGrant, now_epoch: i64) fails { OAuthError } {
+    if now_epoch >= g.expires_at { fail OAuthError.new(.ExpiredToken, "the request has expired") }
+    let early = g.last_poll is .Some(last) && std.i64.saturating_sub(now_epoch, last) < to_secs(g.interval)
+    g.last_poll = .Some(now_epoch)
+    match g.decision {
+        .Denied => fail OAuthError.new(.AccessDenied, "the user denied the request")
+        .Approved => if early { fail slow_down(mut g) }
+        .Pending => {
+            if early { fail slow_down(mut g) }
+            fail OAuthError.new(.AuthorizationPending, "the user has not decided yet")
+        }
+    }
+}
+
+priv fn slow_down(mut g: PendingGrant) -> OAuthError {
+    g.interval = std.u64.saturating_add(g.interval, DEFAULT_POLL_INTERVAL)
+    OAuthError.new(.SlowDown, "polling too fast")
+}
+
+/// Seconds as a signed difference; larger than any wait that matters when they do not fit.
+priv fn to_secs(n: u64) -> i64 { if n > 0xffff_ffff { 0xffff_ffff } else { n.to_i64() } }
+
+/// The client's side: when to ask again.
+@derive(Copy)
+pub struct PollSchedule { pub interval: u64, pub next_at: i64, pub expires_at: i64 }
+
+pub fn PollSchedule.new(interval: u64, expires_in: u64, now_epoch: i64) -> PollSchedule {
+    let step = if interval == 0 { DEFAULT_POLL_INTERVAL } else { interval }
+    PollSchedule { interval: step, next_at: std.i64.saturating_add(now_epoch, to_secs(step)), expires_at: std.i64.saturating_add(now_epoch, to_secs(expires_in)) }
+}
+
+/// Takes the error of a poll. `authorization_pending` and `slow_down` set the next time; anything
+/// else, or running out of time, ends the flow and is raised.
+pub fn PollSchedule.wait(mut s: PollSchedule, error: OAuthError, now_epoch: i64) fails { OAuthError } {
+    match error.code {
+        .AuthorizationPending => {}
+        .SlowDown => s.interval = std.u64.saturating_add(s.interval, DEFAULT_POLL_INTERVAL)
+        _ => fail error.clone()
+    }
+    s.next_at = std.i64.saturating_add(now_epoch, to_secs(s.interval))
+    if s.next_at >= s.expires_at { fail OAuthError.new(.ExpiredToken, "the request has expired") }
+}
+
+// Device authorization (RFC 8628).
+
+pub struct DeviceAuthorizationResponse {
+    pub device_code: std.Redacted<str>
+    pub user_code: str
+    pub verification_uri: str
+    pub verification_uri_complete: Option<str> = .None
+    pub expires_in: u64
+    pub interval: u64 = DEFAULT_POLL_INTERVAL
+}
+
+/// The letters of a user code: no vowels, so it spells no words, and nothing that looks like a digit
+/// (RFC 8628 §6.1).
+priv const USER_CODE_ALPHABET: str = "BCDFGHJKLMNPQRSTVWXZ"
+
+/// A code such as `WDJB-MJHT`: eight letters, 34 bits. Limit how often one can be tried. Uses at
+/// most `entropy`; 32 random bytes run out about once in 10^23 calls, and then it fails.
+pub fn new_user_code(entropy: [u8]) -> str fails { OidcError } {
+    let alphabet = std.bytes.of_str(USER_CODE_ALPHABET)
+    let out = ""
+    let n: u64 = 0
+    for b in entropy {
+        // 240 is a multiple of 20: rejecting the rest keeps every letter equally likely.
+        if b >= 240 { continue }
+        if n == 4 { out.push("-") }
+        out.push_byte(alphabet[(b % 20).to_u64()] & 127)
+        n += 1
+        if n == 8 { return out }
+    }
+    fail .Invalid("user code entropy")
+}
+
+/// The code as the user meant it: capitals, without the dash, spaces and other punctuation. Compare
+/// two codes in this form.
+pub fn normalize_user_code(text: str) -> str {
+    let out = ""
+    for c in std.bytes.of_str(text) {
+        if c >= 'a' && c <= 'z' { out.push_byte(c - 32) } else if is_alnum(c) { out.push_byte(c & 127) }
+    }
+    out
+}
+
+pub fn DeviceAuthorizationResponse.to_json(r: DeviceAuthorizationResponse) -> str {
+    let w = serotype.jose.JsonWriter.new()
+    w.str("device_code", r.device_code.expose().to_owned())
+    w.str("user_code", r.user_code)
+    w.str("verification_uri", r.verification_uri)
+    w.opt_str("verification_uri_complete", r.verification_uri_complete)
+    w.uint("expires_in", r.expires_in)
+    w.uint("interval", r.interval)
+    w.finish()
+}
+
+/// `verification_uri` with the code in it, for a QR code or a link.
+pub fn verification_uri_complete(verification_uri: str, user_code: str) -> str {
+    let p = Params.new()
+    p.add("user_code", user_code)
+    append_query(verification_uri, p)
+}
+
+pub fn DeviceAuthorizationResponse.parse(json: [u8]) -> DeviceAuthorizationResponse fails { OidcError } {
+    let v = json_doc(json)?
+    let .Some(device_code) = secret_field(v, "device_code")? else { fail .Missing("device_code") }
+    let .Some(user_code) = str_field(v, "user_code")? else { fail .Missing("user_code") }
+    let .Some(verification_uri) = str_field(v, "verification_uri")? else { fail .Missing("verification_uri") }
+    let .Some(expires_in) = uint_field(v, "expires_in")? else { fail .Missing("expires_in") }
+    let complete = str_field(v, "verification_uri_complete")?
+    // The device shows these to a person, who will open them.
+    secure_url(verification_uri, "verification_uri", true)?
+    if complete is .Some(text) { secure_url(text, "verification_uri_complete", true)? }
+    DeviceAuthorizationResponse { device_code, user_code, verification_uri, verification_uri_complete: complete, expires_in, interval: uint_field(v, "interval")? ?? DEFAULT_POLL_INTERVAL }
+}
+
+/// The token request of the device flow. Client authentication is added separately.
+pub fn device_token_request(device_code: std.Redacted<str>, client_id: str) -> Params {
+    let p = Params.new()
+    p.add("grant_type", GrantType.DeviceCode.name())
+    p.add("device_code", device_code.expose().to_owned())
+    p.add("client_id", client_id)
+    p
+}
+
+// Client-Initiated Backchannel Authentication.
+
+/// How the client gets its tokens (CIBA Core §5).
+@derive(Copy, Eq)
+pub enum CibaDeliveryMode { Poll, Ping, Push }
+
+pub fn CibaDeliveryMode.name(m: CibaDeliveryMode) -> str {
+    match m {
+        .Poll => "poll"
+        .Ping => "ping"
+        .Push => "push"
+    }
+}
+
+pub fn CibaDeliveryMode.parse(text: str) -> CibaDeliveryMode fails { OidcError } {
+    match text {
+        "poll" => .Poll
+        "ping" => .Ping
+        "push" => .Push
+        _ => fail .Unsupported("backchannel_token_delivery_mode")
+    }
+}
+
+/// Whether the provider calls the client's notification endpoint.
+pub fn CibaDeliveryMode.notifies(m: CibaDeliveryMode) -> bool { !(m is .Poll) }
+
+/// Who should authenticate. Exactly one is given (CIBA Core §7.1).
+pub enum CibaHint { LoginHintToken { token: str }, IdTokenHint { token: str }, LoginHint { hint: str } }
+
+pub struct BackchannelAuthRequest {
+    /// Space-delimited; `openid` is required.
+    pub scope: str
+    pub hint: CibaHint
+    /// The bearer token the provider sends back to the notification endpoint. Required for ping and
+    /// push; at least 128 random bits.
+    pub client_notification_token: Option<std.Redacted<str>> = .None
+    pub acr_values: Vec<str> = []
+    /// Shown on both devices so the user can tell the requests belong together.
+    pub binding_message: Option<str> = .None
+    pub user_code: Option<std.Redacted<str>> = .None
+    pub requested_expiry: Option<u64> = .None
+}
+
+pub fn BackchannelAuthRequest.to_params(r: BackchannelAuthRequest) -> Params {
+    let p = Params.new()
+    p.add("scope", r.scope)
+    match r.hint {
+        .LoginHintToken(token) => p.add("login_hint_token", token)
+        .IdTokenHint(token) => p.add("id_token_hint", token)
+        .LoginHint(hint) => p.add("login_hint", hint)
+    }
+    p.add_opt("client_notification_token", exposed(r.client_notification_token))
+    p.add_list("acr_values", r.acr_values)
+    p.add_opt("binding_message", r.binding_message)
+    p.add_opt("user_code", exposed(r.user_code))
+    if r.requested_expiry is .Some(n) { p.add("requested_expiry", "$n") }
+    p
+}
+
+/// Reads and checks an authentication request on the provider's side. A signed one is first opened
+/// with `verify_signed_backchannel_request`.
+pub fn BackchannelAuthRequest.parse(p: Params, mode: CibaDeliveryMode) -> BackchannelAuthRequest fails { OAuthError } {
+    let scope = p.require("scope")?
+    if !parse_scope(scope)?.contains("openid") { fail OAuthError.new(.InvalidScope, "openid scope is required") }
+    let hints: Vec<CibaHint> = []
+    if p.get("login_hint_token") is .Some(t) { hints.push(.LoginHintToken(t)) }
+    if p.get("id_token_hint") is .Some(t) { hints.push(.IdTokenHint(t)) }
+    if p.get("login_hint") is .Some(t) { hints.push(.LoginHint(t)) }
+    if hints.len() != 1 { fail bad_request("exactly one of login_hint_token, id_token_hint and login_hint is required") }
+    let hint = hints.pop() catch { NotFound { .. } => fail bad_request("missing hint") }
+    let r = BackchannelAuthRequest { scope, hint, binding_message: p.get("binding_message") }
+    match p.get("client_notification_token") {
+        .Some(t) => {
+            // CIBA Core §7.1: RFC 6750 syntax, because it travels in an Authorization header.
+            if t.len() > 1024 || !is_bearer_token(t) { fail bad_request("invalid client_notification_token") }
+            r.client_notification_token = .Some(std.Redacted.new(t))
+        }
+        .None => if mode.notifies() { fail bad_request("missing client_notification_token") }
+    }
+    if p.get("user_code") is .Some(c) { r.user_code = .Some(std.Redacted.new(c)) }
+    for a in (p.get("acr_values") ?? "").split(" ") {
+        if !a.is_empty() { r.acr_values.push(a.clone()) }
+    }
+    if p.get("requested_expiry") is .Some(text) {
+        let n = decimal(text) ?? 0
+        if n == 0 { fail bad_request("requested_expiry must be a positive integer") }
+        r.requested_expiry = .Some(n)
+    }
+    if r.binding_message is .Some(m) && !is_showable(m) { fail OAuthError.new(.InvalidBindingMessage, "binding_message cannot be shown") }
+    r
+}
+
+/// The `b64token` of RFC 6750 §2.1.
+priv fn is_bearer_token(text: str) -> bool {
+    let padding = false
+    for c in std.bytes.of_str(text) {
+        if c == '=' {
+            padding = true
+            continue
+        }
+        if padding || !(is_alnum(c) || c == '-' || c == '.' || c == '_' || c == '~' || c == '+' || c == '/') { return false }
+    }
+    !text.is_empty() && !text.starts_with("=")
+}
+
+/// Short and free of control characters; CIBA Core §7.1 leaves the rest to the provider.
+priv fn is_showable(text: str) -> bool {
+    for c in std.bytes.of_str(text) {
+        if c < 0x20 || c == 0x7f { return false }
+    }
+    text.len() <= 256
+}
+
+/// Signs the parameters as the `request` JWT of CIBA Core §7.1.1.
+pub fn sign_backchannel_request(r: RequestObject, alg: serotype.jose.JwsAlg, key: serotype.jose.Jwk) -> str fails { OidcError } {
+    if !alg.is_asymmetric() { fail .Invalid("backchannel_authentication_request_signing_alg") }
+    if r.jti.is_none() { fail .Missing("jti") }
+    r.sign(alg, key)?
+}
+
+/// Opens a signed authentication request. It must name the client and this provider and carry `exp`,
+/// `iat`, `nbf` and `jti`, and no request parameter may stand outside it. The caller refuses a
+/// repeated `jti`.
+pub fn verify_signed_backchannel_request<K: serotype.jose.KeySource>(form: Params, keys: K, p: RequestObjectPolicy) -> Params fails { OAuthError } {
+    open_signed_backchannel_request(form, keys, p)?.params
+}
+
+/// `verify_signed_backchannel_request` with the `jti` and `exp` the caller needs to refuse a replay.
+pub fn open_signed_backchannel_request<K: serotype.jose.KeySource>(form: Params, keys: K, p: RequestObjectPolicy) -> VerifiedRequest fails { OAuthError } {
+    let token = form.require("request")?
+    for name in ["scope", "login_hint", "login_hint_token", "id_token_hint", "client_notification_token", "acr_values", "binding_message", "user_code", "requested_expiry"] {
+        if form.has(name) { fail bad_request("$name must be inside the signed request") }
+    }
+    let algs: Vec<serotype.jose.JwsAlg> = []
+    for a in p.allowed_algs {
+        if a.is_asymmetric() { algs.push(a) }
+    }
+    let policy = serotype.jose.JwtValidationPolicy {
+        allowed_algs: algs, now_epoch: p.now_epoch, clock_skew_secs: p.clock_skew_secs,
+        expected_issuer: .Some(p.client_id.clone()), expected_audience: .Some(p.issuer.clone()), required_claims: ["iat", "nbf", "jti"],
+    }
+    let v = serotype.jose.jwt_verify(token, keys, policy) catch { e => fail bad_request("signed request: ${e.message()}") }
+    if v.header.typ is .Some(t) && !serotype.jose.media_type_eq(t, REQUEST_OBJECT_TYP) && !serotype.jose.media_type_eq(t, "JWT") { fail bad_request("unexpected signed request type") }
+    let inner = params_of_claims(v.claims.all, ["iss", "aud", "exp", "nbf", "iat", "jti"]) catch { e => fail bad_request("signed request: ${e.message()}") }
+    // A front-channel request object is signed with the same key and may carry a login_hint too.
+    if inner.has("response_type") { fail bad_request("this is an authorization request object") }
+    if inner.get("client_id") is .Some(id) && id != p.client_id { fail bad_request("client_id does not match the signed request") }
+    VerifiedRequest { params: inner, jti: v.claims.jti, expires_at: v.claims.exp }
+}
+
+/// The provider's acknowledgement (CIBA Core §7.3).
+pub struct BackchannelAuthResponse {
+    pub auth_req_id: std.Redacted<str>
+    pub expires_in: u64
+    /// None in push mode, where the client never polls.
+    pub interval: Option<u64> = .None
+}
+
+pub fn BackchannelAuthResponse.to_json(r: BackchannelAuthResponse) -> str {
+    let w = serotype.jose.JsonWriter.new()
+    w.str("auth_req_id", r.auth_req_id.expose().to_owned())
+    w.uint("expires_in", r.expires_in)
+    w.opt_uint("interval", r.interval)
+    w.finish()
+}
+
+pub fn BackchannelAuthResponse.parse(json: [u8]) -> BackchannelAuthResponse fails { OidcError } {
+    let v = json_doc(json)?
+    let .Some(auth_req_id) = secret_field(v, "auth_req_id")? else { fail .Missing("auth_req_id") }
+    let .Some(expires_in) = uint_field(v, "expires_in")? else { fail .Missing("expires_in") }
+    if auth_req_id.expose().is_empty() || expires_in == 0 { fail .Invalid("backchannel authentication response") }
+    BackchannelAuthResponse { auth_req_id, expires_in, interval: uint_field(v, "interval")? }
+}
+
+/// The token request of poll and ping mode. Client authentication is added separately.
+pub fn ciba_token_request(auth_req_id: std.Redacted<str>) -> Params {
+    let p = Params.new()
+    p.add("grant_type", GrantType.Ciba.name())
+    p.add("auth_req_id", auth_req_id.expose().to_owned())
+    p
+}
+
+/// What the provider posts to the client's notification endpoint (CIBA Core §10.2, §10.3, §12).
+pub enum CibaNotification {
+    /// The result is ready; fetch it from the token endpoint.
+    Ping { auth_req_id: str }
+    Tokens { tokens: PushedTokens }
+    Failed { auth_req_id: str, error: OAuthError }
+}
+
+/// The tokens of a push. The access and refresh tokens are not to be used before
+/// `PushedTokens.check_id_token` accepted the ID Token's claims.
+pub struct PushedTokens {
+    pub auth_req_id: str
+    pub access_token: std.Redacted<str>
+    pub token_type: str
+    pub refresh_token: Option<std.Redacted<str>> = .None
+    pub expires_in: Option<u64> = .None
+    pub id_token: str
+}
+
+pub const CIBA_AUTH_REQ_ID_CLAIM: str = "urn:openid:params:jwt:claim:auth_req_id"
+pub const CIBA_RT_HASH_CLAIM: str = "urn:openid:params:jwt:claim:rt_hash"
+
+/// The notification as a request, with the client's notification token as bearer token.
+pub fn CibaNotification.to_request(n: CibaNotification, endpoint: str, notification_token: std.Redacted<str>) -> HttpRequest fails { OidcError } {
+    let w = serotype.jose.JsonWriter.new()
+    match n {
+        .Ping(auth_req_id) => w.str("auth_req_id", auth_req_id)
+        .Tokens(t) => {
+            w.str("auth_req_id", t.auth_req_id)
+            w.str("access_token", t.access_token.expose().to_owned())
+            w.str("token_type", t.token_type)
+            w.opt_str("refresh_token", exposed(t.refresh_token))
+            w.opt_uint("expires_in", t.expires_in)
+            w.str("id_token", t.id_token)
+        }
+        .Failed { auth_req_id, error } => {
+            w.str("auth_req_id", auth_req_id)
+            w.str("error", error.code.name())
+            w.opt_str("error_description", error.description)
+        }
+    }
+    let r = HttpRequest { method: .Post, url: endpoint.clone(), body: std.bytes.of_str(w.finish()) }
+    r.add_header("Content-Type", "application/json")?
+    r.add_header("Authorization", "Bearer ${notification_token.expose()}")?
+    r
+}
+
+/// Reads a notification on the client's side. The bearer token must be the one the client sent with
+/// the request; a mismatch is `invalid_token`, and nothing in the body is looked at.
+pub fn CibaNotification.receive(req: HttpRequest, notification_token: std.Redacted<str>) -> CibaNotification fails { OAuthError } {
+    let header = req.header("Authorization") catch { e => fail e.to_oauth(.InvalidRequest) }
+    let value = header ?? ""
+    if value.len() <= 7 || !serotype.jose.media_type_eq(value[..6], "bearer") || value[6..7] != " " { fail OAuthError.new(.InvalidToken, "missing bearer token") }
+    verify_client_secret(std.Redacted.new(value[7..].clone()), notification_token) catch { _ => fail OAuthError.new(.InvalidToken, "wrong notification token") }
+    read_notification(req.body) catch { e => fail e.to_oauth(.InvalidRequest) }
+}
+
+priv fn read_notification(body: [u8]) -> CibaNotification fails { OidcError } {
+    let v = json_doc(body)?
+    let .Some(auth_req_id) = str_field(v, "auth_req_id")? else { fail .Missing("auth_req_id") }
+    if v.get_view("error") is .Some(_) { return .Failed { auth_req_id, error: OAuthError.parse(body)? } }
+    let access = secret_field(v, "access_token")?
+    let id_token = str_field(v, "id_token")?
+    if access.is_none() && id_token.is_none() { return .Ping(auth_req_id) }
+    let .Some(access_token) = access else { fail .Missing("access_token") }
+    let .Some(id) = id_token else { fail .Missing("id_token") }
+    let .Some(token_type) = str_field(v, "token_type")? else { fail .Missing("token_type") }
+    .Tokens(PushedTokens { auth_req_id, access_token, token_type, refresh_token: secret_field(v, "refresh_token")?, expires_in: uint_field(v, "expires_in")?, id_token: id })
+}
+
+/// Ties pushed tokens to the verified ID Token that came with them (CIBA Core §10.3.1): the request
+/// identifier, `at_hash`, and the refresh token's hash when there is one. `alg` is the ID Token's.
+pub fn PushedTokens.check_id_token(t: PushedTokens, claims: serotype.jose.JwtClaims, alg: serotype.jose.JwsAlg) fails { OidcError } {
+    if str_field(claims.all, CIBA_AUTH_REQ_ID_CLAIM)? != .Some(t.auth_req_id.clone()) { fail .Invalid("auth_req_id") }
+    let .Some(at_hash) = str_field(claims.all, "at_hash")? else { fail .Missing("at_hash") }
+    verify_oidc_hash(t.access_token.expose().to_owned(), at_hash, alg)?
+    if t.refresh_token is .Some(rt) {
+        let .Some(rt_hash) = str_field(claims.all, CIBA_RT_HASH_CLAIM)? else { fail .Missing("rt_hash") }
+        verify_oidc_hash(rt.expose().to_owned(), rt_hash, alg)?
+    }
+}

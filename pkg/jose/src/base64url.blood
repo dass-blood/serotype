@@ -1,0 +1,48 @@
+/// Strict unpadded base64url (RFC 4648 §5, RFC 7515 §2). Every byte string has exactly one accepted
+/// spelling, so two different texts never decode to the same token.
+///
+/// Decoding is written out rather than left to `std.enc` so that each rule JOSE depends on is stated
+/// here, and it maps characters without a table lookup: private JWK members go through it.
+namespace serotype.jose
+
+/// The 6-bit value of `c`, with bit 8 set when `c` is outside the alphabet. No branch, no table.
+@overflow(wrap)
+priv fn b64_value(c: u8) -> u32 {
+    let x: u32 = c.to_u32()
+    // `(lo - 1 - x) & (x - hi - 1)` has its top bits set exactly when `lo <= x <= hi`.
+    let upper: u32 = ((64 - x) & (x - 91)) >> 31
+    let lower: u32 = ((96 - x) & (x - 123)) >> 31
+    let digit: u32 = ((47 - x) & (x - 58)) >> 31
+    let dash: u32 = ((44 - x) & (x - 46)) >> 31
+    let under: u32 = ((94 - x) & (x - 96)) >> 31
+    let hit: u32 = upper | lower | digit | dash | under
+    let v: u32 = ((0 - upper) & (x - 65)) | ((0 - lower) & (x - 71)) | ((0 - digit) & (x + 4)) | ((0 - dash) & 62) | ((0 - under) & 63)
+    v | ((hit ^ 1) << 8)
+}
+
+pub fn base64url_encode(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, .UrlNoPad)
+}
+
+/// Decodes `text`, refusing `=` padding, whitespace, characters outside the alphabet, a length of
+/// 1 modulo 4, and non-zero trailing bits.
+pub fn base64url_decode(text: [u8]) -> Vec<u8> fails { JoseError } {
+    if text.len() % 4 == 1 { fail .MalformedBase64 }
+    let out: Vec<u8> = Vec.with_capacity(text.len() / 4 * 3 + 2)
+    let acc: u32 = 0
+    let bits: u32 = 0
+    let bad: u32 = 0
+    for c in text {
+        let v = b64_value(c)
+        bad = bad | (v >> 8)
+        acc = ((acc << 6) | (v & 63)) & 0xffff
+        bits += 6
+        if bits >= 8 {
+            bits -= 8
+            out.push(((acc >> bits) & 0xff).to_u8())
+        }
+    }
+    let one: u32 = 1
+    if bad != 0 || acc & ((one << bits) - 1) != 0 { fail .MalformedBase64 }
+    out
+}

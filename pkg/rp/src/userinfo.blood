@@ -1,0 +1,39 @@
+/// The UserInfo endpoint (OpenID Connect Core §5.3).
+namespace serotype.rp
+
+pub fn build_userinfo_request(config: Config, meta: serotype.core.ProviderMetadata, access_token: std.Redacted<str>, dpop_nonce: Option<str>, now: i64, entropy: [u8]) -> serotype.core.HttpRequest fails { RpError } {
+    let rng = serotype.core.Entropy.new(entropy) catch { e => fail core_error(e) }
+    resource_get(config, meta, endpoint(config, meta, "userinfo_endpoint", meta.userinfo_endpoint)?, access_token, dpop_nonce, now, mut rng)?
+}
+
+/// Reads the claims, plain, signed, encrypted or both. `expected_sub` is the `sub` of the verified ID
+/// Token; claims about anyone else are refused, because they mean the access token was swapped
+/// (§5.3.2).
+pub fn verify_userinfo_response(config: Config, meta: serotype.core.ProviderMetadata, jwks: serotype.jose.Jwks, expected_sub: str, resp: serotype.core.HttpResponse, now: i64) -> serotype.core.StandardClaims fails { RpError } {
+    check_success(resp)?
+    let claims = if has_media_type(resp, "application/json")? {
+        serotype.core.StandardClaims.parse(resp.body, config.map_key) catch { e => fail core_error(e) }
+    } else if has_media_type(resp, "application/jwt")? {
+        let token = resp.body.to_str() catch { std.Malformed { .. } => fail .Core(.Malformed("UserInfo response")) }
+        userinfo_token(config, meta, jwks, token, now)?
+    } else { fail invalid("UserInfo content type") }
+    if claims.sub != expected_sub { fail .SubjectMismatch }
+    claims
+}
+
+priv fn userinfo_token(config: Config, meta: serotype.core.ProviderMetadata, jwks: serotype.jose.Jwks, token: str, now: i64) -> serotype.core.StandardClaims fails { RpError } {
+    let signed = token.clone()
+    if is_encrypted(token) {
+        let opened = decrypt(config, token)?
+        // Encrypted but not signed: the claims are the plaintext, and TLS says who sent them.
+        if !(opened.header.cty is .Some(cty) && serotype.jose.media_type_eq(cty, "JWT")) { return serotype.core.StandardClaims.parse(opened.plaintext, config.map_key) catch { e => fail core_error(e) } }
+        signed = opened.plaintext.to_str() catch { std.Malformed { .. } => fail .Core(.Malformed("nested token")) }
+    }
+    let policy = serotype.jose.JwtValidationPolicy { allowed_algs: profile_algs(config, config.allowed_userinfo_algs), now_epoch: now, clock_skew_secs: skew(config), require_exp: false, expected_issuer: .Some(meta.issuer.clone()), expected_audience: .Some(config.client_id.clone()) }
+    let keys = verification_keys(config, jwks, signed)?
+    let v = serotype.jose.jwt_verify(signed, keys, policy) catch { e => fail .Core(.Jose(e)) }
+    let claims = serotype.core.StandardClaims.from_value(v.claims.all, config.map_key) catch { e => fail core_error(e) }
+    // These describe the token, not the user.
+    for name in ["iss", "aud", "exp", "iat", "nbf", "jti"] { let _ = claims.extra.remove(name) }
+    claims
+}

@@ -1,0 +1,309 @@
+/// The closed vocabularies of OAuth 2.0 and OpenID Connect requests, and the security profiles that
+/// restrict them.
+namespace serotype.core
+
+// Response types and modes.
+
+@derive(Copy, Eq)
+pub enum ResponseType { Code, IdToken, IdTokenToken, CodeIdToken, CodeToken, CodeIdTokenToken, Token }
+
+pub const RESPONSE_TYPES: [ResponseType; 7] = [
+    ResponseType.Code, ResponseType.IdToken, ResponseType.IdTokenToken, ResponseType.CodeIdToken,
+    ResponseType.CodeToken, ResponseType.CodeIdTokenToken, ResponseType.Token,
+]
+
+pub fn ResponseType.name(t: ResponseType) -> str {
+    match t {
+        .Code => "code"
+        .IdToken => "id_token"
+        .IdTokenToken => "id_token token"
+        .CodeIdToken => "code id_token"
+        .CodeToken => "code token"
+        .CodeIdTokenToken => "code id_token token"
+        .Token => "token"
+    }
+}
+
+/// Reads the space-delimited values in any order (OAuth 2.0 Multiple Response Types §3). A repeated
+/// or unknown value is `unsupported_response_type`.
+pub fn ResponseType.parse(text: str) -> ResponseType fails { OAuthError } {
+    let (code, id_token, token) = (false, false, false)
+    for part in text.split(" ") {
+        let seen = match part {
+            "code" => {
+                let before = code
+                code = true
+                before
+            }
+            "id_token" => {
+                let before = id_token
+                id_token = true
+                before
+            }
+            "token" => {
+                let before = token
+                token = true
+                before
+            }
+            _ => true
+        }
+        if seen { fail OAuthError.new(.UnsupportedResponseType, "unsupported response_type") }
+    }
+    for t in RESPONSE_TYPES {
+        if t.has_code() == code && t.has_id_token() == id_token && t.has_token() == token { return t }
+    }
+    fail OAuthError.new(.UnsupportedResponseType, "unsupported response_type")
+}
+
+pub fn ResponseType.has_code(t: ResponseType) -> bool { t is .Code | .CodeIdToken | .CodeToken | .CodeIdTokenToken }
+
+pub fn ResponseType.has_id_token(t: ResponseType) -> bool { t is .IdToken | .IdTokenToken | .CodeIdToken | .CodeIdTokenToken }
+
+/// Whether an access token comes back through the browser.
+pub fn ResponseType.has_token(t: ResponseType) -> bool { t is .Token | .IdTokenToken | .CodeToken | .CodeIdTokenToken }
+
+/// Anything but plain `code` puts a credential in the authorization response.
+pub fn ResponseType.is_front_channel(t: ResponseType) -> bool { !(t is .Code) }
+
+pub fn ResponseType.default_mode(t: ResponseType) -> ResponseMode { if t is .Code { .Query } else { .Fragment } }
+
+@derive(Copy, Eq)
+pub enum ResponseMode { Query, Fragment, FormPost, Jwt, QueryJwt, FragmentJwt, FormPostJwt }
+
+pub const RESPONSE_MODES: [ResponseMode; 7] = [
+    ResponseMode.Query, ResponseMode.Fragment, ResponseMode.FormPost, ResponseMode.Jwt,
+    ResponseMode.QueryJwt, ResponseMode.FragmentJwt, ResponseMode.FormPostJwt,
+]
+
+pub fn ResponseMode.name(m: ResponseMode) -> str {
+    match m {
+        .Query => "query"
+        .Fragment => "fragment"
+        .FormPost => "form_post"
+        .Jwt => "jwt"
+        .QueryJwt => "query.jwt"
+        .FragmentJwt => "fragment.jwt"
+        .FormPostJwt => "form_post.jwt"
+    }
+}
+
+pub fn ResponseMode.parse(text: str) -> ResponseMode fails { OAuthError } {
+    for m in RESPONSE_MODES {
+        if m.name() == text { return m }
+    }
+    fail OAuthError.new(.InvalidRequest, "unsupported response_mode")
+}
+
+/// Whether the response is one signed JWT (JARM §2.3).
+pub fn ResponseMode.is_jwt(m: ResponseMode) -> bool { m is .Jwt | .QueryJwt | .FragmentJwt | .FormPostJwt }
+
+/// The mode in force for a request: the default when none was asked for, and never a query that would
+/// carry a token in the clear (Multiple Response Types §3; JARM §2.3.1 for the encrypted form).
+pub fn effective_mode(t: ResponseType, requested: Option<ResponseMode>) -> ResponseMode fails { OAuthError } {
+    let .Some(m) = requested else { return t.default_mode() }
+    if m is .Jwt { return if t.default_mode() is .Query { .QueryJwt } else { .FragmentJwt } }
+    if t.is_front_channel() && (m is .Query | .QueryJwt) {
+        fail OAuthError.new(.InvalidRequest, "response_mode ${m.name()} cannot carry response_type ${t.name()}")
+    }
+    m
+}
+
+// Grants.
+
+@derive(Copy, Eq)
+pub enum GrantType { AuthorizationCode, Implicit, RefreshToken, ClientCredentials, DeviceCode, Ciba }
+
+pub const GRANT_TYPES: [GrantType; 6] = [
+    GrantType.AuthorizationCode, GrantType.Implicit, GrantType.RefreshToken, GrantType.ClientCredentials, GrantType.DeviceCode, GrantType.Ciba,
+]
+
+pub fn GrantType.name(g: GrantType) -> str {
+    match g {
+        .AuthorizationCode => "authorization_code"
+        .Implicit => "implicit"
+        .RefreshToken => "refresh_token"
+        .ClientCredentials => "client_credentials"
+        .DeviceCode => "urn:ietf:params:oauth:grant-type:device_code"
+        .Ciba => "urn:openid:params:grant-type:ciba"
+    }
+}
+
+pub fn GrantType.parse(text: str) -> GrantType fails { OAuthError } {
+    for g in GRANT_TYPES {
+        if g.name() == text { return g }
+    }
+    fail OAuthError.new(.UnsupportedGrantType, "unsupported grant_type")
+}
+
+// Authentication request parameters.
+
+@derive(Copy, Eq)
+pub enum Prompt { None, Login, Consent, SelectAccount }
+
+pub fn Prompt.name(p: Prompt) -> str {
+    match p {
+        .None => "none"
+        .Login => "login"
+        .Consent => "consent"
+        .SelectAccount => "select_account"
+    }
+}
+
+/// Reads a `prompt` parameter. `none` with any other value is `invalid_request`
+/// (OpenID Connect Core §3.1.2.1), as is an unknown value.
+pub fn Prompt.parse_list(text: str) -> Vec<Prompt> fails { OAuthError } {
+    let out: Vec<Prompt> = []
+    for part in text.split(" ") {
+        let p: Prompt = match part {
+            "" => continue
+            "none" => .None
+            "login" => .Login
+            "consent" => .Consent
+            "select_account" => .SelectAccount
+            _ => fail OAuthError.new(.InvalidRequest, "unknown prompt value")
+        }
+        if !out.contains(p) { out.push(p) }
+    }
+    if out.contains(.None) && out.len() > 1 { fail OAuthError.new(.InvalidRequest, "prompt none cannot be combined") }
+    out
+}
+
+@derive(Copy, Eq)
+pub enum Display { Page, Popup, Touch, Wap }
+
+pub fn Display.name(d: Display) -> str {
+    match d {
+        .Page => "page"
+        .Popup => "popup"
+        .Touch => "touch"
+        .Wap => "wap"
+    }
+}
+
+pub fn Display.parse(text: str) -> Display fails { OAuthError } {
+    match text {
+        "page" => .Page
+        "popup" => .Popup
+        "touch" => .Touch
+        "wap" => .Wap
+        _ => fail OAuthError.new(.InvalidRequest, "unknown display value")
+    }
+}
+
+/// The distinct scope tokens of a `scope` value, in order. A character RFC 6749 §3.3 does not allow is
+/// `invalid_scope`.
+pub fn parse_scope(text: str) -> Vec<str> fails { OAuthError } {
+    let out: Vec<str> = []
+    for part in text.split(" ") {
+        if part.is_empty() { continue }
+        for c in std.bytes.of_str(part) {
+            if c < 0x21 || c > 0x7e || c == '"' || c == '\\' { fail OAuthError.new(.InvalidScope, "malformed scope") }
+        }
+        if !out.contains(part) { out.push(part.clone()) }
+    }
+    out
+}
+
+// Clients.
+
+@derive(Copy, Eq)
+pub enum ClientAuthMethod { ClientSecretBasic, ClientSecretPost, ClientSecretJwt, PrivateKeyJwt, TlsClientAuth, SelfSignedTlsClientAuth, None }
+
+pub const CLIENT_AUTH_METHODS: [ClientAuthMethod; 7] = [
+    ClientAuthMethod.ClientSecretBasic, ClientAuthMethod.ClientSecretPost, ClientAuthMethod.ClientSecretJwt, ClientAuthMethod.PrivateKeyJwt,
+    ClientAuthMethod.TlsClientAuth, ClientAuthMethod.SelfSignedTlsClientAuth, ClientAuthMethod.None,
+]
+
+pub fn ClientAuthMethod.name(m: ClientAuthMethod) -> str {
+    match m {
+        .ClientSecretBasic => "client_secret_basic"
+        .ClientSecretPost => "client_secret_post"
+        .ClientSecretJwt => "client_secret_jwt"
+        .PrivateKeyJwt => "private_key_jwt"
+        .TlsClientAuth => "tls_client_auth"
+        .SelfSignedTlsClientAuth => "self_signed_tls_client_auth"
+        .None => "none"
+    }
+}
+
+pub fn ClientAuthMethod.parse(text: str) -> ClientAuthMethod fails { OidcError } {
+    for m in CLIENT_AUTH_METHODS {
+        if m.name() == text { return m }
+    }
+    fail .Unsupported("client authentication method")
+}
+
+/// Whether the method sends or relies on a secret both sides hold.
+pub fn ClientAuthMethod.uses_shared_secret(m: ClientAuthMethod) -> bool { m is .ClientSecretBasic | .ClientSecretPost | .ClientSecretJwt }
+
+@derive(Copy, Eq)
+pub enum SubjectType { Public, Pairwise }
+
+pub fn SubjectType.name(s: SubjectType) -> str {
+    match s {
+        .Public => "public"
+        .Pairwise => "pairwise"
+    }
+}
+
+pub fn SubjectType.parse(text: str) -> SubjectType fails { OidcError } {
+    match text {
+        "public" => .Public
+        "pairwise" => .Pairwise
+        _ => fail .Unsupported("subject_type")
+    }
+}
+
+// Security profiles.
+
+/// How much of OAuth 2.0 is allowed at all.
+///
+/// - `Standard`: OpenID Connect Core as written, implicit and hybrid flows included.
+/// - `Strict`: RFC 9700 and OAuth 2.1 practice. PKCE with S256 always, no access token through the
+///   browser, no shared-secret signatures.
+/// - `Fapi2`: FAPI 2.0 Security Profile. PAR, sender-constrained tokens, asymmetric client
+///   authentication, and only PS256, ES256 and EdDSA.
+@derive(Copy, Eq)
+pub enum SecurityProfile { Standard, Strict, Fapi2 }
+
+pub fn SecurityProfile.requires_pkce_s256(p: SecurityProfile) -> bool { !(p is .Standard) }
+
+pub fn SecurityProfile.requires_par(p: SecurityProfile) -> bool { p is .Fapi2 }
+
+pub fn SecurityProfile.requires_sender_constrained_tokens(p: SecurityProfile) -> bool { p is .Fapi2 }
+
+pub fn SecurityProfile.allows_implicit(p: SecurityProfile) -> bool { p is .Standard }
+
+/// `Strict` still allows `code id_token`, which leaks no access token; FAPI 2.0 allows only `code`.
+pub fn SecurityProfile.allows_response_type(p: SecurityProfile, t: ResponseType) -> bool {
+    match p {
+        .Standard => true
+        .Strict => t is .Code | .CodeIdToken
+        .Fapi2 => t is .Code
+    }
+}
+
+pub fn SecurityProfile.allows_grant(p: SecurityProfile, g: GrantType) -> bool { p.allows_implicit() || !(g is .Implicit) }
+
+/// The signature algorithms to put in every policy under this profile. `none` is in no list.
+pub fn SecurityProfile.allowed_jws_algs(p: SecurityProfile) -> Vec<serotype.jose.JwsAlg> {
+    let out: Vec<serotype.jose.JwsAlg> = []
+    for a in serotype.jose.JWS_ALGS {
+        let ok = match p {
+            .Standard => true
+            .Strict => a.is_asymmetric()
+            .Fapi2 => a.is_fapi2_allowed()
+        }
+        if ok { out.push(a) }
+    }
+    out
+}
+
+/// FAPI 2.0 Security Profile §5.3.2.1: `private_key_jwt` or mutual TLS, never a shared secret, never
+/// a public client.
+pub fn SecurityProfile.allows_client_auth(p: SecurityProfile, m: ClientAuthMethod) -> bool {
+    match p {
+        .Standard | .Strict => true
+        .Fapi2 => m is .PrivateKeyJwt | .TlsClientAuth | .SelfSignedTlsClientAuth
+    }
+}

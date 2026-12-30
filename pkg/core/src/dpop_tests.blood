@@ -1,0 +1,169 @@
+namespace serotype.core
+
+priv const URL: str = "https://op.example/token"
+
+priv fn dpop_policy() -> DpopPolicy { DpopPolicy { method: .Post, url: URL, now_epoch: NOW, allowed_algs: serotype.jose.JWS_ALGS.to_vec() } }
+
+priv fn proof_params() -> DpopProof { DpopProof { method: .Post, url: URL, now_epoch: NOW, jti: "j-1" } }
+
+/// Signs arbitrary proof claims with an arbitrary header.
+priv fn raw_proof(header: str, claims: str, key: serotype.jose.Jwk) -> str fails { serotype.jose.JoseError, OidcError } {
+    let v = json_doc(std.bytes.of_str(header))?
+    let typ = str_field(v, "typ")?
+    let jwk: Option<serotype.jose.Jwk> = match v.get_view("jwk") {
+        .None => .None
+        .Some(m) => .Some(serotype.jose.Jwk.from_value(m)?)
+    }
+    serotype.jose.jws_sign_compact(serotype.jose.JwsHeader { alg: .ES256, typ, jwk }, std.bytes.of_str(claims), key)?
+}
+
+priv fn is_bad_proof(proof: str, p: DpopPolicy) -> bool { (try { verify_dpop_proof(proof, p)? }) is .Err(OAuthError { code: .InvalidDpopProof, .. }) }
+
+test "DPoP: the RFC 9449 proofs verify in their own time" {
+    let p = DpopPolicy { method: .Post, url: "https://server.example.com/token", now_epoch: 1_562_262_620, allowed_algs: [.ES256] }
+    let v = verify_dpop_proof(T9449_TOKEN, p)?
+    assert v.jkt == "0ZcOCORZNYy-DWpqq30jZyJGHTN0d2HglBV3uiguA4I" && v.jti == "-BwC3ESc6acc2lTc" && v.issued_at == 1_562_262_616
+    let r = DpopPolicy { method: .Get, url: "https://resource.example.org/protectedresource?q=1#f", now_epoch: 1_562_262_620, allowed_algs: [.ES256], access_token: .Some("Kz~8mXK1EalYznwH-LC-1fBAo.4Ljp~zsPE_NeO.gxU"), expected_jkt: .Some(v.jkt) }
+    assert verify_dpop_proof(T9449_RESOURCE, r)?.jti == "e1j3V_bKic8-LAEB"
+    assert token_hash("Kz~8mXK1EalYznwH-LC-1fBAo.4Ljp~zsPE_NeO.gxU") == "fUHyO2r2Z3DZ53EsNrWBb0xWXoaNy59IiKCAqksmQEo"
+    assert is_bad_proof(T9449_TOKEN, dpop_policy())
+}
+
+test "DPoP: every asymmetric algorithm this side can generate round-trips" {
+    for (kind, alg) in [(serotype.jose.KeyGen.P256, serotype.jose.JwsAlg.ES256), (serotype.jose.KeyGen.P384, serotype.jose.JwsAlg.ES384), (serotype.jose.KeyGen.Ed25519, serotype.jose.JwsAlg.EdDSA)] {
+        let key = serotype.jose.Jwk.generate(kind, Vec.filled<u8>(32, 5))?.with_kid("secret-name").with_use(.Sig)
+        let proof = proof_params().sign(alg, key)?
+        assert verify_dpop_proof(proof, dpop_policy())?.jkt == key.thumbprint_sha256()
+        let h = serotype.jose.jws_unverified_header(proof, 10_000)?
+        assert h.typ == .Some("dpop+jwt") && h.jwk is .Some(k) && !k.is_private() && k.kid is .None
+    }
+    let mac = serotype.jose.Jwk.from_oct(std.text.repeat("k", 32))?
+    assert (try { proof_params().sign(.HS256, mac)? }) is .Err(.Unsupported(_))
+}
+
+test "DPoP: htm, htu, iat and jti must match the request" {
+    let key = ec_key(1)?
+    let proof = proof_params().sign(.ES256, key)?
+    let _ = verify_dpop_proof(proof, dpop_policy())?
+    let p = dpop_policy()
+    p.method = .Get
+    assert is_bad_proof(proof, p)
+    for other in ["https://op.example/token2", "https://op.example/", "http://op.example/token", "https://op.example:444/token", "https://evil.example/token", "https://op.example/TOKEN"] {
+        let q = dpop_policy()
+        q.url = other.clone()
+        assert is_bad_proof(proof, q)
+    }
+    // Normalization, query and fragment do not matter.
+    for same in ["HTTPS://OP.example:443/token", "https://op.example/token?a=b", "https://op.example/token#x", "https://op.example/a/../token", "https://op.example/%74oken"] {
+        let q = dpop_policy()
+        q.url = same.clone()
+        assert !is_bad_proof(proof, q)
+    }
+    for (at, ok) in [(NOW + 60, true), (NOW + 61, false), (NOW - 30, true), (NOW - 31, false)] {
+        let q = dpop_policy()
+        q.now_epoch = at
+        assert is_bad_proof(proof, q) == !ok
+    }
+    let head = "{\"typ\":\"dpop+jwt\",\"jwk\":${key.to_public_json()?}}"
+    let good = "{\"jti\":\"j\",\"htm\":\"POST\",\"htu\":\"$URL\",\"iat\":$NOW}"
+    assert !is_bad_proof(raw_proof(head, good, key)?, dpop_policy())
+    for (from, to) in [("\"jti\":\"j\",", ""), ("\"jti\":\"j\"", "\"jti\":\"\""), ("\"jti\":\"j\"", "\"jti\":7"), ("\"htm\":\"POST\",", ""), ("POST", "post"), ("\"htu\":\"$URL\",", ""), ("https://op", "//op"), (",\"iat\":$NOW", ""), ("\"iat\":$NOW", "\"iat\":\"$NOW\"")] {
+        assert is_bad_proof(raw_proof(head, good.replace(from, to), key)?, dpop_policy())
+    }
+}
+
+test "DPoP: header attacks" {
+    let key = ec_key(1)?
+    let claims = "{\"jti\":\"j\",\"htm\":\"POST\",\"htu\":\"$URL\",\"iat\":$NOW}"
+    let jwk = key.to_public_json()?
+    for h in ["{\"typ\":\"JWT\",\"jwk\":$jwk}", "{\"jwk\":$jwk}", "{\"typ\":\"dpop+jwt\"}", "{\"typ\":\"dpop+jwt\",\"jwk\":${ec_key(2)?.to_public_json()?}}"] {
+        assert is_bad_proof(raw_proof(h, claims, key)?, dpop_policy())
+    }
+    assert !is_bad_proof(raw_proof("{\"typ\":\"DPoP+JWT\",\"jwk\":$jwk}", claims, key)?, dpop_policy())
+    // A private key in the header, whole or in any single member, over a valid signature.
+    let point = json_doc(std.bytes.of_str(jwk))?
+    let (x, y) = (str_field(point, "x")? ?? "", str_field(point, "y")? ?? "")
+    for extra in ["\"d\":\"AA\"", "\"k\":\"AA\"", "\"p\":\"AA\"", "\"oth\":[]"] {
+        let head = "{\"alg\":\"ES256\",\"typ\":\"dpop+jwt\",\"jwk\":{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"$x\",\"y\":\"$y\",$extra}}"
+        let b64 = "${serotype.jose.base64url_encode(std.bytes.of_str(head))}.${serotype.jose.base64url_encode(std.bytes.of_str(claims))}"
+        let sig = serotype.jose.ecdsa_sign(.P256, serotype.jose.base64url_decode(str_field(json_doc(std.bytes.of_str(key.to_private_json()))?, "d")? ?? "")?, b64)?
+        let token = "$b64.${serotype.jose.base64url_encode(sig)}"
+        assert is_bad_proof(token, dpop_policy())
+    }
+    // HMAC with a key the attacker embeds, and no signature at all.
+    let mac_head = "{\"alg\":\"HS256\",\"typ\":\"dpop+jwt\",\"jwk\":{\"kty\":\"oct\",\"k\":\"${serotype.jose.base64url_encode(std.text.repeat("k", 32))}\"}}"
+    let none_head = "{\"alg\":\"none\",\"typ\":\"dpop+jwt\",\"jwk\":$jwk}"
+    for head in [mac_head, none_head] {
+        let input = "${serotype.jose.base64url_encode(std.bytes.of_str(head))}.${serotype.jose.base64url_encode(std.bytes.of_str(claims))}"
+        assert is_bad_proof("$input.${serotype.jose.base64url_encode(std.crypto.hmac_sha256(std.text.repeat("k", 32), input))}", dpop_policy())
+        assert is_bad_proof("$input.", dpop_policy())
+    }
+    for bad in ["", "a.b.c", "x"] { assert is_bad_proof(bad, dpop_policy()) }
+}
+
+test "DPoP: tampering, algorithm lists and key binding" {
+    let key = ec_key(1)?
+    let proof = proof_params().sign(.ES256, key)?
+    assert is_bad_proof("${proof[..proof.len() - 4]}AAAA", dpop_policy())
+    let p = dpop_policy()
+    p.allowed_algs = [.EdDSA]
+    assert is_bad_proof(proof, p)
+    let bound = dpop_policy()
+    bound.expected_jkt = .Some(key.thumbprint_sha256())
+    let _ = verify_dpop_proof(proof, bound)?
+    bound.expected_jkt = .Some(ec_key(2)?.thumbprint_sha256())
+    assert is_bad_proof(proof, bound)
+    assert dpop_confirmation("abc") == "{\"jkt\":\"abc\"}"
+}
+
+test "DPoP: ath binds the access token" {
+    let key = ec_key(1)?
+    let p = dpop_policy()
+    p.access_token = .Some("at-1")
+    assert is_bad_proof(proof_params().sign(.ES256, key)?, p)
+    let q = proof_params()
+    q.access_token = .Some("at-1")
+    let _ = verify_dpop_proof(q.sign(.ES256, key)?, p)?
+    q.access_token = .Some("at-2")
+    assert is_bad_proof(q.sign(.ES256, key)?, p)
+}
+
+test "DPoP: nonces are asked for with their own error" {
+    let key = ec_key(1)?
+    let p = dpop_policy()
+    p.nonces = ["n-new", "n-old"]
+    let q = proof_params()
+    let without = q.sign(.ES256, key)?
+    assert (try { verify_dpop_proof(without, p)? }) is .Err(OAuthError { code: .UseDpopNonce, .. })
+    q.nonce = .Some("n-stale")
+    let stale = q.sign(.ES256, key)?
+    assert (try { verify_dpop_proof(stale, p)? }) is .Err(OAuthError { code: .UseDpopNonce, .. })
+    q.nonce = .Some("n-old")
+    let _ = verify_dpop_proof(q.sign(.ES256, key)?, p)?
+}
+
+test "DPoP: exactly one header" {
+    let r = HttpRequest.get("https://rs.example/")
+    assert dpop_header(r)? is .None
+    r.add_header("DPoP", "a.b.c")?
+    assert dpop_header(r)? == .Some("a.b.c")
+    r.add_header("DPoP", "a.b.c")?
+    assert (try { dpop_header(r)? }) is .Err(OAuthError { code: .InvalidDpopProof, .. })
+}
+
+test "normalize_htu: RFC 3986 §6.2.2" {
+    for (url, want) in [
+        ("https://a.example", "https://a.example/"), ("https://A.Example:443/x", "https://a.example/x"), ("http://a.example:80/x", "http://a.example/x"), ("https://a.example:8443/x?y#z", "https://a.example:8443/x"),
+        ("https://a.example/%7euser/%2f%C3%a9", "https://a.example/~user/%2F%C3%A9"), ("https://a.example/a/./b/../c", "https://a.example/a/c"), ("https://a.example/a%", "https://a.example/a%"),
+    ] { assert normalize_htu(url)? == want }
+    for bad in ["", "/token", "ftp://a.example/", "https://u:p@a.example/", "https://a.example/ x"] { assert (try { normalize_htu(bad)? }) is .Err(_) }
+}
+
+test "ID Token examples: OpenID Connect Core A.3 and A.6 verify and hash" {
+    let key = serotype.jose.Jwk.parse(KCORE)?
+    let p = serotype.jose.JwtValidationPolicy { allowed_algs: [.RS256], now_epoch: 1_311_281_000, expected_issuer: .Some("https://server.example.com"), expected_audience: .Some("s6BhdRkqt3") }
+    let a3 = serotype.jose.jwt_verify(TCORE_A3, key, p)?
+    let a6 = serotype.jose.jwt_verify(TCORE_A6, key, p)?
+    verify_oidc_hash("jHkWEdUXMU1BwAsC4vtUsZwnNvTIxEl0z9K3vx5KF0Y", str_field(a3.claims.all, "at_hash")? ?? "", a3.header.alg)?
+    verify_oidc_hash("Qcb0Orv1zh30vL1MPRsbm-diHiMwcLyZvn1arpZv-Jxf_11jnpEX3Tgfvk", str_field(a6.claims.all, "c_hash")? ?? "", a6.header.alg)?
+}

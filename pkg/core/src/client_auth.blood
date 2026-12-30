@@ -1,0 +1,268 @@
+/// Client authentication at the token, PAR, revocation, introspection and backchannel endpoints:
+/// OpenID Connect Core §9, RFC 6749 §2.3, RFC 7523 and RFC 8705, from both sides.
+namespace serotype.core
+
+pub const CLIENT_ASSERTION_TYPE: str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+
+/// The credentials found in a request. Nothing here is verified yet: look the client up by
+/// `client_id()`, then check the credentials against what it registered.
+pub enum ClientAuth {
+    /// A public client that only names itself.
+    None { client_id: str }
+    SecretBasic { client_id: str, secret: std.Redacted<str> }
+    SecretPost { client_id: str, secret: std.Redacted<str> }
+    /// `client_secret_jwt` or `private_key_jwt`; the client's registration says which. `client_id` is
+    /// read from the unverified assertion.
+    Assertion { client_id: str, assertion: std.Redacted<str> }
+    /// A client certificate and no other credential. `thumbprint` is its `x5t#S256`.
+    Tls { client_id: str, thumbprint: str }
+}
+
+pub fn ClientAuth.client_id(a: ClientAuth) -> str {
+    match a {
+        .None(client_id) => client_id.clone()
+        .SecretBasic { client_id, .. } => client_id.clone()
+        .SecretPost { client_id, .. } => client_id.clone()
+        .Assertion { client_id, .. } => client_id.clone()
+        .Tls { client_id, .. } => client_id.clone()
+    }
+}
+
+/// Whether the request used the method the client registered. A client may not pick a weaker one.
+pub fn ClientAuth.matches(a: ClientAuth, registered: ClientAuthMethod) -> bool {
+    match a {
+        .None(_) => registered is .None
+        .SecretBasic { .. } => registered is .ClientSecretBasic
+        .SecretPost { .. } => registered is .ClientSecretPost
+        .Assertion { .. } => registered is .ClientSecretJwt | .PrivateKeyJwt
+        .Tls { .. } => registered is .TlsClientAuth | .SelfSignedTlsClientAuth
+    }
+}
+
+priv fn bad_client(why: str) -> OAuthError { OAuthError.new(.InvalidClient, why) }
+
+priv fn bad_request(why: str) -> OAuthError { OAuthError.new(.InvalidRequest, why) }
+
+/// Finds the one client credential in a form POST.
+///
+/// More than one method in a request is refused, as RFC 6749 §2.3 demands, even when they agree, and
+/// so are credentials in the URL. A client certificate next to another method is not a second
+/// method: it may be there to bind the tokens (RFC 8705 §3).
+pub fn extract_client_auth(req: HttpRequest) -> ClientAuth fails { OAuthError } {
+    if !(req.method is .Post) { fail bad_request("expected POST") }
+    let query = req.query()?
+    for name in ["client_secret", "client_assertion", "client_assertion_type"] {
+        if query.has(name) { fail bad_request("client credentials in the URL") }
+    }
+    let form = req.form()?
+    let authorization = try { req.header("authorization")? } catch { e => fail e.to_oauth(.InvalidRequest) }
+    let secret = form.get("client_secret")
+    let assertion = form.get("client_assertion")
+    let kind = form.get("client_assertion_type")
+    let methods: u64 = 0
+    if authorization.is_some() { methods += 1 }
+    if secret.is_some() { methods += 1 }
+    if assertion.is_some() || kind.is_some() { methods += 1 }
+    if methods > 1 { fail bad_request("more than one client authentication method") }
+    let named = form.get("client_id")
+    let found: ClientAuth = if authorization is .Some(value) {
+        let (client_id, password) = parse_client_secret_basic(value)?
+        ClientAuth.SecretBasic { client_id, secret: std.Redacted.new(password) }
+    } else if secret is .Some(s) {
+        ClientAuth.SecretPost { client_id: form.require("client_id")?, secret: std.Redacted.new(s.clone()) }
+    } else if methods == 1 {
+        if !(kind is .Some(k) && k == CLIENT_ASSERTION_TYPE) { fail bad_client("unsupported client_assertion_type") }
+        let .Some(jwt) = assertion else { fail bad_request("missing parameter client_assertion") }
+        ClientAuth.Assertion { client_id: assertion_subject(jwt)?, assertion: std.Redacted.new(jwt) }
+    } else if req.client_cert is .Some(der) {
+        ClientAuth.Tls { client_id: form.require("client_id")?, thumbprint: cert_thumbprint(der) }
+    } else {
+        ClientAuth.None { client_id: form.require("client_id")? }
+    }
+    if named is .Some(id) && id != found.client_id() { fail bad_request("client_id does not match the client credentials") }
+    found
+}
+
+priv fn assertion_subject(jwt: str) -> str fails { OAuthError } {
+    let parts: Vec<str> = []
+    if jwt.len() > serotype.jose.DEFAULT_MAX_TOKEN { fail bad_client("client assertion is too large") }
+    for p in jwt.split(".") { parts.push(p.clone()) }
+    if parts.len() != 3 { fail bad_client("malformed client assertion") }
+    let claims = try { serotype.jose.JwtClaims.parse(serotype.jose.base64url_decode(parts[1])?)? } catch { _ => fail bad_client("malformed client assertion") }
+    let .Some(sub) = claims.sub else { fail bad_client("client assertion has no sub") }
+    sub
+}
+
+// client_secret_basic and client_secret_post.
+
+/// The `Authorization` value of `client_secret_basic`. Both parts are form-encoded before they are
+/// joined (RFC 6749 §2.3.1), so a colon, percent sign, space or any other character survives.
+pub fn client_secret_basic(client_id: str, secret: std.Redacted<str>) -> str {
+    let pair = "${form_encode(client_id)}:${form_encode(secret.expose())}"
+    "Basic ${std.enc.base64_str(std.bytes.of_str(pair), .Standard)}"
+}
+
+/// Reads a Basic `Authorization` value into the client identifier and secret.
+pub fn parse_client_secret_basic(value: str) -> (str, str) fails { OAuthError } {
+    let space = value.find(" ") ?? value.len()
+    if !std.text.eq_ignore_ascii_case(value[..space], "Basic") { fail bad_client("unsupported authorization scheme") }
+    let encoded = value[space..].trim().clone()
+    try {
+        let text = std.text.from_utf8(std.enc.base64_decode_vec(encoded, .Standard)?)?
+        let colon = text.find(":")?
+        let id = form_decode(text[..colon])?
+        let secret = form_decode(text[colon + 1..])?
+        if id.is_empty() { fail OidcError.Malformed("client_id") };
+        (id, secret)
+    } catch { _ => fail bad_client("malformed Basic credentials") }
+}
+
+/// Adds `client_secret_post` credentials to a form.
+pub fn add_client_secret_post(mut form: Params, client_id: str, secret: std.Redacted<str>) {
+    form.add("client_id", client_id)
+    form.add("client_secret", secret.expose().to_owned())
+}
+
+/// Compares a presented secret with the stored one in time that depends on neither.
+pub fn verify_client_secret(presented: std.Redacted<str>, stored: std.Redacted<str>) fails { OAuthError } {
+    let a = std.crypto.sha256(std.bytes.of_str(presented.expose()))
+    let b = std.crypto.sha256(std.bytes.of_str(stored.expose()))
+    if stored.expose().is_empty() || !std.crypto.ct_eq(a, b) { fail bad_client("client authentication failed") }
+}
+
+// client_secret_jwt and private_key_jwt (RFC 7523 §3, OpenID Connect Core §9).
+
+pub struct AssertionParams {
+    pub client_id: str
+    /// The provider's issuer identifier, or the endpoint the assertion is sent to.
+    pub audience: str
+    /// Unique per assertion; use at least 128 random bits.
+    pub jti: str
+    pub now_epoch: i64
+    pub lifetime_secs: i64 = 60
+}
+
+/// Signs a client assertion. `key` is the client's private key, or the client secret as an
+/// `oct` key for `client_secret_jwt` (see `client_secret_key`).
+pub fn new_client_assertion(p: AssertionParams, alg: serotype.jose.JwsAlg, key: serotype.jose.Jwk) -> str fails { OidcError } {
+    if p.jti.is_empty() { fail .Missing("jti") }
+    if p.lifetime_secs <= 0 { fail .Invalid("lifetime_secs") }
+    let w = serotype.jose.JsonWriter.new()
+    w.str("iss", p.client_id)
+    w.str("sub", p.client_id)
+    w.str("aud", p.audience)
+    w.str("jti", p.jti)
+    w.int("iat", p.now_epoch)
+    w.int("exp", std.i64.saturating_add(p.now_epoch, p.lifetime_secs))
+    try { serotype.jose.jwt_sign(serotype.jose.JwsHeader { alg, typ: .Some("JWT"), kid: key.kid.clone() }, w.finish(), key)? } catch { e => fail .Jose(e) }
+}
+
+/// The HMAC key of `client_secret_jwt`: the UTF-8 bytes of the secret (OpenID Connect Core §10.1).
+/// Signing and verifying refuse one shorter than the hash, 32 bytes for HS256.
+pub fn client_secret_key(secret: std.Redacted<str>) -> serotype.jose.Jwk fails { OidcError } {
+    try { serotype.jose.Jwk.from_oct(std.bytes.of_str(secret.expose()))? } catch { e => fail .Jose(e) }
+}
+
+/// The key of a symmetric JWE between a provider and a client: the hash of the client secret, cut to the
+/// length `alg` or, for `dir`, `enc` needs (OpenID Connect Core §10.2).
+pub fn client_secret_encryption_key(secret: std.Redacted<str>, alg: serotype.jose.JweAlg, enc: serotype.jose.JweEnc) -> serotype.jose.Jwk fails { OidcError } {
+    if secret.expose().is_empty() { fail .Missing("client_secret") }
+    let len: u64 = match alg {
+        .A128KW => 16
+        .A256KW => 32
+        .Dir => enc.key_len()
+        _ => fail .Unsupported("asymmetric encryption with a client secret")
+    }
+    let text = std.bytes.of_str(secret.expose())
+    let digest = if len <= 32 { std.slice.to_vec(std.crypto.sha256(text)) } else { std.slice.to_vec(std.crypto.sha512(text)) }
+    try { serotype.jose.Jwk.from_oct(digest.view_of()[..len])? } catch { e => fail .Jose(e) }
+}
+
+/// Adds a client assertion to a form.
+pub fn add_client_assertion(mut form: Params, client_id: str, assertion: str) {
+    form.add("client_id", client_id)
+    form.add("client_assertion_type", CLIENT_ASSERTION_TYPE)
+    form.add("client_assertion", assertion)
+}
+
+pub struct AssertionPolicy {
+    pub client_id: str
+    /// The method the client registered; it decides whether HMAC or only asymmetric algorithms count.
+    pub method: ClientAuthMethod
+    pub allowed_algs: Vec<serotype.jose.JwsAlg>
+    /// What `aud` may name: the issuer, and the token or PAR endpoint for clients that use those.
+    pub audiences: Vec<str>
+    pub now_epoch: i64
+    pub clock_skew_secs: i64 = 60
+    /// How far ahead `exp` may be. It bounds how long a `jti` must be remembered.
+    pub max_lifetime_secs: i64 = 600
+    /// Requires `aud` to be one value, as FAPI 2.0 does with the issuer in `audiences`.
+    pub require_single_audience: bool = false
+}
+
+/// An accepted assertion. The caller must refuse a `jti` it has seen from this client before, and
+/// must remember it until `expires_at` plus the clock skew.
+pub struct VerifiedAssertion { pub client_id: str, pub jti: str, pub expires_at: i64 }
+
+/// Verifies a client assertion against the client's registered keys: its JWKS for `private_key_jwt`,
+/// `client_secret_key` for `client_secret_jwt`. Every failure is `invalid_client`.
+pub fn verify_client_assertion<K: serotype.jose.KeySource>(assertion: str, keys: K, p: AssertionPolicy) -> VerifiedAssertion fails { OAuthError } {
+    let symmetric = p.method is .ClientSecretJwt
+    if !symmetric && !(p.method is .PrivateKeyJwt) { fail bad_client("client is not registered for assertions") }
+    let algs: Vec<serotype.jose.JwsAlg> = []
+    for a in p.allowed_algs {
+        if !(a is .None) && a.is_symmetric() == symmetric { algs.push(a) }
+    }
+    let policy = serotype.jose.JwtValidationPolicy {
+        allowed_algs: algs, now_epoch: p.now_epoch, clock_skew_secs: p.clock_skew_secs,
+        expected_issuer: .Some(p.client_id.clone()), expected_subject: .Some(p.client_id.clone()),
+    }
+    let v = try { serotype.jose.jwt_verify(assertion, keys, policy)? } catch { e => fail bad_client("client assertion: ${e.message()}") }
+    let c = v.claims
+    if p.require_single_audience && c.aud.len() != 1 { fail bad_client("client assertion must have one audience") }
+    let addressed = false
+    for a in c.aud {
+        if p.audiences.contains(a) { addressed = true }
+    }
+    if !addressed { fail bad_client("client assertion is for another audience") }
+    let .Some(exp) = c.exp else { fail bad_client("client assertion has no exp") }
+    if std.i64.saturating_sub(exp, p.now_epoch) > std.i64.saturating_add(p.max_lifetime_secs, p.clock_skew_secs) { fail bad_client("client assertion lives too long") }
+    let .Some(jti) = c.jti else { fail bad_client("client assertion has no jti") }
+    if jti.is_empty() { fail bad_client("client assertion has no jti") }
+    VerifiedAssertion { client_id: p.client_id.clone(), jti, expires_at: exp }
+}
+
+// Mutual TLS (RFC 8705).
+
+/// `x5t#S256` of a DER certificate (RFC 8705 §3.1).
+pub fn cert_thumbprint(der: [u8]) -> str { serotype.jose.base64url_encode(std.crypto.sha256(der)) }
+
+/// The `cnf` claim of a certificate-bound token: `{"x5t#S256":"..."}`.
+pub fn cert_confirmation(der: [u8]) -> str {
+    let w = serotype.jose.JsonWriter.new()
+    w.str("x5t#S256", cert_thumbprint(der))
+    w.finish()
+}
+
+/// Checks that the certificate of this connection is the one a token's `cnf` names. A token bound to
+/// a certificate and presented without one fails too.
+pub fn verify_cert_binding(claims: std.json.Value, client_cert: Option<Vec<u8>>) fails { OAuthError } {
+    let mismatch = OAuthError.new(.InvalidToken, "certificate binding mismatch")
+    let .Some(cnf) = claims.get_view("cnf") else { fail mismatch }
+    let want = try { str_field(cnf, "x5t#S256")? ?? "" } catch { _ => fail OAuthError.new(.InvalidToken, "malformed cnf") }
+    let .Some(der) = client_cert else { fail mismatch }
+    if !std.crypto.ct_eq(std.bytes.of_str(want), std.bytes.of_str(cert_thumbprint(der))) { fail mismatch }
+}
+
+/// `self_signed_tls_client_auth` (RFC 8705 §2.2): whether the certificate is one the client registered
+/// in its JWKS, by `x5c` or `x5t#S256`. For `tls_client_auth` the TLS layer validates the chain and the
+/// caller compares the registered subject name.
+pub fn is_registered_certificate(jwks: serotype.jose.Jwks, der: [u8]) -> bool {
+    let thumbprint = cert_thumbprint(der)
+    let text = std.enc.base64_str(der, .Standard)
+    for k in jwks.keys {
+        if k.x5t_s256 is .Some(t) && t == thumbprint { return true }
+        if !k.x5c.is_empty() && k.x5c[0] == text { return true }
+    }
+    false
+}

@@ -1,0 +1,385 @@
+/// The demo as a user meets it: the real server on a socket, and a browser that follows its links.
+namespace serotype.demo
+
+/// Every layer the server and the browser need.
+priv bundle Machine = { std.sys.Clock.Live, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.Signals.Test, std.tasks.PoolTasks, http.DnsLookup, std.Log.Null }
+
+priv const LOCAL: http.ClientFetchConfig = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+
+/// Cheap enough to hash in every test.
+priv const COST: serotype.op.PasswordCost = serotype.op.PasswordCost { mem_kib: 64, iterations: 1, parallelism: 1 }
+
+priv fn close_door(move door: std.sync.Channel<http.BoundServer>) needs { std.sys.Net } {
+    door.close()
+    for srv in move (move door).into_vec() { http.BoundServer.close(move srv) }
+}
+
+/// Serves until the handle says stop. The server arrives through a channel: a task cannot take it along.
+priv fn serve_from(door: std.sync.Channel<http.BoundServer>, demo: Demo) -> bool needs { serotype.op.Ports, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks, std.Log, http.Client } {
+    let .Ok(srv) = (try { door.recv()? }) else { return false }
+    let .Ok(signals) = (try { std.sys.Signals.open([.Int])? }) else {
+        http.BoundServer.close(move srv)
+        return false
+    }
+    let ended: Option<()> = try { serve(move srv, demo, signals)? }
+    let closed = try { std.sys.Signals.close(move signals)? }
+    ended.is_some() && closed is .Ok(_)
+}
+
+/// Runs the demo on a free port while `body` uses it.
+@inline
+priv fn running(body: |Demo| -> () fails E) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks, std.Log, http.Client } fails { std.sys.IoError, StartError, E } {
+    let (srv, handle) = http.BoundServer.bind(server_config(http.LOOPBACK, 0))?
+    defer handle.release()
+    let port = srv.port()
+    let door = std.sync.Channel.new<http.BoundServer>(1)
+    defer close_door(move door)
+    match door.try_send(move srv) {
+        .Ok(_) => {}
+        .Err(.Full { item } | .Closed { item }) => (move item).close()
+    }
+    provide { serotype.op.Ports.Memory(new_state(COST)?) } {
+        let demo = prepare(Setup.new("127.0.0.1", port, .None, COST))?
+        defer demo.release()
+        scope {
+            let server = fork { serve_from(door, demo) }
+            defer std.tasks.Task.join_ok(move server)
+            defer handle.shutdown()
+            body(demo)?
+        }
+    }
+}
+
+/// What a request was answered with.
+priv struct Page { url: str, status: u16, headers: http.ClientHeaders, text: str }
+
+priv fn Page.header(p: Page, name: str) -> str { p.headers.get(name) ?? "" }
+
+priv fn Page.location(p: Page) -> str { p.header("Location") }
+
+/// Cookies, and the site they are for.
+priv struct Browser { jar: http.CookieJar, base: str }
+
+priv fn new_browser(demo: Demo) -> Browser { Browser { jar: http.CookieJar.with_key(std.crypto.SipKey.from_bytes([3u8; 16])), base: demo.rp.base.clone() } }
+
+/// One request, without following anything. `url` may be a path.
+priv fn Browser.ask(mut b: Browser, method: http.Method, url: str, form: Option<serotype.core.Params>) -> Page needs { http.Client } fails { http.ClientError, http.InvalidHeader } {
+    let full = if url.starts_with("/") { "${b.base}$url" } else { url.clone() }
+    let from = (full.find("://") ?? 0) + 3
+    let slash = full[from..].find("/") ?? full.len() - from
+    let path = if from + slash < full.len() { full[from + slash..].clone() } else { "/" }
+    let req = http.ClientRequest.new(method, full)
+    if b.jar.cookie_header("127.0.0.1", path, false, 1000) is .Some(line) { req = req.with_header("Cookie", line)? }
+    if form is .Some(fields) { req = req.with_header("Content-Type", "application/x-www-form-urlencoded")?.with_bytes_body(std.bytes.of_str(fields.to_form())) }
+    let resp = http.Client.execute(req)?
+    for line in resp.headers.get_all("Set-Cookie") { let _ = b.jar.store_set_cookie("127.0.0.1", path, false, line, 1000) }
+    Page { url: full, status: resp.status, text: std.text.from_utf8_lossy(resp.body), headers: resp.headers.clone() }
+}
+
+/// Opens a page and follows redirects for as long as they stay on this site and before `stop`.
+priv fn Browser.visit(mut b: Browser, url: str, stop: str) -> Page needs { http.Client } fails { http.ClientError, http.InvalidHeader } { b.follow(b.ask(.Get, url, .None)?, stop)? }
+
+priv fn Browser.follow(mut b: Browser, first: Page, stop: str) -> Page needs { http.Client } fails { http.ClientError, http.InvalidHeader } {
+    let page = first.clone()
+    for _ in 0..10 {
+        let next = page.location()
+        if page.status != 303 || !next.starts_with("${b.base}/") || (!stop.is_empty() && next.starts_with("${b.base}$stop")) { return page }
+        page = b.ask(.Get, next, .None)?
+    }
+    page
+}
+
+/// Fills in the form whose action starts with `action` and sends it. Hidden fields come from the page.
+priv fn Browser.submit(mut b: Browser, page: Page, action: str, fields: [(str, str)]) -> Page needs { http.Client } fails { http.ClientError, http.InvalidHeader } {
+    for form in page.text.split("<form") {
+        if !attribute(form, "action").starts_with(action) { continue }
+        let params = serotype.core.Params.new()
+        for input in form[..form.find("</form>") ?? form.len()].clone().split("<input") {
+            if input.contains("type=\"hidden\"") { params.add(attribute(input, "name"), attribute(input, "value")) }
+        }
+        for f in fields {
+            let (name, value) = f
+            params.add(name, value)
+        }
+        return b.ask(.Post, attribute(form, "action"), .Some(params))?
+    }
+    Page { url: "", status: 0, headers: http.ClientHeaders.new(), text: "no form for $action" }
+}
+
+priv fn attribute(html: str, name: str) -> str {
+    let mark = " $name=\""
+    let at = html.find(mark) ?? return ""
+    let rest = html[at + mark.len()..].clone()
+    unescaped(rest[..rest.find("\"") ?? 0].clone())
+}
+
+/// Signs in where a page asks for it, approves where one asks for that, and stops before `stop`.
+priv fn Browser.sign_in(mut b: Browser, url: str, username: str, stop: str) -> Page needs { http.Client } fails { http.ClientError, http.InvalidHeader } {
+    let page = b.visit(url, stop)?
+    if page.text.contains("name=\"password\"") { page = b.follow(b.submit(page, "/op/login", [("username", username.clone()), ("password", "$username-pass")])?, stop)? }
+    if page.text.contains("value=\"approve\"") { page = b.follow(b.submit(page, "/op/consent", [("decision", "approve")])?, stop)? }
+    page
+}
+
+/// A value on the application's page, by its name.
+priv fn shown(page: Page, name: str) -> str {
+    let parts = page.text.split("<dt>$name</dt><dd class=\"mono\">")
+    if parts.len() < 2 { return "" }
+    unescaped(parts[1][..parts[1].find("</dd>") ?? 0].clone())
+}
+
+priv fn unescaped(text: str) -> str { text.replace("&quot;", "\"").replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&") }
+
+priv fn seed(n: u64) -> Vec<u8> {
+    let out = Vec.filled<u8>(24, 4)
+    out.push_u64_be(n)
+    out
+}
+
+/// Tokens of the application's own client, taken before the application sees the code: what a thief or a
+/// test needs and the pages never show.
+priv fn tokens_for(demo: Demo, config: serotype.rp.Config, mut b: Browser, n: u64) -> serotype.rp.TokenExchangeResult needs { std.sys.Clock, http.Client } fails { serotype.rp.RpError, http.ClientError, http.InvalidHeader } {
+    let now = serotype.web.now_secs()
+    let meta = serotype.web.fetch_discovery(config, demo.rp.issuer)?
+    let cache = serotype.rp.JwksCache.new()
+    let (url, tx) = serotype.web.start_authorization(config, meta, serotype.rp.AuthStartOptions {}, now, seed(n))?
+    let back = b.sign_in(url, "alice", "/rp/callback")?
+    let front = serotype.web.accept_callback(config, meta, mut cache, tx, .Request(serotype.core.HttpRequest.get(back.location())), now)?
+    serotype.web.exchange_code(config, meta, mut cache, tx, front.code ?? "", .None, now, seed(n + 1))?
+}
+
+test "demo: it is up, and the front page offers every way in" {
+    provide { Machine, http.ClientFetch(LOCAL) } {
+        running() { demo =>
+            let b = new_browser(demo)
+            let health = b.ask(.Get, "/__health", .None)?
+            assert health.status == 200 && health.text == "ok"
+            let front = b.ask(.Get, "/", .None)?
+            assert front.status == 200 && front.header("Content-Type").starts_with("text/html") && front.header("Cache-Control").contains("no-store")
+            for part in ["href=\"/rp/login\"", "href=\"/rp/login/dpop\"", "href=\"/rp/login?prompt=login\"", "/op/.well-known/openid-configuration\"", "/op/jwks\"", "/op/device\""] { assert front.text.contains(part) }
+            assert b.ask(.Get, "/op/serotype.css", .None)?.status == 200
+            assert b.ask(.Get, "/nowhere", .None)?.status == 404
+        }?
+    }
+}
+
+test "demo: discovery is complete and the keys are public" {
+    provide { Machine, http.ClientFetch(LOCAL) } {
+        running() { demo =>
+            let b = new_browser(demo)
+            let page = b.ask(.Get, "/op/.well-known/openid-configuration", .None)?
+            assert page.status == 200 && page.header("Content-Type") == "application/json"
+            let doc = std.json.Value.parse(page.text)?
+            assert doc.get("issuer")?.as_str() == .Some(demo.rp.issuer.clone())
+            for name in ["authorization_endpoint", "token_endpoint", "userinfo_endpoint", "jwks_uri", "end_session_endpoint", "introspection_endpoint", "revocation_endpoint", "device_authorization_endpoint", "pushed_authorization_request_endpoint"] {
+                assert (doc.get(name)?.as_str() ?? "").starts_with("${demo.rp.issuer}/")
+            }
+            // Some clients ask at the root.
+            assert b.ask(.Get, "/.well-known/openid-configuration", .None)?.text == page.text
+
+            let keys = std.json.Value.parse(b.ask(.Get, "/op/jwks", .None)?.text)?.get("keys")?
+            assert keys.len() == 3
+            for i in 0..keys.len() {
+                let k = keys.at(i)?
+                assert k.get_view("kid").is_some() && k.get_view("use").is_some()
+                for secret in ["d", "p", "q", "dp", "dq", "qi", "oth", "k"] { assert k.get_view(secret).is_none() }
+            }
+        }?
+    }
+}
+
+test "demo: signing in with code and PKCE" {
+    provide { Machine, http.ClientFetch(LOCAL) } {
+        running() { demo =>
+            let b = new_browser(demo)
+            let away = b.ask(.Get, "/rp/login", .None)?
+            assert away.status == 303 && away.location().starts_with("${demo.rp.issuer}/authorize?") && away.location().contains("code_challenge_method=S256") && away.location().contains("nonce=")
+            let to_login = b.ask(.Get, away.location(), .None)?
+            assert to_login.status == 303 && to_login.location().starts_with("${demo.rp.issuer}/login?txn=")
+            let login = b.ask(.Get, to_login.location(), .None)?
+            assert login.text.contains("Serotype demo") && login.text.contains("name=\"csrf\"")
+            let to_consent = b.submit(login, "/op/login", [("username", "alice"), ("password", "alice-pass")])?
+            assert to_consent.status == 303 && to_consent.location().starts_with("${demo.rp.issuer}/consent?txn=")
+            let consent = b.ask(.Get, to_consent.location(), .None)?
+            assert consent.text.contains("Alice Mercer") && consent.text.contains("Your email address")
+            let to_callback = b.submit(consent, "/op/consent", [("decision", "approve")])?
+            assert to_callback.status == 303 && to_callback.location().starts_with("${demo.rp.base}/rp/callback?")
+            assert to_callback.location().contains("iss=")
+            let home = b.ask(.Get, to_callback.location(), .None)?
+            assert home.status == 303 && home.location() == "${demo.rp.base}/"
+
+            let front = b.ask(.Get, "/", .None)?
+            assert front.text.contains("<h1>Alice Mercer</h1>") && shown(front, "sub") == "user-alice" && shown(front, "iss") == demo.rp.issuer
+            assert shown(front, "aud").contains("demo-rp") && shown(front, "alg") == "ES256" && shown(front, "email") == "alice@serotype.example"
+            for name in ["nonce", "auth_time", "sid"] { assert shown(front, name) != "" }
+            assert shown(front, "token_type") == "Bearer" && shown(front, "cnf.jkt").starts_with("none")
+
+            // The same response again, and the same for somebody else.
+            assert b.ask(.Get, to_callback.location(), .None)?.status == 400
+            let other = new_browser(demo)
+            assert other.ask(.Get, to_callback.location(), .None)?.status == 400
+            assert other.ask(.Get, "/", .None)?.text.contains("Sign in to the demo")
+
+            // Once more with prompt=login: the session is there, the password is asked for all the same.
+            assert b.visit("/rp/login?prompt=login", "")?.text.contains("name=\"password\"")
+        }?
+    }
+}
+
+test "demo: signing in with a pushed request, a signed assertion and DPoP" {
+    provide { Machine, http.ClientFetch(LOCAL) } {
+        running() { demo =>
+            let b = new_browser(demo)
+            let away = b.ask(.Get, "/rp/login/dpop", .None)?
+            // The browser carries a reference and nothing else.
+            assert away.location().contains("request_uri=urn%3Aietf%3Aparams%3Aoauth%3Arequest_uri%3A") && !away.location().contains("redirect_uri") && !away.location().contains("scope")
+            let front = b.sign_in(away.location(), "bob", "")?
+            assert front.url == "${demo.rp.base}/" && front.text.contains("<h1>Bob Vance</h1>")
+            assert shown(front, "sub") == "user-bob" && shown(front, "alg") == "EdDSA" && shown(front, "token_type") == "DPoP"
+            let .Some(key) = demo.rp.dpop.dpop_key else { assert false; return }
+            assert shown(front, "cnf.jkt") == key.thumbprint_sha256() && shown(front, "bound to") == "this application's DPoP key"
+            // A refresh proves the key again.
+            let again = b.follow(b.submit(front, "/rp/refresh", [])?, "")?
+            assert shown(again, "refreshed") == "1" && shown(again, "cnf.jkt") == key.thumbprint_sha256()
+        }?
+    }
+}
+
+test "demo: refresh, introspect and sign out" {
+    provide { Machine, http.ClientFetch(LOCAL) } {
+        running() { demo =>
+            let b = new_browser(demo)
+            let front = b.sign_in("/rp/login", "alice", "")?
+            assert shown(front, "refreshed") == "0"
+            let again = b.follow(b.submit(front, "/rp/refresh", [])?, "")?
+            assert shown(again, "refreshed") == "1" && shown(again, "sub") == "user-alice"
+            let seen = b.ask(.Get, "/rp/introspect", .None)?
+            assert shown(seen, "active") == "true" && shown(seen, "client_id") == "demo-rp" && shown(seen, "sub") == "user-alice"
+            // A form from another site has no token.
+            assert b.ask(.Post, "/rp/logout", .Some(serotype.core.Params.new()))?.status == 403
+
+            // Tokens of the same session at the provider, to see them end with it.
+            let config = demo.rp.code
+            let now = serotype.web.now_secs()
+            let meta = serotype.web.fetch_discovery(config, demo.rp.issuer)?
+            let tokens = tokens_for(demo, config, mut b, 10)?
+            let access = serotype.core.TokenReference { token: tokens.access_token.clone() }
+            assert serotype.web.introspect_token(config, meta, access, now, seed(20))?.active
+
+            let bye = b.submit(again, "/rp/logout", [])?
+            assert bye.status == 303 && bye.location().starts_with("${demo.rp.issuer}/logout?id_token_hint=")
+            let done = b.follow(bye, "")?
+            assert done.url.starts_with("${demo.rp.base}/rp/logged-out?state=") && done.text.contains("You are signed out")
+            assert b.ask(.Get, "/", .None)?.text.contains("Sign in to the demo")
+            assert b.visit("/rp/login", "")?.text.contains("name=\"password\"")
+            assert !serotype.web.introspect_token(config, meta, access, now, seed(21))?.active
+            let .Some(refresh) = tokens.refresh_token else { assert false; return }
+            let .Some(id_token) = tokens.id_token else { assert false; return }
+            let cache = serotype.rp.JwksCache.new()
+            let dead = try { serotype.web.refresh_tokens(config, meta, mut cache, id_token, refresh, [], .None, now, seed(22))?.token_type } catch { serotype.rp.RpError.Provider(e) => e.code.name(), _ => ? }
+            assert dead == "invalid_grant"
+        }?
+    }
+}
+
+test "demo: revoking a token ends it" {
+    provide { Machine, http.ClientFetch(LOCAL) } {
+        running() { demo =>
+            let b = new_browser(demo)
+            let config = demo.rp.code
+            let now = serotype.web.now_secs()
+            let meta = serotype.web.fetch_discovery(config, demo.rp.issuer)?
+            let tokens = tokens_for(demo, config, mut b, 30)?
+            let .Some(refresh) = tokens.refresh_token else { assert false; return }
+            serotype.web.revoke_token(config, meta, serotype.core.TokenReference { token: refresh, token_type_hint: .Some("refresh_token") }, now, seed(40))?
+            // The whole grant goes, the access token with it.
+            assert !serotype.web.introspect_token(config, meta, serotype.core.TokenReference { token: tokens.access_token.clone() }, now, seed(41))?.active
+            assert b.ask(.Get, "/op/userinfo", .None)?.status == 401
+        }?
+    }
+}
+
+test "demo: signing out in one place tells the other" {
+    provide { Machine, http.ClientFetch(LOCAL) } {
+        running() { demo =>
+            let first = new_browser(demo)
+            let front = first.sign_in("/rp/login", "alice", "")?
+            assert front.text.contains("Alice Mercer")
+            // The same user at the provider, a second session here.
+            let second = Browser { jar: first.jar.clone(), base: first.base.clone() }
+            assert second.jar.store_set_cookie("127.0.0.1", "/", false, "demo-rp=; Path=/; Max-Age=0", 1000)
+            let other = second.sign_in("/rp/login/dpop", "nobody", "")?
+            assert other.text.contains("Alice Mercer") && shown(other, "token_type") == "DPoP"
+            assert first.ask(.Get, "/", .None)?.text.contains("Alice Mercer")
+
+            assert second.follow(second.submit(other, "/rp/logout", [])?, "")?.text.contains("You are signed out")
+            // The provider's message arrives on its own time: look until it has.
+            let gone = false
+            for _ in 0..20000 {
+                gone = first.ask(.Get, "/", .None)?.text.contains("Sign in to the demo")
+                if gone { break }
+            }
+            assert gone
+            // Nobody else can send one.
+            let forged = serotype.core.Params.new()
+            forged.add("logout_token", "eyJhbGciOiJub25lIn0.e30.")
+            assert first.ask(.Post, "/rp/backchannel-logout", .Some(forged))?.status == 400
+        }?
+    }
+}
+
+test "demo: a device signs in with a code" {
+    provide { Machine, http.ClientFetch(LOCAL) } {
+        running() { demo =>
+            let config = serotype.rp.Config.new("demo-device", "${demo.rp.base}/unused", demo.rp.code.map_key)
+            config.auth_method = .None
+            config.allow_insecure_loopback = true
+            let meta = serotype.web.fetch_discovery(config, demo.rp.issuer)?
+            let cache = serotype.rp.JwksCache.new()
+            let now = serotype.web.now_secs()
+            let started = serotype.web.start_device_authorization(config, meta, ["openid", "profile"], now, seed(50))?
+            assert started.verification_uri == "${demo.rp.issuer}/device"
+            let waiting = serotype.web.start_device_authorization(config, meta, ["openid"], now, seed(51))?
+            assert serotype.web.poll_device_token(config, meta, mut cache, waiting.device_code, now, seed(52))? is .AuthorizationPending
+
+            let b = new_browser(demo)
+            let login = b.visit(started.verification_uri, "")?
+            let entry = b.follow(b.submit(login, "/op/login", [("username", "alice"), ("password", "alice-pass")])?, "")?
+            let review = b.submit(entry, "/op/device", [("user_code", started.user_code.clone()), ("decision", "review")])?
+            assert review.text.contains("Connect Serotype demo device?") && review.text.contains(started.user_code)
+            assert b.submit(review, "/op/device", [("decision", "approve")])?.text.contains("Your device is connected")
+            let done = serotype.web.poll_device_token(config, meta, mut cache, started.device_code, now, seed(53))?
+            let .Authorized(tokens) = done else { assert false; return }
+            assert tokens.id_token is .Some(t) && t.sub == "user-alice"
+            assert serotype.web.fetch_userinfo(config, meta, mut cache, tokens.access_token, "user-alice", .None, now, seed(54))?.name == .Some("Alice Mercer")
+        }?
+    }
+}
+
+test "demo: what must not work does not" {
+    provide { Machine, http.ClientFetch(LOCAL) } {
+        running() { demo =>
+            let b = new_browser(demo)
+            // An address nobody registered is never redirected to.
+            let astray = b.ask(.Get, "/op/authorize?client_id=demo-rp&response_type=code&scope=openid&state=s&redirect_uri=https%3A%2F%2Fevil.example%2Fcb", .None)?
+            assert astray.status == 400 && !astray.headers.contains("Location") && !astray.text.contains("evil.example/cb\"")
+
+            let login = b.visit("/rp/login", "")?
+            let forged = login.clone()
+            forged.text = login.text.replace("name=\"csrf\" value=\"", "name=\"csrf\" value=\"A")
+            let refused = b.submit(forged, "/op/login", [("username", "alice"), ("password", "alice-pass")])?
+            assert refused.status == 403 && !refused.headers.contains("Location") && !refused.headers.contains("Set-Cookie")
+            let wrong = b.submit(login, "/op/login", [("username", "alice"), ("password", "bob-pass")])?
+            assert wrong.status == 403 && wrong.text.contains("not right")
+
+            // A token bound to a key is worth nothing as a bearer token.
+            let tokens = tokens_for(demo, demo.rp.dpop, mut b, 60)?
+            assert tokens.token_type == "DPoP"
+            let token = tokens.access_token.expose().to_owned()
+            for scheme in ["Bearer", "DPoP"] {
+                let resp = http.Client.execute(http.ClientRequest.get("${demo.rp.issuer}/userinfo").with_header("Authorization", "$scheme $token")?)?
+                assert resp.status == 401 && resp.headers.contains("WWW-Authenticate")
+            }
+        }?
+    }
+}

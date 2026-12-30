@@ -1,0 +1,90 @@
+/// Typed failures for every JOSE operation. No variant ever carries key material, plaintext or a
+/// signature: messages name the rule that was broken, never the secret that broke it.
+namespace serotype.jose
+
+@derive(Eq)
+pub enum JoseError {
+    /// Not strict, unpadded, canonical base64url.
+    MalformedBase64
+    /// Not valid JSON, not an object, or an object with a duplicate member name.
+    MalformedJson
+    /// The compact serialization does not have the required shape.
+    MalformedToken { why: str }
+    TokenTooLarge
+    InvalidHeader { param: str }
+    UnsupportedAlg { alg: str }
+    /// A known algorithm that the caller's policy does not allow.
+    AlgNotAllowed { alg: str }
+    /// `alg: "none"` without an explicit opt-in.
+    UnsignedToken
+    /// The key's type cannot be used with the algorithm (algorithm confusion).
+    KeyMismatch { alg: str }
+    InvalidCrit { why: str }
+    UnknownCrit { name: str }
+    UnencodedPayload
+    InvalidKey { why: str }
+    WeakKey { why: str }
+    /// The operation needs a private key and got a public one.
+    PrivateKeyRequired
+    /// A symmetric key was about to be published.
+    SymmetricKeyExport
+    NoMatchingKey
+    BadSignature
+    /// Any JWE failure that depends on secret data; deliberately has no detail (RFC 7516 §11.5).
+    DecryptionFailed
+    CompressionNotAllowed
+    CompressionFailed
+    WeakEntropy
+    InvalidType { expected: str }
+    MissingClaim { name: str }
+    InvalidClaim { name: str }
+    Expired
+    NotYetValid
+    IssuedInFuture
+    TooOld
+    IssuerMismatch
+    AudienceMismatch
+    /// A nested JWT whose JWE header does not say `cty: "JWT"` (RFC 7519 §5.2).
+    NotNested
+}
+
+pub fn JoseError.message(e: JoseError) -> str {
+    match e {
+        .MalformedBase64 => "malformed base64url"
+        .MalformedJson => "malformed JSON"
+        .MalformedToken(why) => "malformed token: $why"
+        .TokenTooLarge => "token too large"
+        .InvalidHeader(param) => "invalid header parameter: $param"
+        .UnsupportedAlg(alg) => "unsupported algorithm: $alg"
+        .AlgNotAllowed(alg) => "algorithm not allowed: $alg"
+        .UnsignedToken => "unsigned token"
+        .KeyMismatch(alg) => "key cannot be used with $alg"
+        .InvalidCrit(why) => "invalid crit: $why"
+        .UnknownCrit(name) => "critical extension not understood: $name"
+        .UnencodedPayload => "unencoded payload not allowed"
+        .InvalidKey(why) => "invalid key: $why"
+        .WeakKey(why) => "weak key: $why"
+        .PrivateKeyRequired => "private key required"
+        .SymmetricKeyExport => "symmetric key cannot be exported as public"
+        .NoMatchingKey => "no matching key"
+        .BadSignature => "bad signature"
+        .DecryptionFailed => "decryption failed"
+        .CompressionNotAllowed => "compression not allowed"
+        .CompressionFailed => "compressed content is invalid or too large"
+        .WeakEntropy => "at least 32 bytes of entropy are required"
+        .InvalidType(expected) => "token type is not $expected"
+        .MissingClaim(name) => "missing claim: $name"
+        .InvalidClaim(name) => "invalid claim: $name"
+        .Expired => "token expired"
+        .NotYetValid => "token not yet valid"
+        .IssuedInFuture => "token issued in the future"
+        .TooOld => "token too old"
+        .IssuerMismatch => "issuer mismatch"
+        .AudienceMismatch => "audience mismatch"
+        .NotNested => "encrypted token is not a nested JWT"
+    }
+}
+
+impl Show for JoseError {
+    fn show(x: Self, mut s: str) { s.push(x.message()) }
+}

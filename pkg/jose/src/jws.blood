@@ -1,0 +1,219 @@
+/// JSON Web Signature, compact serialization (RFC 7515), with the unencoded-payload option of
+/// RFC 7797 and the detached form of RFC 7515 appendix F.
+///
+/// A verifier is given keys and a policy; nothing in the token widens either one. The token's `alg`
+/// must be in `allowed_algs` and must fit the type of the key, `jwk`, `jku` and `x5c` are reported but
+/// never used to find a key, and unknown critical extensions are fatal.
+namespace serotype.jose
+
+pub struct JwsHeader {
+    pub alg: JwsAlg
+    pub typ: Option<str> = .None
+    pub cty: Option<str> = .None
+    pub kid: Option<str> = .None
+    pub jku: Option<str> = .None
+    /// Always a public key: a header with a private or symmetric `jwk` is refused both ways.
+    pub jwk: Option<Jwk> = .None
+    pub x5c: Vec<str> = []
+    pub x5t: Option<str> = .None
+    pub x5t_s256: Option<str> = .None
+    pub crit: Vec<str> = []
+    pub b64: Option<bool> = .None
+    pub extra: Vec<ExtraParam> = []
+}
+
+pub struct JwsPolicy {
+    /// The only algorithms accepted. `None` here has no effect; see `allow_unsigned`.
+    pub allowed_algs: Vec<JwsAlg>
+    /// The media type `typ` must have; none accepts any.
+    pub required_typ: Option<str> = .None
+    /// Extension names the caller handles itself after verification.
+    pub understood_crit: Vec<str> = []
+    /// Accepts `alg: "none"` with an empty signature. Nothing about such a token is authentic.
+    pub allow_unsigned: bool = false
+    /// Accepts `b64: false` (RFC 7797).
+    pub allow_unencoded_payload: bool = false
+    pub max_len: u64 = DEFAULT_MAX_TOKEN
+}
+
+/// A token that passed its policy. `key` is the public half of the key that verified it, or none for
+/// an HMAC key or an unsigned token.
+pub struct VerifiedJws { pub header: JwsHeader, pub payload: Vec<u8>, pub key: Option<Jwk> }
+
+priv const JWS_PARAMS: [str; 11] = ["alg", "typ", "cty", "kid", "jku", "jwk", "x5c", "x5t", "x5t#S256", "crit", "b64"]
+
+// Headers.
+
+/// The protected header's JSON, `alg` first and extensions last.
+pub fn JwsHeader.to_json(h: JwsHeader) -> str fails { JoseError } {
+    let w = JsonWriter.new()
+    w.str("alg", h.alg.name())
+    w.opt_str("typ", h.typ)
+    w.opt_str("cty", h.cty)
+    w.opt_str("kid", h.kid)
+    w.opt_str("jku", h.jku)
+    if h.jwk is .Some(k) {
+        if k.is_private() { fail .InvalidHeader("jwk") }
+        w.raw("jwk", k.to_public_json()?)
+    }
+    w.some_strs("x5c", h.x5c)
+    w.opt_str("x5t", h.x5t)
+    w.opt_str("x5t#S256", h.x5t_s256)
+    if h.b64 is .Some(false) && !h.crit.contains("b64") { fail .InvalidCrit("b64 must be critical") }
+    check_own_crit(h.crit, h.extra, h.b64.is_some())?
+    w.some_strs("crit", h.crit)
+    w.opt_bool("b64", h.b64)
+    write_extras(mut w, h.extra, JWS_PARAMS)?
+    w.finish()
+}
+
+priv fn jws_header(v: std.json.Value, crit: Vec<str>) -> JwsHeader fails { JoseError } {
+    try {
+        let .Some(alg) = member_str(v, "alg")? else { fail JoseError.InvalidHeader("alg") }
+        let jwk: Option<Jwk> = match v.get_view("jwk") {
+            .None => .None
+            .Some(m) => {
+                if jwk_value_is_private(m) { fail JoseError.InvalidHeader("jwk") }
+                .Some(Jwk.from_value(m)?)
+            }
+        }
+        JwsHeader {
+            alg: JwsAlg.parse(alg)?, typ: member_str(v, "typ")?, cty: member_str(v, "cty")?, kid: member_str(v, "kid")?,
+            jku: member_str(v, "jku")?, jwk, x5c: member_strs(v, "x5c")? ?? [], x5t: member_str(v, "x5t")?,
+            x5t_s256: member_str(v, "x5t#S256")?, crit: crit.clone(), b64: member_bool(v, "b64")?, extra: extra_params(v, JWS_PARAMS),
+        }
+    } catch {
+        BadMember { name } => fail .InvalidHeader(name)
+        e => fail e
+    }
+}
+
+/// Reads the header of a token WITHOUT verifying anything. Use it only to choose keys or to route;
+/// `jws_verify_compact` must still pass before any of it, or the payload, is believed.
+pub fn jws_unverified_header(compact: str, max_len: u64) -> JwsHeader fails { JoseError } {
+    let parts = split_compact(compact, 3, max_len)?
+    let v = protected_header(parts[0])?
+    let crit = try { member_strs(v, "crit")? ?? [] } catch { BadMember { .. } => fail .InvalidCrit("not an array of strings") }
+    jws_header(v, crit)?
+}
+
+// Signing.
+
+/// Signs `payload` and returns `header.payload.signature`. `alg: none` is refused here; see
+/// `jws_unsigned_compact`.
+pub fn jws_sign_compact(header: JwsHeader, payload: [u8], key: Jwk) -> str fails { JoseError } {
+    let head = base64url_encode(std.bytes.of_str(header.to_json()?))
+    let body = if header.b64 is .Some(false) { unencoded_payload(payload)? } else { base64url_encode(payload) }
+    let sig = jws_signature(header, head, body, key)?
+    "$head.$body.$sig"
+}
+
+/// Signs `payload` and leaves it out: `header..signature`. With `b64: false` the payload may hold any
+/// bytes at all.
+pub fn jws_sign_detached(header: JwsHeader, payload: [u8], key: Jwk) -> str fails { JoseError } {
+    let head = base64url_encode(std.bytes.of_str(header.to_json()?))
+    let sig = if header.b64 is .Some(false) { jws_signature(header, head, payload, key)? } else { jws_signature(header, head, base64url_encode(payload), key)? }
+    "$head..$sig"
+}
+
+/// An unsecured JWS (RFC 7515 §A.5): the header says `none` and the signature is empty.
+pub fn jws_unsigned_compact(header: JwsHeader, payload: [u8]) -> str fails { JoseError } {
+    if !(header.alg is .None) { fail .AlgNotAllowed(header.alg.name()) }
+    let head = base64url_encode(std.bytes.of_str(header.to_json()?))
+    let body = base64url_encode(payload)
+    "$head.$body."
+}
+
+priv fn jws_signature(header: JwsHeader, head: str, body: [u8], key: Jwk) -> str fails { JoseError } {
+    if header.alg is .None { fail .UnsignedToken }
+    if !key.fits_jws(header.alg) { fail .KeyMismatch(header.alg.name()) }
+    if !key.is_private() { fail .PrivateKeyRequired }
+    if !key.can_sign(header.alg) { fail .KeyMismatch(header.alg.name()) }
+    base64url_encode(jwk_sign(key, header.alg, signing_input(head, body))?)
+}
+
+priv fn signing_input(head: str, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(head.len() + body.len() + 1)
+    out.push_bytes(head)
+    out.push('.')
+    out.push_bytes(body)
+    out
+}
+
+/// RFC 7797 §5.2: an unencoded payload inside a compact token is limited to printable ASCII without
+/// a period.
+priv fn unencoded_payload(payload: [u8]) -> str fails { JoseError } {
+    for c in payload {
+        if c < 0x20 || c > 0x7e || c == '.' { fail .MalformedToken("payload cannot be left unencoded in compact form") }
+    }
+    try { std.text.from_utf8(payload.to_vec())? } catch { _ => fail .MalformedToken("payload is not text") }
+}
+
+// Verification.
+
+/// Verifies a compact JWS under one `Jwk` or a `Jwks`.
+///
+/// With a `Jwks`, a token `kid` must match a key exactly; without one every compatible key is tried.
+/// A single `Jwk` is used unless both it and the token have a `kid` and they differ.
+pub fn jws_verify_compact<K: KeySource>(compact: str, keys: K, policy: JwsPolicy) -> VerifiedJws fails { JoseError } {
+    let parts = split_compact(compact, 3, policy.max_len)?
+    let header = accepted_header(parts[0], policy)?
+    let payload = if header.b64 is .Some(false) { std.bytes.of_str(unencoded_payload(std.bytes.of_str(parts[1]))?) } else { base64url_decode(parts[1])? }
+    let key = check_signature(parts[0], std.bytes.of_str(parts[1]), parts[2], header, keys)?
+    VerifiedJws { header, payload, key }
+}
+
+/// Verifies a detached JWS, whose middle part is empty, over a payload received separately.
+pub fn jws_verify_detached<K: KeySource>(compact: str, payload: [u8], keys: K, policy: JwsPolicy) -> VerifiedJws fails { JoseError } {
+    let parts = split_compact(compact, 3, policy.max_len)?
+    if !parts[1].is_empty() { fail .MalformedToken("payload is not detached") }
+    let header = accepted_header(parts[0], policy)?
+    let body = if header.b64 is .Some(false) { payload.to_vec() } else { std.bytes.of_str(base64url_encode(payload)) }
+    let key = check_signature(parts[0], body, parts[2], header, keys)?
+    VerifiedJws { header, payload: payload.to_vec(), key }
+}
+
+/// Everything the policy says about a header, before any key is touched.
+priv fn accepted_header(segment: str, policy: JwsPolicy) -> JwsHeader fails { JoseError } {
+    let v = protected_header(segment)?
+    let crit = checked_crit(v, policy.understood_crit, policy.allow_unencoded_payload)?
+    let header = jws_header(v, crit)?
+    if header.alg is .None {
+        if !policy.allow_unsigned { fail .UnsignedToken }
+    } else if !policy.allowed_algs.contains(header.alg) {
+        fail .AlgNotAllowed(header.alg.name())
+    }
+    if header.b64 is .Some(false) {
+        if !policy.allow_unencoded_payload { fail .UnencodedPayload }
+        // RFC 7797 §6: a verifier that does not know `b64` must be made to fail.
+        if !header.crit.contains("b64") { fail .InvalidCrit("b64 must be critical") }
+    }
+    if policy.required_typ is .Some(want) {
+        let ok = header.typ is .Some(have) && media_type_eq(have, want)
+        if !ok { fail .InvalidType(want.clone()) }
+    }
+    header
+}
+
+priv fn check_signature<K: KeySource>(head: str, body: [u8], sig: str, header: JwsHeader, keys: K) -> Option<Jwk> fails { JoseError } {
+    let raw = base64url_decode(sig)?
+    if header.alg is .None {
+        if !raw.is_empty() { fail .BadSignature }
+        return .None
+    }
+    let input = signing_input(head, body)
+    let candidates = keys.verification_keys(header.kid, header.alg)?
+    // With one candidate its own error is the useful one, for example a weak HMAC key.
+    if candidates.len() == 1 {
+        jwk_verify(candidates[0], header.alg, input, raw)?
+        return public_half(candidates[0])
+    }
+    for k in candidates {
+        if (try { jwk_verify(k, header.alg, input, raw)? }) is .Ok(_) { return public_half(k) }
+    }
+    fail .BadSignature
+}
+
+priv fn public_half(k: Jwk) -> Option<Jwk> {
+    if (try { k.to_public()? }) is .Ok(p) { .Some(p.clone()) } else { .None }
+}

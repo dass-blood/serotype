@@ -1,0 +1,118 @@
+/// Dynamic client registration (RFC 7591) and its management (RFC 7592).
+namespace serotype.op
+
+/// A document a registration refers to, fetched by the caller.
+pub struct FetchedDocument { pub url: str, pub body: Vec<u8> }
+
+/// Repeats a registration request that led to `NeedsDocuments`, now with the documents.
+pub fn complete_registration(server: Server, req: serotype.core.HttpRequest, documents: Vec<FetchedDocument>, now: i64, entropy: [u8]) -> Outcome needs { Ports } {
+    settle(server, .Register { request: req.clone(), documents: documents.clone() }, .None, now, entropy)
+}
+
+/// `/register` itself, and `/register/{client_id}` when `client_id` is given.
+priv fn register(server: Server, req: serotype.core.HttpRequest, client_id: Option<str>, documents: Vec<FetchedDocument>, now: i64, mut rng: serotype.core.Entropy) -> Outcome needs { ClientStore } fails { StoreError, serotype.core.OAuthError, Refusal } {
+    let c = server.config
+    if client_id is .Some(id) { return manage(server, req, id, documents, now, mut rng)? }
+    if c.initial_access_token is .Some(token) && !bears(req, token) { fail not_authorized() }
+    let policy = serotype.core.RegistrationPolicy { profile: c.security_profile, allow_insecure_loopback: c.allow_insecure_loopback }
+    let metadata = known_scopes(c, serotype.core.ClientMetadata.accept(req.body, policy)?)
+    let missing = missing_documents(metadata, documents)
+    if !missing.is_empty() { return .NeedsDocuments(missing) }
+    let secret: Option<std.Redacted<str>> = if needs_secret(metadata) { .Some(new_secret(mut rng)) } else { .None }
+    let client = RegisteredClient.new(server, rng.token(), secret, metadata)?
+    client.client_id_issued_at = .Some(now)
+    client.registration_access_token = .Some(std.Redacted.new(rng.token()))
+    apply_documents(mut client, documents)?
+    ClientStore.save_client(client)?
+    .Respond(client.registration(c).to_response(true))
+}
+
+/// Reads, replaces or deletes a registration for whoever holds its access token.
+priv fn manage(server: Server, req: serotype.core.HttpRequest, client_id: str, documents: Vec<FetchedDocument>, now: i64, mut rng: serotype.core.Entropy) -> Outcome needs { ClientStore } fails { StoreError, serotype.core.OAuthError, Refusal } {
+    let c = server.config
+    // An unknown client and a wrong token look the same.
+    let .Some(client) = ClientStore.find_client(client_id)? else { fail not_authorized() }
+    let .Some(token) = client.registration_access_token else { fail not_authorized() }
+    if !bears(req, token) { fail not_authorized() }
+    if req.method is .Delete {
+        ClientStore.remove_client(client_id)?
+        let out = serotype.core.HttpResponse { status: 204 }
+        out.set_no_store()
+        return .Respond(out)
+    }
+    if req.method is .Get { return .Respond(client.registration(c).to_response(false)) }
+    let policy = serotype.core.RegistrationPolicy { profile: c.security_profile, allow_insecure_loopback: c.allow_insecure_loopback }
+    let metadata = known_scopes(c, client.registration(c).accept_update(req.body, policy)?)
+    let missing = missing_documents(metadata, documents)
+    if !missing.is_empty() { return .NeedsDocuments(missing) }
+    let secret: Option<std.Redacted<str>> = if !needs_secret(metadata) { .None } else if client.client_secret.is_some() { client.client_secret.clone() } else { .Some(new_secret(mut rng)) }
+    let updated = RegisteredClient.new(server, client_id, secret, metadata)?
+    updated.client_id_issued_at = client.client_id_issued_at
+    updated.client_secret_expires_at = client.client_secret_expires_at
+    updated.registration_access_token = client.registration_access_token.clone()
+    updated.skip_consent = client.skip_consent
+    updated.introspects_all = client.introspects_all
+    apply_documents(mut updated, documents)?
+    ClientStore.save_client(updated)?
+    .Respond(updated.registration(c).to_response(false))
+}
+
+/// 48 random bytes, 64 characters: enough for HS512.
+priv fn new_secret(mut rng: serotype.core.Entropy) -> std.Redacted<str> {
+    let bytes = rng.bytes()
+    let more = rng.bytes()
+    bytes.push_bytes(more.view_of()[..16])
+    std.Redacted.new(serotype.jose.base64url_encode(bytes))
+}
+
+priv fn bears(req: serotype.core.HttpRequest, token: std.Redacted<str>) -> bool {
+    let .Ok(header) = (try { req.header("Authorization")? }) else { return false }
+    let value = header ?? ""
+    let space = value.find(" ") ?? value.len()
+    if !std.text.eq_ignore_ascii_case(value[..space], "Bearer") { return false }
+    (try { serotype.core.verify_client_secret(std.Redacted.new(value[space..].trim().clone()), token)? }) is .Ok(_)
+}
+
+priv fn not_authorized() -> Refusal {
+    let error = refuse(.InvalidToken, "a valid registration token is required")
+    Refusal { error, headers: [serotype.core.Header { name: "WWW-Authenticate", value: error.challenge("Bearer", .None, .None) }] }
+}
+
+/// Leaves out scopes the server does not know, as RFC 7591 §2 allows; the response shows what is left.
+priv fn known_scopes(config: Config, metadata: serotype.core.ClientMetadata) -> serotype.core.ClientMetadata {
+    let out = metadata.clone()
+    if metadata.scope is .Some(text) { out.scope = .Some(std.text.join(words(.Some(text.clone())).filter { s => config.scopes_supported.contains(s) }, " ")) }
+    out
+}
+
+/// The URLs in `metadata` whose contents decide whether the registration is good.
+priv fn missing_documents(metadata: serotype.core.ClientMetadata, documents: Vec<FetchedDocument>) -> Vec<str> {
+    let out: Vec<str> = []
+    for url in [metadata.jwks_uri.clone(), metadata.sector_identifier_uri.clone()] {
+        if url is .Some(u) && find_document(documents, u).is_none() { out.push(u.clone()) }
+    }
+    out
+}
+
+priv fn find_document(documents: Vec<FetchedDocument>, url: str) -> Option<Vec<u8>> {
+    for d in documents {
+        if d.url == url { return .Some(d.body.clone()) }
+    }
+    .None
+}
+
+priv fn apply_documents(mut client: RegisteredClient, documents: Vec<FetchedDocument>) fails { serotype.core.OAuthError } {
+    let m = client.metadata.clone()
+    try {
+        if m.sector_identifier_uri is .Some(url) && find_document(documents, url) is .Some(body) { serotype.core.check_sector_document(body, m.redirect_uris)? }
+        if m.jwks_uri is .Some(url) && find_document(documents, url) is .Some(body) { client.accept_keys(body)? }
+    } catch { e => fail e.to_oauth(.InvalidClientMetadata) }
+}
+
+/// Replaces the keys of a client with those now at its `jwks_uri`. Clients rotate keys by publishing new
+/// ones there, so fetch it again from time to time.
+pub fn update_client_keys(client_id: str, jwks: [u8]) needs { ClientStore } fails { StoreError, serotype.core.OidcError } {
+    let .Some(client) = ClientStore.find_client(client_id)? else { fail .Invalid("client_id") }
+    client.accept_keys(jwks)?
+    ClientStore.save_client(client)?
+}

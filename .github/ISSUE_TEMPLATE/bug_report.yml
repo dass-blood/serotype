@@ -1,0 +1,72 @@
+name: Bug report
+description: Something fails, is refused by mistake, or gives the wrong answer.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        If this lets someone do what they should not, stop here and [report it privately](https://github.com/dass-blood/serotype/security/policy). Do not paste live tokens, codes, cookies or keys.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: And what you expected instead. If a specification says so, name the section.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How to reproduce it
+      description: A short Blood program or the requests in order. If the demo server shows it, that is best.
+      placeholder: |
+        blood run serotype.demo.main
+        curl http://127.0.0.1:8080/op/device_authorization -d client_id=demo-device -d scope=openid
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output
+      description: The whole error, or the response with its headers.
+      render: text
+  - type: dropdown
+    id: package
+    attributes:
+      label: Package
+      options:
+        - serotype.jose
+        - serotype.core
+        - serotype.rp
+        - serotype.op
+        - serotype.web
+        - demo server
+        - not sure
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: serotype version
+      description: The tag or commit in your package.lock.
+    validations:
+      required: true
+  - type: input
+    id: blood
+    attributes:
+      label: Blood version
+      description: From "blood --version".
+      placeholder: 0.0.26
+    validations:
+      required: true
+  - type: dropdown
+    id: system
+    attributes:
+      label: System
+      options:
+        - Linux x86-64
+        - Linux arm64
+        - macOS arm64
+        - Windows x86-64
+        - other
+    validations:
+      required: true

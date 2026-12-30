@@ -1,0 +1,197 @@
+/// What a relying party knows about itself, and how it signs, proves and authenticates.
+namespace serotype.rp
+
+pub struct Config {
+    pub client_id: str
+    pub client_secret: Option<std.Redacted<str>> = .None
+    pub redirect_uri: str
+    pub auth_method: serotype.core.ClientAuthMethod = .ClientSecretBasic
+    /// Signs `private_key_jwt` assertions and request objects.
+    pub client_signing_key: Option<serotype.jose.Jwk> = .None
+    /// The private halves of the keys the provider encrypts ID Tokens, UserInfo and JARM responses to.
+    pub client_decryption_keys: Vec<serotype.jose.Jwk> = []
+    /// Set it to bind every token to this key (RFC 9449). A bearer token is then refused.
+    pub dpop_key: Option<serotype.jose.Jwk> = .None
+    pub security_profile: serotype.core.SecurityProfile = .Standard
+    /// What ID Tokens, logout tokens and JARM responses may be signed with, further limited by the
+    /// security profile. Name only what the client registered. `none` is never accepted.
+    pub allowed_id_token_algs: Vec<serotype.jose.JwsAlg> = [.RS256, .RS384, .RS512, .PS256, .PS384, .PS512, .ES256, .ES384, .EdDSA]
+    pub allowed_userinfo_algs: Vec<serotype.jose.JwsAlg> = [.RS256, .RS384, .RS512, .PS256, .PS384, .PS512, .ES256, .ES384, .EdDSA]
+    /// Set it when the client registered `id_token_encrypted_response_alg`: a plain ID Token is then
+    /// refused (OpenID Connect Core §3.1.3.7, step 1).
+    pub require_encrypted_id_token: bool = false
+    /// Back-Channel Logout §2.4 only recommends `typ: logout+jwt`. Clear this for a provider that leaves
+    /// it out; the `events` claim still tells its logout tokens from ID Tokens.
+    pub require_logout_token_typ: bool = true
+    pub clock_skew_secs: u64 = 60
+    /// Accepts `http` on loopback for every endpoint. For development only.
+    pub allow_insecure_loopback: bool = false
+    pub require_state: bool = true
+    pub require_nonce: bool = true
+    pub use_pkce: bool = true
+    pub use_par: bool = false
+    pub use_jar: bool = false
+    /// The algorithm of request objects; the best one for `client_signing_key` when none.
+    pub jar_alg: Option<serotype.jose.JwsAlg> = .None
+    pub default_scopes: Vec<str> = ["openid"]
+    /// Keys the hash tables that hold names the provider chooses. Draw it once per process with
+    /// `std.crypto.SipKey.random()`.
+    pub map_key: std.crypto.SipKey
+}
+
+pub fn Config.new(client_id: str, redirect_uri: str, map_key: std.crypto.SipKey) -> Config { Config { client_id: client_id.clone(), redirect_uri: redirect_uri.clone(), map_key } }
+
+/// Names what is set and never what it is.
+impl Show for Config {
+    fn show(x: Self, mut s: str) {
+        s.push("Config(${x.client_id}, ${x.auth_method.name()}, redirect_uri: ${x.redirect_uri}")
+        if x.client_secret.is_some() { s.push(", client_secret: <REDACTED>") }
+        if x.client_signing_key is .Some(k) { s.push(", client_signing_key: $k") }
+        if x.dpop_key is .Some(k) { s.push(", dpop_key: $k") }
+        s.push(")")
+    }
+}
+
+/// Whether the parts fit together and the security profile. Every request builder checks this first.
+pub fn Config.validate(c: Config) fails { RpError } {
+    if c.client_id.is_empty() { fail missing("client_id") }
+    if !c.security_profile.allows_client_auth(c.auth_method) { fail .NotAllowed("${c.auth_method.name()} under this security profile") }
+    if c.auth_method.uses_shared_secret() && c.client_secret.is_none() { fail missing("client_secret") }
+    if c.auth_method is .PrivateKeyJwt && c.client_signing_key.is_none() { fail missing("client_signing_key") }
+    if c.security_profile.requires_sender_constrained_tokens() && c.dpop_key.is_none() && !c.uses_mtls() { fail .NotAllowed("this security profile needs a DPoP key or mutual TLS") }
+}
+
+/// Whether the client authenticates with its certificate, and so uses the `mtls_endpoint_aliases`.
+pub fn Config.uses_mtls(c: Config) -> bool { c.auth_method is .TlsClientAuth | .SelfSignedTlsClientAuth }
+
+priv fn skew(c: Config) -> i64 { if c.clock_skew_secs > 3600 { 3600 } else { c.clock_skew_secs.to_i64() } }
+
+/// The algorithms of `wanted` that the security profile allows.
+priv fn profile_algs(c: Config, wanted: Vec<serotype.jose.JwsAlg>) -> Vec<serotype.jose.JwsAlg> {
+    let allowed = c.security_profile.allowed_jws_algs()
+    wanted.filter { a => allowed.contains(a) }
+}
+
+/// Strongest and fastest first; RSASSA-PKCS1-v1_5 only when nothing else fits.
+priv const SIGNING_PREFERENCE: [serotype.jose.JwsAlg; 12] = [
+    serotype.jose.JwsAlg.EdDSA, serotype.jose.JwsAlg.ES256, serotype.jose.JwsAlg.ES384, serotype.jose.JwsAlg.PS256, serotype.jose.JwsAlg.PS384, serotype.jose.JwsAlg.PS512,
+    serotype.jose.JwsAlg.RS256, serotype.jose.JwsAlg.RS384, serotype.jose.JwsAlg.RS512, serotype.jose.JwsAlg.HS256, serotype.jose.JwsAlg.HS384, serotype.jose.JwsAlg.HS512,
+]
+
+/// The algorithm to sign with: one the key can carry, the profile allows and the provider advertises.
+/// An empty list advertises nothing and rules nothing out.
+priv fn signing_alg(c: Config, key: serotype.jose.Jwk, advertised: Vec<str>) -> serotype.jose.JwsAlg fails { RpError } {
+    let allowed = c.security_profile.allowed_jws_algs()
+    for a in SIGNING_PREFERENCE {
+        if key.can_sign(a) && allowed.contains(a) && (advertised.is_empty() || advertised.contains(a.name())) { return a }
+    }
+    fail .NotAllowed("no signature algorithm fits the key, the security profile and the provider")
+}
+
+// Talking to the provider.
+
+/// The endpoint this client uses, by the name of its metadata member.
+priv fn endpoint(c: Config, meta: serotype.core.ProviderMetadata, name: str, regular: Option<str>) -> str fails { RpError } {
+    let url = if c.uses_mtls() { meta.mtls_endpoint(name, regular) } else { regular.clone() }
+    let .Some(found) = url else { fail .NotAllowed("the provider has no $name") }
+    found
+}
+
+/// A form POST that authenticates the client by its registered method. With mutual TLS the
+/// certificate goes on the connection, which the caller owns.
+priv fn authenticated_post(c: Config, meta: serotype.core.ProviderMetadata, url: str, form: serotype.core.Params, now: i64, mut rng: serotype.core.Entropy) -> serotype.core.HttpRequest fails { RpError } {
+    c.validate()?
+    let out = serotype.core.Params.new()
+    for p in form.items {
+        if p.name != "client_id" { out.items.push(p.clone()) }
+    }
+    let secret = c.client_secret ?? std.Redacted.new("")
+    match c.auth_method {
+        .None | .TlsClientAuth | .SelfSignedTlsClientAuth => out.add("client_id", c.client_id)
+        .ClientSecretBasic => {
+            // A pushed request needs its client_id in the form as well (RFC 9126 §2.1).
+            if form.has("client_id") { out.add("client_id", c.client_id) }
+            let req = serotype.core.HttpRequest.post_form(url, out)
+            req.add_header("Authorization", serotype.core.client_secret_basic(c.client_id, secret)) catch { e => fail core_error(e) }
+            return req
+        }
+        .ClientSecretPost => serotype.core.add_client_secret_post(mut out, c.client_id, secret)
+        .ClientSecretJwt | .PrivateKeyJwt => {
+            let key = if c.auth_method is .ClientSecretJwt { serotype.core.client_secret_key(secret) catch { e => fail core_error(e) } } else {
+                let .Some(k) = c.client_signing_key else { fail missing("client_signing_key") }
+                k.clone()
+            }
+            let alg = signing_alg(c, key, meta.token_endpoint_auth_signing_alg_values_supported)?
+            // The issuer as the only audience: an assertion sent to one endpoint is no use at another
+            // provider that shares its URL.
+            let claims = serotype.core.AssertionParams { client_id: c.client_id.clone(), audience: meta.issuer.clone(), jti: rng.token(), now_epoch: now }
+            let jwt = serotype.core.new_client_assertion(claims, alg, key) catch { e => fail core_error(e) }
+            serotype.core.add_client_assertion(mut out, c.client_id, jwt)
+        }
+    }
+    serotype.core.HttpRequest.post_form(url, out)
+}
+
+/// Adds a DPoP proof when the client has a key for one.
+priv fn add_dpop_proof(c: Config, meta: serotype.core.ProviderMetadata, mut req: serotype.core.HttpRequest, access_token: Option<std.Redacted<str>>, nonce: Option<str>, now: i64, mut rng: serotype.core.Entropy) fails { RpError } {
+    let .Some(key) = c.dpop_key else { return }
+    let token: Option<str> = match access_token {
+        .Some(t) => .Some(t.expose().to_owned())
+        .None => .None
+    }
+    let proof = serotype.core.DpopProof { method: req.method, url: req.url.clone(), now_epoch: now, jti: rng.token(), access_token: token, nonce: nonce.clone() }
+    let alg = signing_alg(c, key, meta.dpop_signing_alg_values_supported)?
+    try { req.add_header("DPoP", proof.sign(alg, key)?)? } catch { e => fail core_error(e) }
+}
+
+/// A GET or POST to a protected resource of the provider, with the token as `DPoP` or `Bearer`.
+priv fn resource_get(c: Config, meta: serotype.core.ProviderMetadata, url: str, access_token: std.Redacted<str>, nonce: Option<str>, now: i64, mut rng: serotype.core.Entropy) -> serotype.core.HttpRequest fails { RpError } {
+    let req = serotype.core.HttpRequest.get(url)
+    let scheme = if c.dpop_key.is_some() { "DPoP" } else { "Bearer" }
+    req.add_header("Authorization", "$scheme ${access_token.expose()}") catch { e => fail core_error(e) }
+    add_dpop_proof(c, meta, mut req, .Some(access_token.clone()), nonce, now, mut rng)?
+    req
+}
+
+// Encryption.
+
+/// The policy for anything encrypted to this client. The keys decide what can really be opened.
+priv fn decryption(c: Config) -> serotype.core.Decryption {
+    let algs: Vec<serotype.jose.JweAlg> = []
+    for a in serotype.jose.JWE_ALGS { algs.push(a) }
+    let encs: Vec<serotype.jose.JweEnc> = []
+    for e in serotype.jose.JWE_ENCS { encs.push(e) }
+    serotype.core.Decryption { keys: serotype.jose.Jwks.new(c.client_decryption_keys.clone()), policy: serotype.jose.JwePolicy { allowed_algs: algs, allowed_encs: encs } }
+}
+
+priv fn is_encrypted(token: str) -> bool { token.split(".").len() == 5 }
+
+/// Opens a JWE sent to this client, with a key derived from the client secret when `alg` is symmetric
+/// and no configured key fits.
+priv fn decrypt(c: Config, token: str) -> serotype.jose.DecryptedJwe fails { RpError } {
+    let d = decryption(c)
+    try {
+        let header = serotype.jose.jwe_unverified_header(token, serotype.jose.DEFAULT_MAX_TOKEN)?
+        if header.alg.is_symmetric() && c.client_secret is .Some(secret) {
+            if (try { serotype.core.client_secret_encryption_key(secret, header.alg, header.enc)? }) is .Ok(key) { d.keys.keys.push(key.clone()) }
+        }
+        serotype.jose.jwe_decrypt_compact(token, d.keys, d.policy)?
+    } catch { e => fail .Core(.Jose(e)) }
+}
+
+/// The signed JWT inside `token`, which may be encrypted or not.
+priv fn signed_part(c: Config, token: str) -> str fails { RpError } {
+    if !is_encrypted(token) { return token.clone() }
+    let opened = decrypt(c, token)?
+    if !(opened.header.cty is .Some(cty) && serotype.jose.media_type_eq(cty, "JWT")) { fail .Core(.Jose(.NotNested)) }
+    opened.plaintext.to_str() catch { std.Malformed { .. } => fail .Core(.Malformed("nested token")) }
+}
+
+/// The keys that may have signed a token: the provider's, or the client secret for an HMAC. The
+/// token's algorithm only chooses between them; the policy still has to allow it.
+priv fn verification_keys(c: Config, jwks: serotype.jose.Jwks, signed: str) -> serotype.jose.Jwks fails { RpError } {
+    let header = serotype.jose.jws_unverified_header(signed, serotype.jose.DEFAULT_MAX_TOKEN) catch { e => fail .Core(.Jose(e)) }
+    if !header.alg.is_symmetric() { return jwks.clone() }
+    let .Some(secret) = c.client_secret else { fail missing("client_secret") }
+    serotype.jose.Jwks.of(serotype.core.client_secret_key(secret) catch { e => fail core_error(e) })
+}

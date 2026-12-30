@@ -1,0 +1,292 @@
+/// What must not work.
+namespace serotype.op
+
+/// A well-formed authorization request by hand, to be spoiled by the tests.
+priv fn plain_request() -> serotype.core.Params {
+    let p = serotype.core.Params.new()
+    p.add("client_id", "c1")
+    p.add("response_type", "code")
+    p.add("redirect_uri", REDIRECT)
+    p.add("scope", "openid")
+    p.add("state", "s-1")
+    p.add("nonce", "n-1")
+    p.add("code_challenge", "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
+    p.add("code_challenge_method", "S256")
+    p
+}
+
+/// `p` with one parameter replaced, added, or for an empty value left out.
+priv fn changed(p: serotype.core.Params, name: str, value: str) -> serotype.core.Params {
+    let out = serotype.core.Params.new()
+    for x in p.items {
+        if x.name != name { out.items.push(x.clone()) }
+    }
+    if value != "" { out.add(name, value) }
+    out
+}
+
+priv fn asked(server: Server, params: serotype.core.Params, n: u64) -> Outcome needs { Ports } {
+    server.handle(serotype.core.HttpRequest.get(serotype.core.append_query("$ISSUER/authorize", params)), .Some("session-alice"), NOW, seed(n))
+}
+
+test "open redirects: nothing is sent to an address that is not registered exactly" {
+    provide { Ports.Memory(new_state()) } {
+        let p = pair(op_config(), client_metadata())?
+        for uri in ["https://evil.example/cb", "https://rp.example/cb/", "https://rp.example/cb?x=1", "https://rp.example/CB", "https://rp.example/cb/../evil", "https://rp.example:443/cb", "http://rp.example/cb", "https://rp.example/cb#f", "https://rp.example@evil.example/cb"] {
+            let r = answered(asked(p.server, changed(plain_request(), "redirect_uri", uri), 1))
+            assert r.status == 400 && r.header("Location")?.is_none() && error_of(r) == "invalid_request"
+        }
+        for bad in [changed(plain_request(), "redirect_uri", ""), changed(plain_request(), "client_id", ""), changed(plain_request(), "client_id", "nobody")] {
+            let r = answered(asked(p.server, bad, 1))
+            assert r.status == 400 && r.header("Location")?.is_none()
+        }
+        // A repeated parameter could be read two ways.
+        let twice = serotype.core.HttpRequest.get("${serotype.core.append_query("$ISSUER/authorize", plain_request())}&redirect_uri=https%3A%2F%2Fevil.example%2F")
+        assert answered(p.server.handle(twice, .Some("session-alice"), NOW, seed(1))).status == 400
+        assert asked(p.server, plain_request(), 1) is .NeedsConsent(_)
+    }
+}
+
+test "bad requests from a good client come back to it with state and iss" {
+    provide { Ports.Memory(new_state()) } {
+        let metadata = client_metadata()
+        metadata.scope = .Some("openid email")
+        let p = pair(op_config(), metadata)?
+        for (name, value, error) in [
+            ("scope", "email", "invalid_scope"), ("scope", "openid phone", "invalid_scope"), ("scope", "", "invalid_scope"), ("response_type", "", "invalid_request"),
+            ("response_type", "bogus", "unsupported_response_type"), ("response_mode", "bogus", "invalid_request"), ("prompt", "none login", "invalid_request"), ("prompt", "bogus", "invalid_request"),
+            ("max_age", "-1", "invalid_request"), ("max_age", "1h", "invalid_request"), ("claims", "{", "invalid_request"), ("display", "bogus", "invalid_request"), ("code_challenge", "short", "invalid_request"),
+            ("code_challenge_method", "plain", "invalid_request"), ("code_challenge_method", "", "invalid_request"), ("code_challenge", "", "invalid_request"), ("registration", "{}", "registration_not_supported"),
+            ("dpop_jkt", "x", "invalid_request"), ("id_token_hint", "x.y.z", "invalid_request"),
+        ] {
+            let r = answered(asked(p.server, changed(plain_request(), name, value), 1))
+            assert r.status == 303 && location(r)?.starts_with("$REDIRECT?error=$error&") && location(r)?.contains("state=s-1") && location(r)?.contains("iss=https%3A%2F%2Fop.example")
+        }
+        for (name, value) in [("request_uri", "https://rp.example/request.jwt"), ("request", "x.y.z")] { assert answered(asked(p.server, changed(plain_request(), name, value), 1)).status == 400 }
+        // What would have come back in the fragment fails there too.
+        assert location(answered(asked(p.server, changed(plain_request(), "response_type", "token"), 1)))?.starts_with("$REDIRECT#error=unsupported_response_type")
+        // Tokens in the browser need a nonce, and never a query.
+        let implicit = changed(changed(plain_request(), "response_type", "id_token"), "nonce", "")
+        assert location(answered(asked(p.server, implicit, 1)))?.starts_with("$REDIRECT#error=invalid_request")
+        let leaky = changed(changed(plain_request(), "response_type", "code id_token"), "response_mode", "query")
+        assert location(answered(asked(p.server, leaky, 1)))?.starts_with("$REDIRECT#error=invalid_request")
+    }
+}
+
+test "a client gets only the flows it registered, a public one only with PKCE" {
+    provide { Ports.Memory(new_state()) } {
+        let metadata = client_metadata()
+        metadata.response_types = ["code"]
+        metadata.grant_types = ["authorization_code"]
+        metadata.backchannel_token_delivery_mode = .None
+        metadata.token_endpoint_auth_method = .Some("none")
+        let p = pair(op_config(), metadata)?
+        assert redirected_error(asked(p.server, changed(plain_request(), "response_type", "code id_token"), 1))? == "unauthorized_client"
+        let bare = changed(changed(plain_request(), "code_challenge", ""), "code_challenge_method", "")
+        assert redirected_error(asked(p.server, bare, 1))? == "invalid_request"
+        p.client.use_pkce = true
+        let req = serotype.rp.build_refresh_token_request(p.client, p.meta, std.Redacted.new("x"), [], .None, NOW, seed(2))?
+        assert error_of(sent(p.server, req, 3)) == "unauthorized_client"
+        let odd = changed(changed(serotype.core.Params.new(), "client_id", "c1"), "grant_type", "password")
+        assert error_of(sent(p.server, serotype.core.HttpRequest.post_form("$ISSUER/token", odd), 4)) == "unsupported_grant_type"
+    }
+}
+
+test "prompt=none never shows a page" {
+    provide { Ports.Memory(new_state()) } {
+        let p = pair(op_config(), client_metadata())?
+        let silent = changed(plain_request(), "prompt", "none")
+        assert redirected_error(p.server.handle(serotype.core.HttpRequest.get(serotype.core.append_query("$ISSUER/authorize", silent)), .None, NOW, seed(1)))? == "login_required"
+        assert redirected_error(asked(p.server, silent, 2))? == "consent_required"
+        SessionStore.save_consent(Consent { sub: "alice-1", client_id: "c1", scopes: ["openid"], granted_at: NOW - 10 })?
+        assert redirected_error(asked(p.server, silent, 3))? == "no error"
+        assert redirected_error(asked(p.server, changed(silent, "scope", "openid email"), 4))? == "consent_required"
+        assert redirected_error(asked(p.server, changed(silent, "claims", "{\"userinfo\":{\"email\":null}}"), 5))? == "consent_required"
+        assert redirected_error(asked(p.server, changed(silent, "max_age", "50"), 6))? == "login_required"
+        assert redirected_error(asked(p.server, changed(silent, "max_age", "100"), 7))? == "no error"
+        assert redirected_error(asked(p.server, changed(silent, "claims", "{\"id_token\":{\"sub\":{\"value\":\"bob-1\"}}}"), 8))? == "login_required"
+        assert redirected_error(asked(p.server, changed(silent, "claims", "{\"id_token\":{\"acr\":{\"essential\":true,\"values\":[\"gold\"]}}}"), 9))? == "unmet_authentication_requirements"
+        // An expired session is none at all.
+        let old = p.server.handle(serotype.core.HttpRequest.get(serotype.core.append_query("$ISSUER/authorize", silent)), .Some("session-alice"), NOW + 90_000, seed(10))
+        assert redirected_error(old)? == "login_required"
+    }
+}
+
+test "prompt=login and max_age ask for a fresh login, and only that will do" {
+    provide { Ports.Memory(new_state()) } {
+        let p = pair(op_config(), client_metadata())?
+        SessionStore.save_consent(Consent { sub: "alice-1", client_id: "c1", scopes: ["openid"], granted_at: NOW - 10 })?
+        for (name, value) in [("prompt", "login"), ("prompt", "select_account"), ("max_age", "50"), ("max_age", "0")] {
+            SessionStore.save_session(alice_session(NOW - 100))?
+            let .NeedsLogin(pending) = asked(p.server, changed(plain_request(), name, value), 1) else { fail serotype.rp.RpError.AuthenticationTooOld }
+            // Coming back without having signed in changes nothing.
+            assert complete_authorization(p.server, pending, .Some("session-alice"), NOW + 5, seed(2)) is .NeedsLogin(_)
+            assert complete_authorization(p.server, pending, .None, NOW + 5, seed(2)) is .NeedsLogin(_)
+            SessionStore.save_session(alice_session(NOW + 5))?
+            assert redirected_error(complete_authorization(p.server, pending, .Some("session-alice"), NOW + 6, seed(3)))? == "no error"
+        }
+        let .NeedsConsent(again) = asked(p.server, changed(plain_request(), "prompt", "consent"), 4) else { fail serotype.rp.RpError.AuthenticationTooOld }
+        assert complete_authorization(p.server, again, .Some("session-alice"), NOW, seed(5)) is .NeedsConsent(_)
+        assert redirected_error(grant_consent(p.server, again, [], .Some("session-alice"), NOW, seed(6)))? == "no error"
+    }
+}
+
+test "another user cannot complete a request made for one" {
+    provide { Ports.Memory(new_state()) } {
+        let p = pair(op_config(), client_metadata())?
+        let done = login(p, serotype.rp.AuthStartOptions {}, 100)?
+        let hint: Option<str> = if done.tokens.id_token is .Some(t) { .Some(t.token.clone()) } else { .None }
+        SessionStore.save_session(Session { session_id: "session-bob", sub: "bob-1", auth_time: NOW + 1, expires_at: NOW + 1000 })?
+        let params = changed(plain_request(), "id_token_hint", hint ?? "")
+        assert redirected_error(asked(p.server, params, 1))? == "no error"
+        let out = p.server.handle(serotype.core.HttpRequest.get(serotype.core.append_query("$ISSUER/authorize", params)), .Some("session-bob"), NOW, seed(2))
+        let .NeedsLogin(pending) = out else { fail serotype.rp.RpError.SubjectMismatch }
+        assert redirected_error(complete_authorization(p.server, pending, .Some("session-bob"), NOW + 2, seed(3)))? == "login_required"
+    }
+}
+
+test "withheld scopes are not granted, and consent is remembered" {
+    provide { Ports.Memory(new_state()) } {
+        let p = pair(op_config(), client_metadata())?
+        let (plan, tx) = serotype.rp.build_authorization_request(p.client, p.meta, serotype.rp.AuthStartOptions { scopes: ["openid", "email", "phone"] }, NOW, seed(1))?
+        let .NeedsConsent(pending) = browse(p, plan, 2)? else { fail serotype.rp.RpError.Replayed }
+        let back = delivered(answered(grant_consent(p.server, pending, ["phone", "openid"], .Some("session-alice"), NOW, seed(3))))?
+        let front = serotype.rp.verify_authorization_callback(p.client, p.meta, p.jwks, tx, back, NOW)?
+        let tokens = exchanged(p, tx, front, 10)?
+        assert tokens.scope == .Some("openid email") && user_claims(p, tokens, 20)?.phone_number.is_none()
+        let (again, _) = serotype.rp.build_authorization_request(p.client, p.meta, serotype.rp.AuthStartOptions { scopes: ["openid", "email"] }, NOW, seed(4))?
+        assert browse(p, again, 5)? is .Respond(_)
+        SessionStore.revoke_consent("alice-1", "c1")?
+        let (last, _) = serotype.rp.build_authorization_request(p.client, p.meta, serotype.rp.AuthStartOptions {}, NOW, seed(6))?
+        assert browse(p, last, 7)? is .NeedsConsent(_)
+    }
+}
+
+test "a code: one use, one client, one redirect URI, one verifier, one minute" {
+    provide { Ports.Memory(new_state()) } {
+        let p = pair(op_config(), client_metadata())?
+        let other = pair_named(op_config(), client_metadata(), "c2")?
+        let (plan, tx) = serotype.rp.build_authorization_request(p.client, p.meta, serotype.rp.AuthStartOptions {}, NOW, seed(1))?
+        let code = serotype.rp.verify_authorization_callback(p.client, p.meta, p.jwks, tx, authorized(p, plan, 10)?, NOW)?.code ?? ""
+        assert error_of(sent(p.server, serotype.rp.build_token_exchange_request(other.client, p.meta, tx, code, .None, NOW, seed(20))?, 21)) == "invalid_grant"
+        for spoil in [0u64, 1, 2] {
+            let bad = tx.clone()
+            if spoil == 0 { bad.redirect_uri = "https://rp.example/other" } else if spoil == 1 { bad.pkce_verifier = .None } else { bad.pkce_verifier = .Some(std.Redacted.new(serotype.core.new_verifier(seed(5))?)) }
+            assert error_of(sent(p.server, serotype.rp.build_token_exchange_request(p.client, p.meta, bad, code, .None, NOW, seed(22))?, 23)) == "invalid_grant"
+        }
+        let good = serotype.rp.build_token_exchange_request(p.client, p.meta, tx, code, .None, NOW, seed(24))?
+        assert error_of(answered(p.server.handle(good, .None, NOW + 60, seed(25)))) == "invalid_grant"
+        let first = sent(p.server, good, 26)
+        assert first.is_no_store() && first.header("Pragma")? == .Some("no-cache")
+        let tokens = serotype.rp.verify_token_response(p.client, p.meta, p.jwks, tx, first, .None, NOW)?
+        assert user_claims(p, tokens, 30)?.sub == "alice-1"
+
+        // The second use: whoever holds the first tokens loses them.
+        assert error_of(sent(p.server, good, 27)) == "invalid_grant"
+        let dead = serotype.rp.build_userinfo_request(p.client, p.meta, tokens.access_token, .None, NOW, seed(28))?
+        assert error_of(sent(p.server, dead, 29)) == "invalid_token"
+        let refresh = serotype.rp.build_refresh_token_request(p.client, p.meta, tokens.refresh_token ?? std.Redacted.new(""), [], .None, NOW, seed(31))?
+        assert error_of(sent(p.server, refresh, 32)) == "invalid_grant"
+    }
+}
+
+test "PKCE downgrade: a verifier without a challenge means the request was changed" {
+    provide { Ports.Memory(new_state()) } {
+        let p = pair(op_config(), client_metadata())?
+        let (plan, tx) = serotype.rp.build_authorization_request(p.client, p.meta, serotype.rp.AuthStartOptions {}, NOW, seed(1))?
+        let .Redirect(url) = plan else { fail serotype.rp.RpError.Replayed }
+        let stripped = changed(changed(serotype.core.HttpRequest.get(url).query()?, "code_challenge", ""), "code_challenge_method", "")
+        let front = serotype.rp.verify_authorization_callback(p.client, p.meta, p.jwks, tx, authorized(p, .Redirect(serotype.core.append_query("$ISSUER/authorize", stripped)), 2)?, NOW)?
+        assert error_of(sent(p.server, serotype.rp.build_token_exchange_request(p.client, p.meta, tx, front.code ?? "", .None, NOW, seed(3))?, 4)) == "invalid_grant"
+    }
+}
+
+test "the client refuses a response that is not the answer to its request" {
+    provide { Ports.Memory(new_state()) } {
+        let p = pair(op_config(), client_metadata())?
+        let options = serotype.rp.AuthStartOptions { response_type: .CodeIdToken, max_age: .Some(200) }
+        let (plan, tx) = serotype.rp.build_authorization_request(p.client, p.meta, options, NOW, seed(1))?
+        let (_, other) = serotype.rp.build_authorization_request(p.client, p.meta, options, NOW, seed(2))?
+        let .Received(params) = authorized(p, plan, 10)? else { fail serotype.rp.RpError.Replayed }
+        assert (try { serotype.rp.verify_authorization_callback(p.client, p.meta, p.jwks, other, .Received(params.clone()), NOW)? }) is .Err(.StateMismatch)
+        assert (try { serotype.rp.verify_authorization_callback(p.client, p.meta, p.jwks, tx, .Received(changed(params, "state", "")), NOW)? }) is .Err(.StateMismatch)
+        let swapped = tx.clone()
+        swapped.nonce = other.nonce.clone()
+        assert (try { serotype.rp.verify_authorization_callback(p.client, p.meta, p.jwks, swapped, .Received(params.clone()), NOW)? }) is .Err(.NonceMismatch)
+        // Mix-up: another issuer's response, or one that does not say whose it is.
+        for iss in ["https://evil.example", ""] { assert (try { serotype.rp.verify_authorization_callback(p.client, p.meta, p.jwks, tx, .Received(changed(params, "iss", iss)), NOW)? }) is .Err(.Core(_)) }
+        // The code of another login in this response.
+        assert (try { serotype.rp.verify_authorization_callback(p.client, p.meta, p.jwks, tx, .Received(changed(params, "code", "another")), NOW)? }) is .Err(.Core(.HashMismatch))
+        let strict = tx.clone()
+        strict.max_age = .Some(20)
+        assert (try { serotype.rp.verify_authorization_callback(p.client, p.meta, p.jwks, strict, .Received(params.clone()), NOW)? }) is .Err(.AuthenticationTooOld)
+        let front = serotype.rp.verify_authorization_callback(p.client, p.meta, p.jwks, tx, .Received(params), NOW)?
+        let answer = sent(p.server, serotype.rp.build_token_exchange_request(p.client, p.meta, tx, front.code ?? "", .None, NOW, seed(20))?, 21)
+        assert (try { serotype.rp.verify_token_response(p.client, p.meta, p.jwks, tx, answer, .Some("bob-1"), NOW)? }) is .Err(.SubjectMismatch)
+        assert (try { serotype.rp.verify_token_response(p.client, p.meta, p.jwks, other, answer, .None, NOW)? }) is .Err(.NonceMismatch)
+        let tokens = serotype.rp.verify_token_response(p.client, p.meta, p.jwks, tx, answer, .Some("alice-1"), NOW)?
+        let info = sent(p.server, serotype.rp.build_userinfo_request(p.client, p.meta, tokens.access_token, .None, NOW, seed(22))?, 23)
+        assert (try { serotype.rp.verify_userinfo_response(p.client, p.meta, p.jwks, "bob-1", info, NOW)? }) is .Err(.SubjectMismatch)
+    }
+}
+
+test "UserInfo: how a token may be presented" {
+    provide { Ports.Memory(new_state()) } {
+        let p = pair(op_config(), client_metadata())?
+        let done = login(p, serotype.rp.AuthStartOptions {}, 100)?
+        let token = done.tokens.access_token.expose().to_owned()
+        let form = serotype.core.Params.new()
+        form.add("access_token", token)
+        let posted = serotype.core.HttpRequest.post_form("$ISSUER/userinfo", form)
+        assert sent(p.server, posted, 1).status == 200
+        posted.add_header("Authorization", "Bearer $token")?
+        assert error_of(sent(p.server, posted, 2)) == "invalid_request"
+        let in_url = sent(p.server, serotype.core.HttpRequest.get("$ISSUER/userinfo?access_token=$token"), 3)
+        assert in_url.status == 401 && in_url.headers.len() >= 2
+        let late = serotype.rp.build_userinfo_request(p.client, p.meta, done.tokens.access_token, .None, NOW, seed(4))?
+        assert answered(p.server.handle(late, .None, NOW + 3600, seed(5))).status == 401
+        // A token for the client itself says nothing about a user.
+        let own = serotype.rp.accept_client_credentials_response(p.client, sent(p.server, serotype.rp.build_client_credentials_request(p.client, p.meta, ["profile"], .None, NOW, seed(6))?, 7))?
+        let refused = sent(p.server, serotype.rp.build_userinfo_request(p.client, p.meta, own.access_token, .None, NOW, seed(8))?, 9)
+        assert refused.status == 403 && error_of(refused) == "insufficient_scope"
+        assert error_of(sent(p.server, serotype.rp.build_client_credentials_request(p.client, p.meta, ["openid"], .None, NOW, seed(10))?, 11)) == "invalid_scope"
+    }
+}
+
+test "pairwise subjects: stable for one sector, different between sectors" {
+    provide { Ports.Memory(new_state()) } {
+        let subs: Vec<str> = []
+        let n: u64 = 0
+        for (id, uri) in [("c1", "https://one.example/cb"), ("c2", "https://one.example/other"), ("c3", "https://two.example/cb")] {
+            n += 100
+            let metadata = client_metadata()
+            metadata.redirect_uris = [uri.clone()]
+            metadata.subject_type = .Some("pairwise")
+            let p = pair_named(op_config(), metadata, id)?
+            let done = login(p, serotype.rp.AuthStartOptions {}, n)?
+            let sub = user_claims(p, done.tokens, n + 50)?.sub.clone()
+            let about = serotype.rp.accept_introspection_response(sent(p.server, serotype.rp.build_introspection_request(p.client, p.meta, serotype.core.TokenReference { token: done.tokens.access_token.clone() }, NOW, seed(n + 60))?, n + 61))?
+            assert about.sub == .Some(sub.clone()) && UserStore.find_subject(sub)? == .Some("alice-1")
+            subs.push(sub)
+        }
+        assert subs[0] == subs[1] && subs[0] != subs[2] && subs[0] != "alice-1"
+    }
+}
+
+priv layer Broken: ClientStore {
+    fn find_client(client_id: str) -> Option<RegisteredClient> fails { StoreError } { fail StoreError { why: "disk full" } }
+    fn save_client(client: RegisteredClient) fails { StoreError } { fail StoreError { why: "disk full" } }
+    fn remove_client(client_id: str) fails { StoreError } { fail StoreError { why: "disk full" } }
+}
+
+test "a store that fails is a 503 for the client and a reason for the log" {
+    provide { Ports.Memory(new_state()) } {
+        let p = pair(op_config(), client_metadata())?
+        provide { Broken } {
+            let .Failed { response, why } = asked(p.server, plain_request(), 1) else { fail serotype.rp.RpError.Replayed }
+            assert response.status == 503 && error_of(response) == "temporarily_unavailable" && !body_text(response).contains("disk") && why.contains("disk full")
+        }
+        // So is a call without enough entropy, before anything is issued.
+        assert p.server.handle(serotype.core.HttpRequest.get("$ISSUER/jwks"), .None, NOW, [1u8, 2]) is .Failed { .. }
+    }
+}

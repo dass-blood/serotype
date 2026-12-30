@@ -1,0 +1,12 @@
+// `.Fs` is inherited from `tls` through `serotype.jose`, and `.Random` from `serotype.jose` itself; see
+// that package. This package does no I/O: it turns values into HTTP requests and HTTP responses into
+// values, and never sends one itself.
+Package {
+    name: "serotype.rp"
+    version: "0.1.0"
+    caps: [.Fs, .Random]
+    deps: [
+        Dep { name: "serotype.jose", caps: [.Fs, .Random] }
+        Dep { name: "serotype.core", caps: [.Fs, .Random] }
+    ]
+}

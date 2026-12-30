@@ -1,0 +1,139 @@
+/// The authorization request and its response.
+namespace serotype.rp
+
+priv fn planned(c: Config, m: serotype.core.ProviderMetadata, options: AuthStartOptions) -> Result<(AuthRequestPlan, AuthTransaction), RpError> { try { build_authorization_request(c, m, options, NOW, seed(50))? } }
+
+/// The query of a plan that redirects.
+priv fn query_of(plan: AuthRequestPlan) -> serotype.core.Params fails { serotype.core.OAuthError, RpError } {
+    let .Redirect(url) = plan else { fail RpError.NotAllowed("a push") }
+    serotype.core.HttpRequest.get(url).query()?
+}
+
+priv fn received(pairs: Vec<(str, str)>) -> AuthCallback {
+    let p = serotype.core.Params.new()
+    for (name, value) in pairs { p.add(name, value) }
+    .Received(p)
+}
+
+priv fn called(tx: AuthTransaction, callback: AuthCallback) -> Result<CallbackResult, RpError> fails { serotype.jose.JoseError } {
+    let keys = op_jwks()?
+    try { verify_authorization_callback(client(), provider(), keys, tx, callback, NOW)? }
+}
+
+test "a request carries what was asked for, and fresh secrets" {
+    let options = AuthStartOptions { scopes: ["email"], prompt: [.Login, .Consent], display: .Some(.Popup), max_age: .Some(300), acr_values: ["gold", "silver"], login_hint: .Some("alice"), ui_locales: ["fr", "en"] }
+    options.extra_params.add("resource", "https://api.example/")
+    let (plan, tx) = build_authorization_request(client(), provider(), options, NOW, seed(1))?
+    let q = query_of(plan)?
+    for (name, value) in [("client_id", "c1"), ("response_type", "code"), ("redirect_uri", REDIRECT.clone()), ("scope", "email openid"), ("prompt", "login consent"), ("display", "popup"), ("max_age", "300"), ("acr_values", "gold silver"), ("login_hint", "alice"), ("ui_locales", "fr en"), ("resource", "https://api.example/"), ("code_challenge_method", "S256")] { assert q.get(name) == .Some(value.clone()) }
+    assert q.get("state") == tx.state && q.get("nonce") == tx.nonce && tx.state.is_some() && tx.state != tx.nonce && !q.has("response_mode")
+    assert tx.pkce_verifier is .Some(v) && q.get("code_challenge") == .Some(serotype.core.compute_challenge(v.expose().to_owned(), .S256)?)
+    let (_, next) = build_authorization_request(client(), provider(), options, NOW, seed(2))?
+    assert next.state != tx.state && next.nonce != tx.nonce
+}
+
+test "requests that must not be made" {
+    let c = client()
+    let m = provider()
+    assert (try { build_authorization_request(c, m, AuthStartOptions {}, NOW, [1u8, 2, 3])? }) is .Err(_)
+    let clash = AuthStartOptions {}
+    clash.extra_params.add("state", "mine")
+    assert planned(c, m, clash) is .Err(.Core(.Invalid(_)))
+    assert planned(c, m, AuthStartOptions { response_type: .IdToken, response_mode: .Some(.Query) }) is .Err(_)
+    assert planned(c, m, AuthStartOptions { use_jar: .Some(true) }) is .Err(.Core(.Missing(_)))
+    c.require_state = false
+    assert planned(c, m, AuthStartOptions {}) is .Ok(_) && planned(c, m, AuthStartOptions { use_pkce: .Some(false) }) is .Err(.NotAllowed(_)) && planned(c, m, AuthStartOptions { response_type: .IdToken }) is .Err(.NotAllowed(_))
+    m.response_types_supported = ["code"]
+    assert planned(client(), m, AuthStartOptions { response_type: .CodeIdToken }) is .Err(.NotAllowed(_))
+    m.pushed_authorization_request_endpoint = .None
+    assert planned(client(), m, AuthStartOptions { use_par: .Some(true) }) is .Err(.NotAllowed(_))
+    m.authorization_endpoint = .None
+    assert planned(client(), m, AuthStartOptions {}) is .Err(.NotAllowed(_))
+}
+
+test "the profile and the provider can only make a request safer" {
+    let m = provider()
+    m.require_pushed_authorization_requests = .Some(true)
+    assert planned(client(), m, AuthStartOptions { use_par: .Some(false) }) is .Ok(got) && got.0 is .Push(_)
+    let strict = client()
+    strict.security_profile = .Strict
+    strict.use_pkce = false
+    assert planned(strict, provider(), AuthStartOptions { use_pkce: .Some(false) }) is .Ok(got) && got.1.pkce_verifier.is_some()
+    assert planned(strict, provider(), AuthStartOptions { response_type: .IdToken }) is .Err(.NotAllowed(_))
+    let fapi = client()
+    fapi.security_profile = .Fapi2
+    assert planned(fapi, provider(), AuthStartOptions {}) is .Err(.NotAllowed(_))
+    fapi.auth_method = .PrivateKeyJwt
+    fapi.client_signing_key = .Some(ec_key(3)?)
+    assert planned(fapi, provider(), AuthStartOptions {}) is .Err(.NotAllowed(_))
+    fapi.dpop_key = .Some(ec_key(4)?)
+    assert planned(fapi, provider(), AuthStartOptions {}) is .Ok(got) && got.0 is .Push(_)
+}
+
+test "PAR: the answer becomes a short URL" {
+    let good = json(201, "{\"request_uri\":\"urn:x:1\",\"expires_in\":60}")
+    assert finish_par_response(client(), provider(), good)? == "$ISSUER/authorize?client_id=c1&request_uri=urn%3Ax%3A1"
+    assert (try { finish_par_response(client(), provider(), json(400, "{\"error\":\"invalid_request\"}"))? }) is .Err(.Provider(e)) && e.code is .InvalidRequest
+    assert (try { finish_par_response(client(), provider(), json(201, "{}"))? }) is .Err(_)
+}
+
+test "a code response, and all the ways it can be wrong" {
+    let tx = started_tx(AuthStartOptions {})?
+    let state = tx.state.clone() ?? ""
+    let iss = ISSUER.clone()
+    let good: Vec<(str, str)> = [("code", "c-1"), ("state", state.clone()), ("iss", iss.clone())]
+    assert called(tx, received(good))? is .Ok(r) && r.code == .Some("c-1") && r.id_token.is_none()
+    assert called(tx, received([("code", "c-1"), ("iss", iss.clone())]))? is .Err(.StateMismatch) && called(tx, received([("code", "c-1"), ("state", "x"), ("iss", iss.clone())]))? is .Err(.StateMismatch)
+    assert called(tx, received([("code", "c-1"), ("state", state.clone())]))? is .Err(.Core(_)) && called(tx, received([("code", "c-1"), ("state", state.clone()), ("iss", "https://evil.example")]))? is .Err(.Core(.IssuerMismatch))
+    assert called(tx, received([("state", state.clone()), ("iss", iss.clone())]))? is .Err(.Core(.Missing(_)))
+    let denied: Vec<(str, str)> = [("error", "access_denied"), ("error_description", "no"), ("state", state.clone()), ("iss", iss.clone())]
+    assert called(tx, received(denied))? is .Err(.Provider(e)) && e.code is .AccessDenied
+    // An error for someone else's request is not believed.
+    assert called(tx, received([("error", "access_denied"), ("state", "x"), ("iss", iss.clone())]))? is .Err(.StateMismatch)
+    let url = "$REDIRECT?code=c-1&state=$state&iss=https%3A%2F%2Fop.example"
+    assert called(tx, .Request(serotype.core.HttpRequest.get(url)))? is .Ok(_) && called(tx, .Request(serotype.core.HttpRequest.get("$url&code=c-2")))? is .Err(_)
+    // Only where the requested mode puts it.
+    let form = serotype.core.HttpRequest.post_form(REDIRECT, serotype.core.HttpRequest.get(url).query()?)
+    assert called(tx, .Request(form))? is .Err(.Core(.Invalid(_)))
+    let elsewhere = tx.clone()
+    elsewhere.issuer = "https://other.example"
+    assert called(elsewhere, received(good))? is .Err(.Core(.IssuerMismatch))
+}
+
+test "a provider that never sends iss is taken at its word" {
+    let m = provider()
+    m.authorization_response_iss_parameter_supported = .None
+    let (_, tx) = build_authorization_request(client(), m, AuthStartOptions {}, NOW, seed(1))?
+    let state = tx.state.clone() ?? ""
+    let keys = op_jwks()?
+    assert (try { verify_authorization_callback(client(), m, keys, tx, received([("code", "c"), ("state", state.clone())]), NOW)? }) is .Ok(_)
+    assert (try { verify_authorization_callback(client(), m, keys, tx, received([("code", "c"), ("state", state.clone()), ("iss", "https://evil.example")]), NOW)? }) is .Err(.Core(.IssuerMismatch))
+}
+
+test "a hybrid response with everything in it" {
+    let tx = started_tx(AuthStartOptions { response_type: .CodeIdTokenToken })?
+    let state = tx.state.clone() ?? ""
+    let nonce = ("nonce", quoted(tx.nonce.clone() ?? ""))
+    let good = id_token([nonce.clone(), ("at_hash", hash_of(ACCESS)?), ("c_hash", hash_of("c-1")?), ("s_hash", hash_of(state)?)])?
+    let no_at_hash = id_token([nonce.clone(), ("c_hash", hash_of("c-1")?)])?
+    let sent: Vec<(str, str)> = [("code", "c-1"), ("access_token", ACCESS.clone()), ("token_type", "bearer"), ("expires_in", "60"), ("id_token", good.clone()), ("state", state), ("iss", ISSUER.clone())]
+    assert called(tx, received(sent))? is .Ok(r) && r.expires_in == .Some(60) && r.id_token is .Some(t) && t.sub == "alice" && r.access_token is .Some(a) && a.expose() == ACCESS
+    for (name, value) in [("access_token", "swapped"), ("access_token", ""), ("code", "swapped"), ("code", ""), ("token_type", "mac"), ("token_type", ""), ("expires_in", "soon"), ("id_token", ""), ("id_token", no_at_hash)] {
+        let spoiled: Vec<(str, str)> = []
+        for x in sent {
+            if x.0 != name { spoiled.push(x.clone()) } else if value != "" { spoiled.push((name.clone(), value.clone())) }
+        }
+        assert called(tx, received(spoiled))? is .Err(_)
+    }
+}
+
+test "JARM: only a signed response counts" {
+    let tx = started_tx(AuthStartOptions { response_mode: .Some(.QueryJwt) })?
+    let state = tx.state.clone() ?? ""
+    let claims = "{\"iss\":\"$ISSUER\",\"aud\":\"c1\",\"exp\":${NOW + 60},\"code\":\"c-1\",\"state\":\"$state\"}"
+    assert called(tx, received([("response", signed(claims)?)]))? is .Ok(r) && r.code == .Some("c-1")
+    for bad in [claims.replace("\"aud\":\"c1\"", "\"aud\":\"c2\""), claims.replace(ISSUER, "https://evil.example"), claims.replace("${NOW + 60}", "${NOW - 100}"), claims.replace(state, "x")] { assert called(tx, received([("response", signed(bad)?)]))? is .Err(_) }
+    assert called(tx, received([("response", serotype.jose.jwt_sign(serotype.jose.JwsHeader { alg: .ES256 }, claims, ec_key(9)?)?)]))? is .Err(_)
+    // The parameters in the open are ignored.
+    assert called(tx, received([("code", "c-1"), ("state", state), ("iss", ISSUER.clone())]))? is .Err(.Core(.Missing(_)))
+}

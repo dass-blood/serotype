@@ -1,0 +1,341 @@
+/// `serotype.op` against the plans for the extensions: PAR, JAR, JARM, DPoP, mutual TLS, the device
+/// flow, CIBA, introspection, revocation, and FAPI 2.0, which demands most of them at once.
+namespace serotype.conformance
+
+/// `form` sent by the client itself, with its secret in the header.
+priv fn posted(p: Pair, path: str, form: serotype.core.Params, at: i64, n: u64) -> serotype.core.HttpResponse needs { serotype.op.Ports } fails { serotype.core.OidcError } {
+    let req = serotype.core.HttpRequest.post_form("$ISSUER$path", form)
+    req.add_header("Authorization", serotype.core.client_secret_basic(p.client.client_id, p.client.client_secret ?? std.Redacted.new("")))?
+    answered(p.server.handle(req, .None, at, seed(n)))
+}
+
+priv fn form_of(items: [(str, str)]) -> serotype.core.Params {
+    let out = serotype.core.Params.new()
+    for (name, value) in items { out.add(name, value) }
+    out
+}
+
+/// Opens the authorization endpoint in Alice's browser at the time `at`.
+priv fn asked_at(p: Pair, params: serotype.core.Params, at: i64) -> serotype.op.Outcome needs { serotype.op.Ports } {
+    p.server.handle(serotype.core.HttpRequest.get(serotype.core.append_query("$ISSUER/authorize", params)), .Some("session-alice"), at, seed(3))
+}
+
+test "PAR: a reference for one client, for one minute, for one use" {
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let p = pair(op_config(), client_metadata())?
+        let _ = pair_named(op_config(), client_metadata(), "c2")?
+        let r = posted(p, "/par", plain_request(), NOW, 1)?
+        let got = json_of(r)?
+        let uri = text(got, "request_uri")
+        assert r.status == 201 && r.is_no_store() && text(got, "expires_in") == "60" && uri.starts_with("urn:ietf:params:oauth:request_uri:") && uri.len() >= 34 + 43
+        // Two pushes never share a reference.
+        assert text(json_of(posted(p, "/par", plain_request(), NOW, 2)?)?, "request_uri") != uri
+        let by_reference = form_of([("client_id", "c1"), ("request_uri", uri.clone())])
+        assert error_of(answered(asked_at(p, changed(by_reference, "client_id", "c2"), NOW))) == "invalid_request_uri" && error_of(answered(asked_at(p, by_reference, NOW + 60))) == "invalid_request_uri"
+        // Parameters next to the reference are not looked at (RFC 9126 §4).
+        let .NeedsConsent(pending) = asked_at(p, changed(changed(by_reference, "scope", "openid email"), "state", "other"), NOW) else { fail stop("no consent page") }
+        assert pending.scopes == ["openid"] && pending.state == .Some("s-1")
+        assert error_of(answered(asked_at(p, by_reference, NOW))) == "invalid_request_uri"
+        // Everything is checked at the push, and only a client that proved itself can push.
+        for (name, value, error) in [("redirect_uri", "https://evil.example/", "invalid_request"), ("request_uri", uri.clone(), "invalid_request"), ("scope", "email", "invalid_scope"), ("response_type", "bogus", "unsupported_response_type"), ("client_id", "c2", "invalid_request")] {
+            let refused = posted(p, "/par", changed(plain_request(), name, value), NOW, 4)?
+            assert refused.status == 400 && error_of(refused) == error
+        }
+        assert sent(p.server, serotype.core.HttpRequest.post_form("$ISSUER/par", plain_request()), 5).status == 401 && sent(p.server, serotype.core.HttpRequest.get("$ISSUER/par"), 6).status == 405
+    }
+}
+
+/// The claims of a request object: `params` with what RFC 9101 adds, changed by `changes` as raw JSON.
+priv fn request_object(params: serotype.core.Params, jti: str, changes: [(str, str)], key: serotype.jose.Jwk) -> str fails { serotype.jose.JoseError } {
+    let all: Vec<(str, str)> = [("iss", "\"c1\""), ("aud", "\"$ISSUER\""), ("exp", "${NOW + 60}"), ("nbf", "$NOW"), ("iat", "$NOW"), ("jti", "\"$jti\"")]
+    for x in params.items { all.push((x.name.clone(), "\"${x.value}\"")) }
+    for (name, value) in changes {
+        all.retain { x => x.0 != name }
+        if value != "" { all.push((name.clone(), value.clone())) }
+    }
+    let w = serotype.jose.JsonWriter.new()
+    for (name, value) in all { w.raw(name, value) }
+    serotype.jose.jwt_sign(serotype.jose.JwsHeader { alg: .ES256, typ: .Some("oauth-authz-req+jwt"), kid: key.kid.clone() }, w.finish(), key)?
+}
+
+test "JAR: signed request objects, encrypted ones, and those that prove nothing" {
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let key = ec_key(20)?
+        let p = pair(op_config(), with_client_keys(client_metadata(), [key.clone()])?)?
+        let outer = form_of([("client_id", "c1"), ("response_type", "code"), ("scope", "openid")])
+        let signed = request_object(changed(plain_request(), "scope", "openid phone"), "j-1", [], key)?
+        let .NeedsConsent(pending) = asked(p.server, changed(outer, "request", signed), 1) else { fail stop("no consent page") }
+        // What is signed counts, not what is next to it.
+        assert pending.scopes == ["openid", "phone"] && pending.nonce == .Some("n-1") && pending.redirect_uri == REDIRECT
+
+        let recipient = p.jwks.find_encryption_key(.EcdhEs, .A256GCM)?
+        let sealed = serotype.jose.jwt_encrypt(serotype.jose.JweHeader { alg: .EcdhEs, enc: .A256GCM, kid: recipient.kid.clone() }, request_object(plain_request(), "j-2", [], key)?, recipient, seed(2))?
+        assert asked(p.server, changed(outer, "request", sealed), 3) is .NeedsConsent(_)
+
+        let n: u64 = 10
+        for (name, value) in [("iss", "\"c2\""), ("aud", "\"https://other.example\""), ("aud", ""), ("exp", "${NOW - 100}"), ("nbf", "${NOW + 100}"), ("client_id", "\"c2\""), ("request", "\"x\""), ("request_uri", "\"x\"")] {
+            n += 1
+            let r = answered(asked(p.server, changed(outer, "request", request_object(plain_request(), "j-$n", [(name.clone(), value.clone())], key)?), n))
+            assert r.status == 400 && error_of(r) == "invalid_request_object"
+        }
+        // Another key, a used object, and no signature at all.
+        let unsigned = serotype.jose.jws_unsigned_compact(serotype.jose.JwsHeader { alg: .None }, std.bytes.of_str("{\"iss\":\"c1\",\"aud\":\"$ISSUER\",\"client_id\":\"c1\"}"))?
+        for bad in [request_object(plain_request(), "j-50", [], ec_key(21)?)?, signed, unsigned] { assert error_of(answered(asked(p.server, changed(outer, "request", bad), 51))) == "invalid_request_object" }
+        assert error_of(answered(asked(p.server, changed(outer, "request_uri", "https://rp.example/request.jwt"), 52))) == "request_uri_not_supported"
+    }
+}
+
+test "JARM: the four modes carry a signed response and nothing in the open" {
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let metadata = client_metadata()
+        metadata.authorization_signed_response_alg = .Some("ES256")
+        let p = pair(op_config(), metadata)?
+        let _ = granted(p, plain_request(), 1)?
+        let n: u64 = 10
+        for (mode, kind, start) in [("jwt", "code", "$REDIRECT?response="), ("jwt", "code id_token", "$REDIRECT#response="), ("query.jwt", "code", "$REDIRECT?response="), ("fragment.jwt", "code", "$REDIRECT#response="), ("form_post.jwt", "code", "")] {
+            n += 10
+            let r = answered(asked(p.server, changed(changed(plain_request(), "response_type", kind), "response_mode", mode), n))
+            if start == "" { assert r.status == 200 && body_text(r).contains("action=\"$REDIRECT\"") } else { assert r.status == 303 && location(r)?.starts_with(start) }
+            let back = params_of(delivered(r)?)?
+            assert back.items.len() == 1
+            let token = back.get("response") ?? ""
+            let claims = claims_of(token)?
+            for (name, value) in [("iss", ISSUER.clone()), ("aud", "c1"), ("state", "s-1")] { assert text(claims, name) == value }
+            let exp = serotype.jose.member_date(claims, "exp")? ?? 0
+            assert text(header_of(token)?, "alg") == "ES256" && exp > NOW && exp <= NOW + 600 && redeemed(p, text(claims, "code"), n + 5)?.status == 200
+        }
+        // An error is signed as well.
+        let failed = claims_of(params_of(delivered(answered(asked(p.server, changed(changed(plain_request(), "response_mode", "jwt"), "prompt", "none login"), 200)))?)?.get("response") ?? "")?
+        assert text(failed, "error") == "invalid_request" && text(failed, "state") == "s-1" && text(failed, "code") == ""
+        // Tokens never go into a query, signed or not.
+        assert location(answered(asked(p.server, changed(changed(plain_request(), "response_type", "code id_token"), "response_mode", "query.jwt"), 201)))?.starts_with("$REDIRECT#")
+    }
+}
+
+/// A DPoP proof with these claims, changed by `changes`.
+priv fn proof(key: serotype.jose.Jwk, method: str, url: str, jti: str, changes: [(str, str)]) -> str fails { serotype.jose.JoseError } {
+    let all: Vec<(str, str)> = [("htm", "\"$method\""), ("htu", "\"$url\""), ("jti", "\"$jti\""), ("iat", "$NOW")]
+    for (name, value) in changes {
+        all.retain { x => x.0 != name }
+        if value != "" { all.push((name.clone(), value.clone())) }
+    }
+    let w = serotype.jose.JsonWriter.new()
+    for (name, value) in all { w.raw(name, value) }
+    serotype.jose.jws_sign_compact(serotype.jose.JwsHeader { alg: .ES256, typ: .Some("dpop+jwt"), jwk: .Some(key.to_public()?) }, std.bytes.of_str(w.finish()), key)?
+}
+
+/// UserInfo with a token and a proof.
+priv fn proved(p: Pair, scheme: str, token: str, dpop: str, n: u64) -> serotype.core.HttpResponse needs { serotype.op.Ports } fails { serotype.core.OidcError } {
+    let req = serotype.core.HttpRequest.get("$ISSUER/userinfo")
+    req.add_header("Authorization", "$scheme $token")?
+    if dpop != "" { req.add_header("DPoP", dpop)? }
+    sent(p.server, req, n)
+}
+
+/// The code of `plain_request`, redeemed with a proof.
+priv fn redeemed_with(p: Pair, code: str, dpop: str, n: u64) -> serotype.core.HttpResponse needs { serotype.op.Ports } fails { serotype.core.OidcError } {
+    let req = serotype.core.HttpRequest.post_form("$ISSUER/token", form_of([("grant_type", "authorization_code"), ("code", code.clone()), ("redirect_uri", REDIRECT.clone()), ("code_verifier", VERIFIER.clone())]))
+    req.add_header("Authorization", serotype.core.client_secret_basic("c1", p.client.client_secret ?? std.Redacted.new("")))?
+    req.add_header("DPoP", dpop)?
+    sent(p.server, req, n)
+}
+
+test "DPoP: nonce challenge and retry, cnf.jkt, and ath" {
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let config = op_config()
+        config.require_dpop_nonce = true
+        let p = pair(config, client_metadata())?
+        let key = ec_key(40)?
+        let code = approved(p.server, plain_request(), 1)?.get("code") ?? ""
+        let challenged = redeemed_with(p, code, proof(key, "POST", "$ISSUER/token", "p-1", [])?, 5)?
+        let nonce = challenged.header("DPoP-Nonce")? ?? ""
+        assert challenged.status == 400 && error_of(challenged) == "use_dpop_nonce" && nonce != ""
+        // The challenge did not use up the code (RFC 9449 §8).
+        let got = json_of(redeemed_with(p, code, proof(key, "POST", "$ISSUER/token", "p-2", [("nonce", "\"$nonce\"")])?, 6)?)?
+        let token = text(got, "access_token")
+        assert text(got, "token_type") == "DPoP"
+        let about = json_of(posted(p, "/introspect", form_of([("token", token.clone())]), NOW, 7)?)?
+        assert text(about, "cnf") == "{\"jkt\":\"${key.thumbprint_sha256()}\"}" && text(about, "token_type") == "DPoP"
+
+        let ath = ("ath", "\"${serotype.jose.base64url_encode(std.crypto.sha256(token))}\"")
+        let with_nonce = ("nonce", "\"$nonce\"")
+        let asked_again = proved(p, "DPoP", token, proof(key, "GET", "$ISSUER/userinfo", "p-3", [ath.clone()])?, 8)?
+        assert asked_again.status == 401 && asked_again.header("DPoP-Nonce")? is .Some(_) && challenges(asked_again).contains("DPoP")
+        assert proved(p, "DPoP", token, proof(key, "GET", "$ISSUER/userinfo", "p-4", [ath.clone(), with_nonce.clone()])?, 9)?.status == 200
+        for (i, changes) in [(1u64, [with_nonce.clone()].to_vec()), (2, [("ath", "\"AAAA\""), with_nonce.clone()].to_vec()), (3, [ath.clone(), ("nonce", "\"made-up\"")].to_vec())] { assert proved(p, "DPoP", token, proof(key, "GET", "$ISSUER/userinfo", "q-$i", changes)?, 10 + i)?.status == 401 }
+    }
+}
+
+test "DPoP: dpop_jkt binds the code before it is issued" {
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let p = pair(op_config(), client_metadata())?
+        let key = ec_key(40)?
+        let code = approved(p.server, changed(plain_request(), "dpop_jkt", key.thumbprint_sha256()), 1)?.get("code") ?? ""
+        assert error_of(redeemed(p, code, 5)?) == "invalid_grant" && error_of(redeemed_with(p, code, proof(ec_key(41)?, "POST", "$ISSUER/token", "p-1", [])?, 6)?) == "invalid_grant"
+        assert text(json_of(redeemed_with(p, code, proof(key, "POST", "$ISSUER/token", "p-2", [])?, 7)?)?, "token_type") == "DPoP"
+    }
+}
+
+test "Mutual TLS: the token works only over the client's own certificate" {
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let key = ec_key(30)?
+        key.x5t_s256 = .Some(serotype.core.cert_thumbprint(std.bytes.of_str(CERT)))
+        let metadata = with_client_keys(client_metadata(), [key])?
+        metadata.token_endpoint_auth_method = .Some("self_signed_tls_client_auth")
+        metadata.tls_client_certificate_bound_access_tokens = .Some(true)
+        let p = pair(op_config(), metadata)?
+        let token = login(p, serotype.rp.AuthStartOptions {}, 100)?.tokens.access_token
+        let digest = std.crypto.sha256(CERT)
+        let about = json_of(sent(p.server, with_cert(p, serotype.rp.build_introspection_request(p.client, p.meta, serotype.core.TokenReference { token: token.clone() }, NOW, seed(1))?), 2))?
+        assert text(about, "cnf") == "{\"x5t#S256\":\"${serotype.jose.base64url_encode(digest)}\"}"
+        for (cert, status) in [(CERT.clone(), 200u16), ("another certificate", 401), ("", 401)] {
+            let req = serotype.core.HttpRequest.get("$ISSUER/userinfo")
+            req.add_header("Authorization", "Bearer ${token.expose()}")?
+            if cert != "" { req.client_cert = .Some(std.bytes.of_str(cert)) }
+            assert sent(p.server, req, 3).status == status
+        }
+        // Without its certificate the client is nobody.
+        let bare = serotype.core.HttpRequest.post_form("$ISSUER/token", form_of([("grant_type", "client_credentials"), ("client_id", "c1")]))
+        assert error_of(sent(p.server, bare, 4)) == "invalid_client"
+        bare.client_cert = .Some(std.bytes.of_str("another certificate"))
+        assert error_of(sent(p.server, bare, 5)) == "invalid_client"
+    }
+}
+
+test "Device flow: pending, slow_down, approval and expiry" {
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let p = pair(op_config(), client_metadata())?
+        let started = json_of(posted(p, "/device_authorization", form_of([("scope", "openid email")]), NOW, 1)?)?
+        let user_code = text(started, "user_code")
+        for (name, value) in [("verification_uri", "$ISSUER/device"), ("verification_uri_complete", "$ISSUER/device?user_code=$user_code"), ("expires_in", "600"), ("interval", "5")] { assert text(started, name) == value }
+        let poll = form_of([("grant_type", "urn:ietf:params:oauth:grant-type:device_code"), ("device_code", text(started, "device_code"))])
+        for (at, error) in [(NOW + 5, "authorization_pending"), (NOW + 6, "slow_down"), (NOW + 30, "authorization_pending")] {
+            let r = posted(p, "/token", poll, at, 2)?
+            assert r.status == 400 && error_of(r) == error
+        }
+        serotype.op.approve_device_code(user_code, serotype.op.Authentication { sub: "alice-1", auth_time: NOW + 31 }, NOW + 31)?
+        let got = json_of(posted(p, "/token", poll, NOW + 60, 3)?)?
+        let id = claims_of(text(got, "id_token"))?
+        assert text(id, "sub") == "alice-1" && text(id, "nonce") == "" && text(id, "auth_time") == "${NOW + 31}" && text(got, "scope") == "openid email"
+        assert error_of(posted(p, "/token", poll, NOW + 90, 4)?) == "invalid_grant"
+        let forgotten = json_of(posted(p, "/device_authorization", form_of([("scope", "openid")]), NOW, 5)?)?
+        assert error_of(posted(p, "/token", changed(poll, "device_code", text(forgotten, "device_code")), NOW + 600, 6)?) == "expired_token"
+    }
+}
+
+test "CIBA: poll, ping and push deliver the same tokens in their own way" {
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let n: u64 = 0
+        for mode in ["poll", "ping", "push"] {
+            n += 100
+            let metadata = client_metadata()
+            metadata.backchannel_token_delivery_mode = .Some(mode.clone())
+            if mode != "poll" { metadata.backchannel_client_notification_endpoint = .Some("https://rp.example/ciba") }
+            let p = pair(op_config(), metadata)?
+            let notify = "8d67dc78-7faa-4d41-aabd-67707b374255"
+            let asking = form_of([("scope", "openid email"), ("login_hint", "alice"), ("binding_message", "W4SCT"), ("client_notification_token", notify.clone())])
+            let started = json_of(posted(p, "/bc-authorize", asking, NOW, n)?)?
+            let id = text(started, "auth_req_id")
+            assert id.len() >= 22 && text(started, "expires_in") == "300" && text(started, "interval") == if mode == "push" { "" } else { "5" }
+            let poll = form_of([("grant_type", "urn:openid:params:grant-type:ciba"), ("auth_req_id", id.clone())])
+            assert error_of(posted(p, "/token", poll, NOW, n + 1)?) == if mode == "push" { "invalid_grant" } else { "authorization_pending" }
+            let call = serotype.op.approve_ciba_request(p.server, std.Redacted.new(id.clone()), serotype.op.Authentication { sub: "alice-1", auth_time: NOW }, NOW, seed(n + 2))?
+            assert call.is_some() == (mode != "poll")
+            if call is .Some(req) { assert req.url == "https://rp.example/ciba" && req.header("Authorization")? == .Some("Bearer $notify") && text(serotype.jose.json_object(req.body)?, "auth_req_id") == id }
+            let got = if mode == "push" && call is .Some(req) { serotype.jose.json_object(req.body)? } else { json_of(posted(p, "/token", poll, NOW + 10, n + 3)?)? }
+            let claims = claims_of(text(got, "id_token"))?
+            assert text(claims, "sub") == "alice-1" && text(claims, "at_hash") == left_half(text(got, "access_token")) && userinfo(p, text(got, "access_token"), n + 4)?.status == 200
+            // CIBA Core §10.3.1: what is pushed is tied to its request.
+            if mode == "push" { assert text(claims, "urn:openid:params:jwt:claim:auth_req_id") == id && text(claims, "urn:openid:params:jwt:claim:rt_hash") == left_half(text(got, "refresh_token")) }
+            assert error_of(posted(p, "/bc-authorize", changed(asking, "login_hint", ""), NOW, n + 5)?) == "invalid_request" && error_of(posted(p, "/bc-authorize", changed(asking, "login_hint", "mallory"), NOW, n + 6)?) == "unknown_user_id"
+        }
+    }
+}
+
+test "Introspection and revocation: what is said, to whom, and when it ends" {
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let p = pair(op_config(), client_metadata())?
+        let got = granted(p, changed(plain_request(), "scope", "openid email"), 1)?
+        let (access, refresh) = (text(got, "access_token"), text(got, "refresh_token"))
+        let r = posted(p, "/introspect", form_of([("token", access.clone())]), NOW, 10)?
+        let about = json_of(r)?
+        assert r.is_no_store()
+        for (name, value) in [("active", "true"), ("client_id", "c1"), ("sub", "alice-1"), ("scope", "openid email"), ("token_type", "Bearer"), ("iat", "$NOW"), ("exp", "${NOW + 3600}"), ("iss", ISSUER.clone())] { assert text(about, name) == value }
+        for (token, at) in [("unknown", NOW), (access.clone(), NOW + 3600)] { assert body_text(posted(p, "/introspect", form_of([("token", token.clone())]), at, 11)?) == "{\"active\":false}" }
+        // Only for clients that prove who they are.
+        assert error_of(sent(p.server, serotype.core.HttpRequest.post_form("$ISSUER/introspect", form_of([("token", access.clone()), ("client_id", "c1")])), 12)) == "invalid_client"
+        // Revoking what does not exist is a success, or it would tell what does (RFC 7009 §2.2).
+        for token in ["unknown", refresh.clone(), refresh.clone()] { assert posted(p, "/revoke", form_of([("token", token.clone())]), NOW, 13)?.status == 200 }
+        for token in [access.clone(), refresh] { assert body_text(posted(p, "/introspect", form_of([("token", token.clone())]), NOW, 14)?) == "{\"active\":false}" }
+        assert userinfo(p, access, 15)?.status == 401 && error_of(posted(p, "/revoke", serotype.core.Params.new(), NOW, 16)?) == "invalid_request"
+    }
+}
+
+/// A client that keeps every rule of FAPI 2.0, and the provider that demands them.
+priv fn fapi_pair() -> Pair needs { serotype.op.Ports } fails { serotype.op.StoreError, serotype.jose.JoseError, serotype.core.OidcError, serotype.core.OAuthError, serotype.rp.RpError } {
+    let config = op_config()
+    config.security_profile = .Fapi2
+    let key = ec_key(60)?
+    let metadata = with_client_keys(serotype.core.ClientMetadata { redirect_uris: [REDIRECT.clone()], grant_types: ["authorization_code", "refresh_token"], response_types: ["code"], token_endpoint_auth_method: .Some("private_key_jwt"), id_token_signed_response_alg: .Some("ES256") }, [key.clone()])?
+    let p = pair(config, metadata)?
+    p.client.client_signing_key = .Some(key)
+    p.client.dpop_key = .Some(ed_key(61)?)
+    p
+}
+
+/// `form` with a signed assertion for the client itself.
+priv fn asserted(url: str, form: serotype.core.Params, alg: serotype.jose.JwsAlg, key: serotype.jose.Jwk, jti: str) -> serotype.core.HttpRequest fails { serotype.jose.JoseError } {
+    let claims = "{\"iss\":\"c1\",\"sub\":\"c1\",\"aud\":\"$ISSUER\",\"jti\":\"$jti\",\"iat\":$NOW,\"exp\":${NOW + 60}}"
+    let out = changed(changed(form, "client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"), "client_assertion", serotype.jose.jwt_sign(serotype.jose.JwsHeader { alg, kid: key.kid.clone() }, claims, key)?)
+    serotype.core.HttpRequest.post_form(url, out)
+}
+
+test "FAPI 2.0: the whole flow, and discovery that offers nothing weaker" {
+    // fapi2-security-profile-final-discovery-end-point-verification, -happy-flow
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let p = fapi_pair()?
+        let doc = json_of(sent(p.server, serotype.core.HttpRequest.get("$ISSUER/.well-known/openid-configuration"), 1))?
+        for (name, value) in [("response_types_supported", "[\"code\"]"), ("require_pushed_authorization_requests", "true"), ("code_challenge_methods_supported", "[\"S256\"]"), ("token_endpoint_auth_methods_supported", "[\"private_key_jwt\",\"tls_client_auth\",\"self_signed_tls_client_auth\"]"), ("id_token_signing_alg_values_supported", "[\"PS256\",\"ES256\",\"EdDSA\"]")] { assert text(doc, name) == value }
+        for name in ["token_endpoint_auth_signing_alg_values_supported", "request_object_signing_alg_values_supported", "dpop_signing_alg_values_supported"] {
+            for weak in ["RS256", "HS256", "none"] { assert !(serotype.jose.member_strs(doc, name)? ?? []).contains(weak) }
+        }
+        let done = login(p, serotype.rp.AuthStartOptions { scopes: ["openid", "email"] }, 100)?
+        assert done.tokens.token_type == "DPoP" && user_claims(p, done.tokens, 150)?.email.is_some()
+    }
+}
+
+test "FAPI 2.0: every shortcut is refused" {
+    // fapi2-security-profile-final-ensure-*
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let p = fapi_pair()?
+        let key = ec_key(60)?
+        // Not pushed.
+        assert redirected_error(asked(p.server, plain_request(), 1))? == "invalid_request"
+        // Pushed without PKCE, with a plain challenge, or for tokens in the browser.
+        let n: u64 = 10
+        for (name, value, error) in [("code_challenge", "", "invalid_request"), ("code_challenge_method", "plain", "invalid_request"), ("code_challenge_method", "", "invalid_request"), ("response_type", "code id_token", "unauthorized_client"), ("redirect_uri", "", "invalid_request")] {
+            n += 1
+            let r = sent(p.server, asserted("$ISSUER/par", changed(plain_request(), name, value), .ES256, key, "a-$n")?, n)
+            assert r.status == 400 && (error_of(r) == error || error_of(r) == "unsupported_response_type")
+        }
+        assert sent(p.server, asserted("$ISSUER/par", plain_request(), .ES256, key, "a-30")?, 30).status == 201
+        // Algorithms the profile rules out, for clients that have the keys for them.
+        for alg in [serotype.jose.JwsAlg.RS256, .HS256] {
+            let weak = if alg is .RS256 { rsa_key()? } else { serotype.jose.Jwk.from_oct(std.bytes.of_str(SECRET))? }
+            assert error_of(sent(p.server, asserted("$ISSUER/par", plain_request(), alg, weak, "a-${alg.name()}")?, 31)) == "invalid_client"
+        }
+        for (name, metadata) in [("RS256", serotype.core.ClientMetadata { redirect_uris: [REDIRECT.clone()], token_endpoint_auth_method: .Some("private_key_jwt"), id_token_signed_response_alg: .Some("RS256") }), ("secret", serotype.core.ClientMetadata { redirect_uris: [REDIRECT.clone()], token_endpoint_auth_method: .Some("client_secret_basic"), id_token_signed_response_alg: .Some("ES256") })] {
+            let keyed = with_client_keys(metadata, [key.clone()])?
+            let made: Result<serotype.op.RegisteredClient, serotype.core.OAuthError> = try { serotype.op.RegisteredClient.new(p.server, name, .Some(std.Redacted.new(SECRET.clone())), keyed)? }
+            assert made is .Err(_)
+        }
+        // A code redeemed without a key to bind the tokens to.
+        let (plan, tx) = serotype.rp.build_authorization_request(p.client, p.meta, serotype.rp.AuthStartOptions {}, NOW, seed(40))?
+        let front = serotype.rp.verify_authorization_callback(p.client, p.meta, p.jwks, tx, authorized(p, plan, 41)?, NOW)?
+        let code = front.code.clone() ?? ""
+        let form = form_of([("grant_type", "authorization_code"), ("code", code), ("redirect_uri", REDIRECT.clone())])
+        if tx.pkce_verifier is .Some(v) { form.add("code_verifier", v.expose().to_owned()) }
+        assert error_of(sent(p.server, asserted("$ISSUER/token", form, .ES256, key, "a-60")?, 60)) == "invalid_request"
+        assert exchanged(p, tx, front, 70)?.token_type == "DPoP"
+    }
+}

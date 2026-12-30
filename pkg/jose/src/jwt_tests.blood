@@ -1,0 +1,116 @@
+namespace serotype.jose
+
+priv const NOW: i64 = 1_800_000_000
+
+priv fn jwt_policy() -> JwtValidationPolicy { JwtValidationPolicy { allowed_algs: [.ES256], now_epoch: NOW } }
+
+priv fn jwt_key() -> Jwk fails { JoseError } { Jwk.generate(.P256, ENTROPY)? }
+
+/// Verifies `claims`, freshly signed, under `policy`.
+priv fn check_claims(claims: str, policy: JwtValidationPolicy) -> VerifiedJwt fails { JoseError } {
+    jwt_verify(jwt_sign(JwsHeader { alg: .ES256, typ: .Some("JWT") }, claims, jwt_key()?)?, jwt_key()?.to_public()?, policy)?
+}
+
+test "JWT: RFC 7515 A.1 is expired today and valid in its time" {
+    let key = Jwk.parse(K7515_HS256)?
+    let p = JwtValidationPolicy { allowed_algs: [.HS256], now_epoch: 1_300_819_379, expected_issuer: .Some("joe") }
+    let v = jwt_verify(T7515_HS256, key, p)?
+    assert v.claims.iss == .Some("joe") && v.claims.exp is .Some(1_300_819_380)
+    p.now_epoch = NOW
+    assert (try { jwt_verify(T7515_HS256, key, p)? }) is .Err(.Expired)
+}
+
+test "JWT: exp, nbf, iat and max age at their exact edges" {
+    let p = jwt_policy()
+    // The default skew is 60 seconds: valid up to but not including exp + 60.
+    check_claims("{\"exp\":${NOW - 59}}", p)?
+    assert (try { check_claims("{\"exp\":${NOW - 60}}", p)? }) is .Err(.Expired)
+    check_claims("{\"exp\":${NOW + 9},\"nbf\":${NOW + 60}}", p)?
+    assert (try { check_claims("{\"exp\":${NOW + 900},\"nbf\":${NOW + 61}}", p)? }) is .Err(.NotYetValid)
+    check_claims("{\"exp\":${NOW + 9},\"iat\":${NOW + 60}}", p)?
+    assert (try { check_claims("{\"exp\":${NOW + 900},\"iat\":${NOW + 61}}", p)? }) is .Err(.IssuedInFuture)
+    p.max_age_secs = .Some(300)
+    check_claims("{\"exp\":${NOW + 9},\"iat\":${NOW - 360}}", p)?
+    assert (try { check_claims("{\"exp\":${NOW + 9},\"iat\":${NOW - 361}}", p)? }) is .Err(.TooOld)
+    assert (try { check_claims("{\"exp\":${NOW + 9}}", p)? }) is .Err(.MissingClaim("iat"))
+    let strict = jwt_policy()
+    strict.clock_skew_secs = 0
+    check_claims("{\"exp\":${NOW + 1}}", strict)?
+    assert (try { check_claims("{\"exp\":$NOW}", strict)? }) is .Err(.Expired)
+}
+
+test "JWT: a missing exp is refused unless waived" {
+    let p = jwt_policy()
+    assert (try { check_claims("{}", p)? }) is .Err(.MissingClaim("exp"))
+    p.require_exp = false
+    let _ = check_claims("{}", p)?
+}
+
+test "JWT: extreme and malformed dates cannot wrap around" {
+    let p = jwt_policy()
+    check_claims("{\"exp\":9223372036854775807}", p)?
+    assert (try { check_claims("{\"exp\":-9223372036854775808}", p)? }) is .Err(.Expired)
+    assert (try { check_claims("{\"exp\":${NOW + 9},\"nbf\":1e300}", p)? }) is .Err(.NotYetValid)
+    check_claims("{\"exp\":${NOW + 9}.75}", p)?
+    for bad in ["\"$NOW\"", "null", "true", "[]"] { assert (try { check_claims("{\"exp\":$bad}", p)? }) is .Err(.InvalidClaim("exp")) }
+    p.max_age_secs = .Some(300)
+    assert (try { check_claims("{\"exp\":${NOW + 9},\"iat\":-9223372036854775808}", p)? }) is .Err(.TooOld)
+}
+
+test "JWT: issuer, audience, subject and required claims" {
+    let p = jwt_policy()
+    p.expected_issuer = .Some("https://op.example")
+    p.expected_audience = .Some("client")
+    let base = "\"exp\":${NOW + 9},\"iss\":\"https://op.example\""
+    check_claims("{$base,\"aud\":\"client\"}", p)?
+    assert check_claims("{$base,\"aud\":[\"other\",\"client\"]}", p)?.claims.aud.len() == 2
+    assert (try { check_claims("{$base,\"aud\":\"Client\"}", p)? }) is .Err(.AudienceMismatch)
+    assert (try { check_claims("{$base,\"aud\":[\"clien\",\"client2\"]}", p)? }) is .Err(.AudienceMismatch)
+    for missing in ["{$base}", "{$base,\"aud\":[]}"] { assert (try { check_claims(missing, p)? }) is .Err(.MissingClaim("aud")) }
+    for bad in ["{$base,\"aud\":7}", "{$base,\"aud\":[\"client\",7]}"] { assert (try { check_claims(bad, p)? }) is .Err(.InvalidClaim("aud")) }
+    assert (try { check_claims("{\"exp\":${NOW + 9},\"iss\":\"https://op.example/\",\"aud\":\"client\"}", p)? }) is .Err(.IssuerMismatch)
+    assert (try { check_claims("{\"exp\":${NOW + 9},\"aud\":\"client\"}", p)? }) is .Err(.MissingClaim("iss"))
+    let q = jwt_policy()
+    q.expected_subject = .Some("u1")
+    q.required_claims = ["jti"]
+    check_claims("{\"exp\":${NOW + 9},\"sub\":\"u1\",\"jti\":\"1\"}", q)?
+    assert (try { check_claims("{\"exp\":${NOW + 9},\"sub\":\"u2\",\"jti\":\"1\"}", q)? }) is .Err(.InvalidClaim("sub"))
+    assert (try { check_claims("{\"exp\":${NOW + 9},\"sub\":\"u1\"}", q)? }) is .Err(.MissingClaim("jti"))
+}
+
+test "JWT: type confusion, unsigned tokens and non-object payloads" {
+    let p = jwt_policy()
+    p.required_typ = .Some("at+jwt")
+    assert (try { check_claims("{\"exp\":${NOW + 9}}", p)? }) is .Err(.InvalidType(_))
+    let none = jws_unsigned_compact(JwsHeader { alg: .None }, "{\"exp\":${NOW + 9}}")?
+    assert (try { jwt_verify(none, jwt_key()?, jwt_policy())? }) is .Err(.UnsignedToken)
+    let open = jwt_policy()
+    open.allow_unsigned = true
+    assert jwt_verify(none, jwt_key()?, open)?.key.is_none()
+    for bad in ["[]", "1", "", "{\"exp\":1,\"exp\":2}"] {
+        assert (try { jwt_sign(JwsHeader { alg: .ES256 }, bad, jwt_key()?)? }) is .Err(.MalformedJson)
+        assert (try { jwt_verify(jws_sign_compact(JwsHeader { alg: .ES256 }, std.bytes.of_str(bad), jwt_key()?)?, jwt_key()?, jwt_policy())? }) is .Err(.MalformedJson)
+    }
+    assert (try { jwt_sign(JwsHeader { alg: .ES256, b64: .Some(false), crit: ["b64"] }, "{}", jwt_key()?)? }) is .Err(.UnencodedPayload)
+}
+
+test "JWT: nested encryption" {
+    let signed = jwt_sign(JwsHeader { alg: .ES256 }, "{\"exp\":${NOW + 9},\"sub\":\"u1\"}", jwt_key()?)?
+    let reader = Jwk.generate(.X25519, ENTROPY)?
+    let h = JweHeader { alg: .EcdhEsA256KW, enc: .A256CBC_HS512 }
+    let token = jwt_encrypt(h, signed, reader.to_public()?, ENTROPY)?
+    let v = jwt_decrypt_verify(token, reader, jwe_allow_all(), jwt_key()?.to_public()?, jwt_policy())?
+    assert v.encryption.cty == .Some("JWT") && v.inner.claims.sub == .Some("u1")
+    // Without the cty marker, with a wrong signer, and with an unsigned token inside.
+    let unmarked = jwe_encrypt_compact(h, std.bytes.of_str(signed), reader, ENTROPY)?
+    assert (try { jwt_decrypt_verify(unmarked, reader, jwe_allow_all(), jwt_key()?, jwt_policy())? }) is .Err(.NotNested)
+    assert (try { jwt_decrypt_verify(token, reader, jwe_allow_all(), Jwk.generate(.P256, Vec.filled<u8>(32, 1))?, jwt_policy())? }) is .Err(.BadSignature)
+    let none = jwt_encrypt(h, jws_unsigned_compact(JwsHeader { alg: .None }, "{\"exp\":${NOW + 9}}")?, reader, ENTROPY)?
+    let open = jwt_policy()
+    open.allow_unsigned = true
+    assert (try { jwt_decrypt_verify(none, reader, jwe_allow_all(), jwt_key()?, open)? }) is .Err(.UnsignedToken)
+    // An encrypted token is not a signed one, and a signed one is not encrypted.
+    assert (try { jwt_verify(token, jwt_key()?, jwt_policy())? }) is .Err(.MalformedToken(_))
+    assert (try { jwt_decrypt_verify(signed, reader, jwe_allow_all(), jwt_key()?, jwt_policy())? }) is .Err(.MalformedToken(_))
+    assert (try { jwt_encrypt(JweHeader { alg: .EcdhEs, enc: .A128GCM, cty: .Some("text/plain") }, signed, reader, ENTROPY)? }) is .Err(.InvalidHeader("cty"))
+}

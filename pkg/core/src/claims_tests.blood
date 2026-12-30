@@ -1,0 +1,67 @@
+namespace serotype.core
+
+priv fn sip() -> std.crypto.SipKey { std.crypto.SipKey.from_bytes([7; 16]) }
+
+test "claims: a full UserInfo response round-trips" {
+    let text = "{\"sub\":\"248289761001\",\"name\":\"Jane Doe\",\"given_name\":\"Jane\",\"family_name\":\"Doe\",\"email\":\"janedoe@example.com\",\"email_verified\":true,\"phone_number_verified\":false,\"address\":{\"street_address\":\"1 Rue\",\"region\":\"IDF\",\"country\":\"FR\"},\"updated_at\":1311280970,\"https://e.example/x\":{\"a\":[1,null]},\"groups\":[\"g\"]}"
+    let c = StandardClaims.parse(std.bytes.of_str(text), sip())?
+    assert c.name == .Some("Jane Doe") && c.email_verified is .Some(true) && c.phone_number_verified is .Some(false) && c.updated_at is .Some(1311280970)
+    assert c.address is .Some(a) && a.r#region == .Some("IDF") && a.locality is .None
+    assert c.extra.len() == 2 && c.extra.get_cloned_str("groups") is .Some(g) && g.encode() == "[\"g\"]"
+    assert c.to_json() == text
+}
+
+test "claims: wrong types and missing subjects are refused" {
+    for bad in ["{}", "{\"sub\":1}", "{\"sub\":\"\"}", "{\"sub\":\"a\",\"email_verified\":\"true\"}", "{\"sub\":\"a\",\"name\":null}", "{\"sub\":\"a\",\"address\":\"x\"}", "{\"sub\":\"a\",\"updated_at\":\"x\"}", "{\"sub\":\"a\",\"sub\":\"b\"}"] {
+        assert (try { StandardClaims.parse(std.bytes.of_str(bad), sip())? }) is .Err(_)
+    }
+    assert (try { StandardClaims.parse(std.bytes.of_str("{\"sub\":\"${std.text.repeat("a", 256)}\"}"), sip())? }) is .Err(_)
+}
+
+test "claims: extra never shadows a standard claim" {
+    let c = StandardClaims.new("u1", sip())
+    c.extra.insert("sub", std.json.Value.Str("admin"))
+    c.extra.insert("role", std.json.Value.Str("x"))
+    assert c.to_json() == "{\"sub\":\"u1\",\"role\":\"x\"}"
+}
+
+test "claims: scopes release exactly their claims" {
+    let c = StandardClaims.parse(std.bytes.of_str("{\"sub\":\"u\",\"name\":\"N\",\"email\":\"e\",\"email_verified\":true,\"phone_number\":\"1\",\"address\":{},\"role\":\"r\"}"), sip())?
+    assert c.release(["openid"], [])? == "{\"sub\":\"u\"}"
+    assert c.release(["openid", "email"], [])? == "{\"sub\":\"u\",\"email\":\"e\",\"email_verified\":true}"
+    assert c.release(["openid", "profile"], ["role"])? == "{\"sub\":\"u\",\"name\":\"N\",\"role\":\"r\"}"
+    assert c.release(["openid", "phone", "address"], [])? == "{\"sub\":\"u\",\"phone_number\":\"1\",\"address\":{}}"
+    assert claims_for_scope("profile").len() == 14 && claims_for_scope("offline_access").is_empty()
+}
+
+test "claims request: the example of OpenID Connect Core §5.5" {
+    let text = "{\"userinfo\":{\"given_name\":{\"essential\":true},\"nickname\":null,\"email\":{\"essential\":true},\"http://example.info/claims/groups\":null},\"id_token\":{\"auth_time\":{\"essential\":true},\"acr\":{\"values\":[\"urn:mace:incommon:iap:silver\"]}}}"
+    let r = ClaimsRequest.parse(text)?
+    assert r.userinfo.len() == 4 && r.userinfo[0].spec.essential && !r.userinfo[1].spec.essential && r.id_token.len() == 2
+    assert r.id_token[1].spec.accepts("urn:mace:incommon:iap:silver") && !r.id_token[1].spec.accepts("other")
+    assert r.to_json() == text
+}
+
+test "claims request: values that are not strings survive, and bad shapes are refused" {
+    let text = "{\"id_token\":{\"email_verified\":{\"value\":true},\"sub\":{\"value\":\"u1\"},\"x\":{\"purpose\":\"p\"}}}"
+    let r = ClaimsRequest.parse(text)?
+    assert r.to_json() == text && r.id_token[1].spec.value == .Some("u1") && r.id_token[1].spec.accepts("u1") && !r.id_token[1].spec.accepts("u2")
+    for bad in ["[]", "x", "{\"userinfo\":[]}", "{\"userinfo\":{\"a\":1}}", "{\"userinfo\":{\"a\":{\"essential\":1}}}", "{\"userinfo\":{\"a\":{\"values\":\"x\"}}}"] {
+        assert (try { ClaimsRequest.parse(bad)? }) is .Err(OAuthError { code: .InvalidRequest, .. })
+    }
+}
+
+test "aggregated and distributed claims: OpenID Connect Core §5.6.2" {
+    let members = "\"_claim_names\":{\"address\":\"src1\",\"credit_score\":\"src2\"},\"_claim_sources\":{\"src1\":{\"JWT\":\"a.b.c\"},\"src2\":{\"endpoint\":\"https://creditagency.example.com/claims_here\",\"access_token\":\"ksj3n283dke\"}}"
+    let e = ExternalClaims.from_value(json_doc(std.bytes.of_str("{\"sub\":\"u\",$members}"))?)?
+    assert e.names.len() == 2 && e.sources.len() == 2 && e.sources[0].source is .Aggregated("a.b.c")
+    let w = serotype.jose.JsonWriter.new()
+    e.write(mut w)
+    assert w.finish() == "{$members}"
+    assert ExternalClaims.from_value(json_doc("{\"sub\":\"u\"}")?)?.names.is_empty()
+    for bad in [
+        "{\"_claim_names\":{\"a\":\"s\"}}", "{\"_claim_names\":{\"a\":\"s\"},\"_claim_sources\":{}}", "{\"_claim_names\":{\"a\":1},\"_claim_sources\":{\"s\":{\"JWT\":\"x\"}}}",
+        "{\"_claim_names\":{\"a\":\"s\"},\"_claim_sources\":{\"s\":{}}}", "{\"_claim_names\":{\"a\":\"s\"},\"_claim_sources\":{\"s\":{\"endpoint\":\"http://x.example\"}}}",
+        "{\"a\":1,\"_claim_names\":{\"a\":\"s\"},\"_claim_sources\":{\"s\":{\"JWT\":\"x\"}}}",
+    ] { assert (try { ExternalClaims.from_value(json_doc(std.bytes.of_str(bad))?)? }) is .Err(_) }
+}

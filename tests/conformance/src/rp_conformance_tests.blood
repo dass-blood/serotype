@@ -1,0 +1,406 @@
+/// `serotype.rp` against the plans of the OpenID Foundation's conformance suite for clients: Basic,
+/// Config, Dynamic, Form Post, Logout and FAPI 2.0. The provider here is made by hand, so that it can
+/// send what a real one never would. The names in the comments are those of the suite's modules.
+namespace serotype.conformance
+
+priv const ACCESS: str = "access-1"
+
+/// A provider that signs whatever it is told to. `keys` are private: `keys[0]` signs, all are published.
+pub struct Mock { pub keys: Vec<serotype.jose.Jwk>, pub meta: serotype.core.ProviderMetadata, pub client: serotype.rp.Config }
+
+priv fn mock() -> Mock fails { serotype.jose.JoseError } {
+    let m = serotype.core.ProviderMetadata.new(ISSUER)
+    m.authorization_endpoint = .Some("$ISSUER/authorize")
+    m.token_endpoint = .Some("$ISSUER/token")
+    m.userinfo_endpoint = .Some("$ISSUER/userinfo")
+    m.jwks_uri = .Some("$ISSUER/jwks")
+    m.registration_endpoint = .Some("$ISSUER/register")
+    m.pushed_authorization_request_endpoint = .Some("$ISSUER/par")
+    m.end_session_endpoint = .Some("$ISSUER/logout")
+    for t in serotype.core.RESPONSE_TYPES { m.response_types_supported.push(t.name()) }
+    for r in serotype.core.RESPONSE_MODES { m.response_modes_supported.push(r.name()) }
+    m.id_token_signing_alg_values_supported = ["ES256"]
+    m.subject_types_supported = ["public"]
+    m.authorization_response_iss_parameter_supported = .Some(true)
+    let c = serotype.rp.Config.new("c1", REDIRECT, map_key())
+    c.client_secret = .Some(std.Redacted.new(SECRET.clone()))
+    Mock { keys: [ec_key(1)?], meta: m, client: c }
+}
+
+pub fn Mock.jwks(m: Mock) -> serotype.jose.Jwks fails { serotype.jose.JoseError } { serotype.jose.Jwks.new(m.keys.clone()).to_public_jwks()? }
+
+/// ID Token claims with some replaced: a name and raw JSON, or nothing to leave the claim out.
+priv fn claims_with(changes: Vec<(str, str)>) -> str {
+    let all: Vec<(str, str)> = [("iss", "\"$ISSUER\""), ("sub", "\"alice\""), ("aud", "\"c1\""), ("exp", "${NOW + 600}"), ("iat", "$NOW")]
+    for (name, value) in changes {
+        all.retain { x => x.0 != name }
+        if value != "" { all.push((name.clone(), value.clone())) }
+    }
+    let w = serotype.jose.JsonWriter.new()
+    for (name, value) in all { w.raw(name, value) }
+    w.finish()
+}
+
+pub fn Mock.signs(m: Mock, claims: str, typ: Option<str>) -> str fails { serotype.jose.JoseError } { serotype.jose.jwt_sign(serotype.jose.JwsHeader { alg: .ES256, typ: typ.clone(), kid: m.keys[0].kid.clone() }, claims, m.keys[0])? }
+
+priv fn state_of(tx: serotype.rp.AuthTransaction) -> str { tx.state.clone() ?? "" }
+
+priv fn nonce_of(tx: serotype.rp.AuthTransaction) -> str { tx.nonce.clone() ?? "" }
+
+priv fn quoted(value: str) -> str { "\"$value\"" }
+
+/// A request made and answered: everything between the user's click and the token request.
+pub fn Mock.started(m: Mock, options: serotype.rp.AuthStartOptions) -> serotype.rp.AuthTransaction fails { serotype.rp.RpError } { serotype.rp.build_authorization_request(m.client, m.meta, options, NOW, seed(50))?.1 }
+
+/// The token response with an ID Token of these claims, on top of the right nonce.
+pub fn Mock.answers(m: Mock, tx: serotype.rp.AuthTransaction, changes: [(str, str)]) -> serotype.core.HttpResponse fails { serotype.jose.JoseError } {
+    let all: Vec<(str, str)> = [("nonce", quoted(nonce_of(tx)))]
+    for x in changes { all.push(x.clone()) }
+    token_response(m.signs(claims_with(all), .None)?)
+}
+
+priv fn token_response(id_token: str) -> serotype.core.HttpResponse {
+    serotype.core.HttpResponse.json(200, "{\"access_token\":\"$ACCESS\",\"token_type\":\"Bearer\",\"expires_in\":60${if id_token == "" { "" } else { ",\"id_token\":\"$id_token\"" }}}")
+}
+
+/// What the client makes of a token response: "accepted", or why not.
+pub fn Mock.verdict(m: Mock, tx: serotype.rp.AuthTransaction, r: serotype.core.HttpResponse) -> str fails { serotype.jose.JoseError } {
+    let keys = m.jwks()?
+    let out = try { serotype.rp.verify_token_response(m.client, m.meta, keys, tx, r, .None, NOW)? }
+    match out {
+        .Ok(_) => "accepted"
+        .Err(e) => e.message()
+    }
+}
+
+/// The parameters of a front-channel response, as the client's page passes them on.
+pub fn Mock.front(m: Mock, tx: serotype.rp.AuthTransaction, items: [(str, str)]) -> Result<serotype.rp.CallbackResult, serotype.rp.RpError> fails { serotype.jose.JoseError } {
+    let keys = m.jwks()?
+    let params = form_of(items)
+    try { serotype.rp.verify_authorization_callback(m.client, m.meta, keys, tx, .Received(params), NOW)? }
+}
+
+// Basic RP.
+
+test "Basic RP: a good login" {
+    // oidcc-client-test, oidcc-client-test-scope-userinfo-claims
+    let m = mock()?
+    let (plan, tx) = serotype.rp.build_authorization_request(m.client, m.meta, serotype.rp.AuthStartOptions { scopes: ["openid", "email"] }, NOW, seed(50))?
+    let .Redirect(url) = plan else { fail stop("a push") }
+    let q = serotype.core.HttpRequest.get(url).query()?
+    for (name, value) in [("client_id", "c1"), ("response_type", "code"), ("redirect_uri", REDIRECT.clone()), ("scope", "openid email"), ("code_challenge_method", "S256")] { assert q.get(name) == .Some(value.clone()) }
+    for name in ["state", "nonce", "code_challenge"] { assert (q.get(name) ?? "").len() >= 43 }
+    let front = m.front(tx, [("code", "code-1"), ("state", q.get("state") ?? ""), ("iss", ISSUER.clone())])?
+    let .Ok(r) = front else { fail stop("refused") }
+    let asking = serotype.rp.build_token_exchange_request(m.client, m.meta, tx, r.code ?? "", .None, NOW, seed(51))?
+    let form = asking.form()?
+    assert asking.url == "$ISSUER/token" && form.get("code") == .Some("code-1") && asking.header("Authorization")? == .Some(serotype.core.client_secret_basic("c1", std.Redacted.new(SECRET.clone())))
+    // The verifier answers the challenge that went ahead.
+    let digest = std.crypto.sha256(form.get("code_verifier") ?? "")
+    assert q.get("code_challenge") == .Some(serotype.jose.base64url_encode(digest))
+    assert m.verdict(tx, m.answers(tx, [("at_hash", quoted(left_half(ACCESS)))])?)? == "accepted"
+    let info = serotype.core.HttpResponse.json(200, "{\"sub\":\"alice\",\"email\":\"alice@example.com\"}")
+    assert serotype.rp.verify_userinfo_response(m.client, m.meta, m.jwks()?, "alice", info, NOW)?.email == .Some("alice@example.com")
+}
+
+test "Basic RP: ID Tokens a client must refuse" {
+    // oidcc-client-test-invalid-iss, -missing-sub, -invalid-aud, -missing-aud, -missing-iat,
+    // -nonce-invalid, -invalid-sig-es256, -idtoken-sig-none
+    let m = mock()?
+    let tx = m.started(serotype.rp.AuthStartOptions {})?
+    assert m.verdict(tx, m.answers(tx, [])?)? == "accepted"
+    for (name, value) in [
+        ("iss", "\"https://evil.example\""), ("iss", ""), ("sub", ""), ("aud", "\"c2\""), ("aud", ""), ("iat", ""), ("iat", "${NOW + 600}"), ("exp", ""), ("exp", "${NOW - 600}"), ("nonce", ""), ("nonce", "\"another\""), ("at_hash", quoted(left_half("another token"))),
+    ] { assert m.verdict(tx, m.answers(tx, [(name.clone(), value.clone())])?)? != "accepted" }
+    // An unknown key under the known name, no signature, and no ID Token.
+    let claims = claims_with([("nonce", quoted(nonce_of(tx)))])
+    let forger = m.clone()
+    forger.keys = [ec_key(9)?.with_kid(m.keys[0].kid ?? "")]
+    for token in [forger.signs(claims, .None)?, serotype.jose.jws_unsigned_compact(serotype.jose.JwsHeader { alg: .None }, std.bytes.of_str(claims))?, ""] { assert m.verdict(tx, token_response(token))? != "accepted" }
+}
+
+test "Basic RP: several audiences need an azp, and it has to be this client" {
+    let m = mock()?
+    let tx = m.started(serotype.rp.AuthStartOptions {})?
+    let several = ("aud", "[\"c1\",\"https://api.example\"]")
+    assert m.verdict(tx, m.answers(tx, [several.clone(), ("azp", "\"c1\"")])?)? == "accepted"
+    let mismatch = serotype.rp.RpError.AuthorizedPartyMismatch.message()
+    assert m.verdict(tx, m.answers(tx, [several.clone()])?)? == mismatch && m.verdict(tx, m.answers(tx, [several, ("azp", "\"c2\"")])?)? == mismatch && m.verdict(tx, m.answers(tx, [("azp", "\"c2\"")])?)? == mismatch
+    // Being the authorized party does not make a client the audience.
+    assert m.verdict(tx, m.answers(tx, [("aud", "[\"c2\",\"c3\"]"), ("azp", "\"c1\"")])?)? != "accepted"
+}
+
+test "Basic RP: max_age makes auth_time necessary" {
+    let m = mock()?
+    let tx = m.started(serotype.rp.AuthStartOptions { max_age: .Some(300) })?
+    assert m.verdict(tx, m.answers(tx, [("auth_time", "${NOW - 200}")])?)? == "accepted"
+    assert m.verdict(tx, m.answers(tx, [])?)?.contains("auth_time") && m.verdict(tx, m.answers(tx, [("auth_time", "${NOW - 1000}")])?)? == serotype.rp.RpError.AuthenticationTooOld.message()
+}
+
+test "Basic RP: UserInfo about somebody else is thrown away" {
+    // oidcc-client-test-userinfo-invalid-sub
+    let m = mock()?
+    let keys = m.jwks()?
+    for body in ["{\"sub\":\"mallory\",\"email\":\"alice@example.com\"}", "{\"email\":\"alice@example.com\"}", "{\"sub\":\"Alice\"}", "{\"sub\":\"alice\",\"sub\":\"mallory\"}"] {
+        assert (try { serotype.rp.verify_userinfo_response(m.client, m.meta, keys, "alice", serotype.core.HttpResponse.json(200, body), NOW)? }) is .Err(_)
+    }
+}
+
+test "Implicit and Hybrid RP: hashes tie the response together" {
+    // oidcc-client-test-invalid-athash, -missing-athash, -invalid-chash, -missing-chash
+    let m = mock()?
+    let tx = m.started(serotype.rp.AuthStartOptions { response_type: .CodeIdTokenToken })?
+    let state = state_of(tx)
+    let hashes = [("nonce", quoted(nonce_of(tx))), ("at_hash", quoted(left_half(ACCESS))), ("c_hash", quoted(left_half("code-1"))), ("s_hash", quoted(left_half(state)))]
+    for (name, value, ok) in [("x", "1", true), ("at_hash", "\"AAAAAAAAAAAAAAAAAAAAAA\"", false), ("at_hash", "", false), ("c_hash", "\"AAAAAAAAAAAAAAAAAAAAAA\"", false), ("c_hash", "", false), ("s_hash", "\"AAAAAAAAAAAAAAAAAAAAAA\"", false), ("nonce", "", false), ("nonce", "\"another\"", false)] {
+        let all = hashes.to_vec()
+        all.push((name.clone(), value.clone()))
+        let front = m.front(tx, [("code", "code-1"), ("access_token", ACCESS.clone()), ("token_type", "Bearer"), ("expires_in", "60"), ("id_token", m.signs(claims_with(all), .None)?), ("state", state.clone()), ("iss", ISSUER.clone())])?
+        assert (front is .Ok(_)) == ok
+    }
+}
+
+test "Basic RP: the answer of another provider, or of nobody (RFC 9207)" {
+    let m = mock()?
+    let tx = m.started(serotype.rp.AuthStartOptions {})?
+    let state = state_of(tx)
+    assert m.front(tx, [("code", "c"), ("state", state.clone()), ("iss", ISSUER.clone())])? is .Ok(_)
+    for iss in ["https://evil.example", "$ISSUER/", "HTTPS://OP.EXAMPLE"] {
+        assert m.front(tx, [("code", "c"), ("state", state.clone()), ("iss", iss.clone())])? is .Err(.Core(.IssuerMismatch))
+        // Errors are checked the same way, or a mix-up could hide behind one.
+        assert m.front(tx, [("error", "access_denied"), ("state", state.clone()), ("iss", iss.clone())])? is .Err(.Core(.IssuerMismatch))
+    }
+    assert m.front(tx, [("code", "c"), ("state", state)])? is .Err(.Core(.Missing(_)))
+    // The code never goes to another token endpoint than its own provider's.
+    let other = m.meta.clone()
+    other.issuer = "https://evil.example"
+    other.token_endpoint = .Some("https://evil.example/token")
+    assert (try { serotype.rp.build_token_exchange_request(m.client, other, tx, "c", .None, NOW, seed(1))? }) is .Err(.Core(.IssuerMismatch))
+}
+
+test "Basic RP: a refreshed ID Token belongs to the first one" {
+    // oidcc-client-test-refresh-token, -refresh-token-invalid-issuer, -refresh-token-invalid-sub
+    let m = mock()?
+    let tx = m.started(serotype.rp.AuthStartOptions {})?
+    let keys = m.jwks()?
+    let .Some(first) = serotype.rp.verify_token_response(m.client, m.meta, keys, tx, m.answers(tx, [])?, .None, NOW)?.id_token else { fail stop("no ID Token") }
+    for (name, value, ok) in [("iat", "${NOW + 1}", true), ("iss", "\"https://evil.example\"", false), ("sub", "\"mallory\"", false), ("aud", "\"c2\"", false), ("nonce", "\"another\"", false)] {
+        let r = m.answers(tx, [(name.clone(), value.clone())])?
+        assert ((try { serotype.rp.verify_refresh_token_response(m.client, m.meta, keys, first, r, NOW)? }) is .Ok(_)) == ok
+    }
+}
+
+// Config RP.
+
+test "Config RP: discovery is believed only about its own issuer" {
+    // oidcc-client-test-discovery-openid-config, -discovery-issuer-mismatch, -discovery-jwks-uri-keys
+    let m = mock()?
+    let doc = m.meta.to_json()
+    assert serotype.rp.build_discovery_request(m.client, ISSUER)?.url == "$ISSUER/.well-known/openid-configuration"
+    assert serotype.rp.accept_discovery_response(m.client, ISSUER, serotype.core.HttpResponse.json(200, doc))?.jwks_uri == .Some("$ISSUER/jwks")
+    for bad in [doc.replace("\"issuer\":\"$ISSUER\"", "\"issuer\":\"https://evil.example\""), doc.replace("\"token_endpoint\":\"https:", "\"token_endpoint\":\"http:"), doc.replace("\"jwks_uri\":\"https:", "\"jwks_uri\":\"file:"), "{}", "[]", ""] {
+        assert (try { serotype.rp.accept_discovery_response(m.client, ISSUER, serotype.core.HttpResponse.json(200, bad))? }) is .Err(_)
+    }
+}
+
+test "Config RP: key rotation is noticed by its kid, once a minute at most" {
+    // oidcc-client-test-signing-key-rotation, -kid-absent-single-jwks, -kid-absent-multiple-jwks
+    let m = mock()?
+    let cache = serotype.rp.JwksCache.new()
+    cache.accept_response(serotype.core.HttpResponse.json(200, m.jwks()?.to_public_json()?), NOW)?
+    let tx = m.started(serotype.rp.AuthStartOptions {})?
+    let rotated = m.clone()
+    rotated.keys = [ec_key(2)?, ec_key(1)?]
+    let answer = rotated.answers(tx, [])?
+    let missed: Result<serotype.rp.TokenExchangeResult, serotype.rp.RpError> = try { serotype.rp.verify_token_response(m.client, m.meta, cache.jwks, tx, answer, .None, NOW)? }
+    let .Err(e) = missed else { fail stop("an unknown key was accepted") }
+    assert cache.needs_refresh_after(e, NOW + 60) && !cache.needs_refresh_after(e, NOW + 59)
+    cache.accept_response(serotype.core.HttpResponse.json(200, rotated.jwks()?.to_public_json()?), NOW + 60)?
+    assert serotype.rp.verify_token_response(m.client, m.meta, cache.jwks, tx, answer, .None, NOW)?.id_token.is_some()
+    // A token of the old key is still good while the key is published.
+    assert serotype.rp.verify_token_response(m.client, m.meta, cache.jwks, tx, m.answers(tx, [])?, .None, NOW)?.id_token.is_some()
+
+    // Without a kid, every key that fits is tried.
+    let unnamed = serotype.jose.jwt_sign(serotype.jose.JwsHeader { alg: .ES256 }, claims_with([("nonce", quoted(nonce_of(tx)))]), ec_key(1)?)?
+    assert rotated.verdict(tx, token_response(unnamed))? == "accepted" && m.verdict(tx, token_response(unnamed))? == "accepted"
+}
+
+// Dynamic RP.
+
+test "Dynamic RP: WebFinger, then discovery, then registration" {
+    // oidcc-client-test-discovery-webfinger-acct, -discovery-webfinger-url, -dynamic-registration
+    let m = mock()?
+    for (user, resource) in [("alice@op.example", "acct:alice@op.example"), ("https://op.example/alice", "https://op.example/alice")] {
+        let q = serotype.rp.build_webfinger_request(m.client, user)?.query()?
+        assert q.get("resource") == .Some(resource.clone()) && q.get("rel") == .Some("http://openid.net/specs/connect/1.0/issuer")
+    }
+    let jrd = "{\"subject\":\"acct:alice@op.example\",\"links\":[{\"rel\":\"http://openid.net/specs/connect/1.0/issuer\",\"href\":\"$ISSUER\"}]}"
+    assert serotype.rp.accept_webfinger_response(m.client, serotype.core.HttpResponse.json(200, jrd))? == ISSUER
+    assert (try { serotype.rp.accept_webfinger_response(m.client, serotype.core.HttpResponse.json(200, jrd.replace("\"https:", "\"http:")))? }) is .Err(_)
+    let req = serotype.rp.build_registration_request(m.client, m.meta, serotype.core.ClientMetadata { redirect_uris: [REDIRECT.clone()] }, .None)?
+    assert req.url == "$ISSUER/register" && text(serotype.jose.json_object(req.body)?, "redirect_uris") == "[\"$REDIRECT\"]"
+    let made = serotype.rp.accept_registration_response(serotype.core.HttpResponse.json(201, "{\"client_id\":\"dyn\",\"client_secret\":\"$SECRET\",\"client_secret_expires_at\":0,\"redirect_uris\":[\"$REDIRECT\"]}"))?
+    assert made.client_id == "dyn" && made.client_secret.is_some()
+    assert (try { serotype.rp.accept_registration_response(serotype.core.HttpResponse.json(400, "{\"error\":\"invalid_redirect_uri\"}"))? }) is .Err(.Provider(_))
+}
+
+test "Dynamic RP: encrypted ID Tokens, signed and encrypted UserInfo" {
+    // oidcc-client-test-userinfo-signed
+    let m = mock()?
+    let own = serotype.jose.Jwk.generate(.P256, seed(70))?.with_kid("enc-1").with_use(.Enc)
+    m.client.client_decryption_keys = [own.clone()]
+    m.client.require_encrypted_id_token = true
+    let tx = m.started(serotype.rp.AuthStartOptions {})?
+    let signed = m.signs(claims_with([("nonce", quoted(nonce_of(tx)))]), .None)?
+    let head = serotype.jose.JweHeader { alg: .EcdhEsA256KW, enc: .A256GCM, kid: .Some("enc-1") }
+    let public = own.to_public()?
+    assert m.verdict(tx, token_response(serotype.jose.jwt_encrypt(head, signed, public, seed(71))?))? == "accepted"
+    // Encrypted to somebody else, tampered with, or not encrypted although it had to be.
+    let foreign = serotype.jose.jwt_encrypt(head, signed, serotype.jose.Jwk.generate(.P256, seed(72))?.with_kid("enc-1").to_public()?, seed(73))?
+    for token in [foreign, serotype.jose.jwt_encrypt(head, m.signs(claims_with([("nonce", "\"another\"")]), .None)?, public, seed(74))?, signed] { assert m.verdict(tx, token_response(token))? != "accepted" }
+
+    let about = m.signs(claims_with([("email", "\"alice@example.com\"")]), .None)?
+    let keys = m.jwks()?
+    for body in [about.clone(), serotype.jose.jwt_encrypt(head, about, public, seed(75))?] {
+        let r = serotype.core.HttpResponse { status: 200, headers: [serotype.core.Header { name: "Content-Type", value: "application/jwt" }], body: std.bytes.of_str(body) }
+        assert serotype.rp.verify_userinfo_response(m.client, m.meta, keys, "alice", r, NOW)?.email == .Some("alice@example.com")
+        assert (try { serotype.rp.verify_userinfo_response(m.client, m.meta, keys, "bob", r, NOW)? }) is .Err(.SubjectMismatch)
+        let forger = serotype.jose.Jwks.new([ec_key(9)?]).to_public_jwks()?
+        assert (try { serotype.rp.verify_userinfo_response(m.client, m.meta, forger, "alice", r, NOW)? }) is .Err(_)
+    }
+}
+
+// Form Post RP.
+
+test "Form Post RP: the response comes as a POST, and only so" {
+    let m = mock()?
+    let tx = m.started(serotype.rp.AuthStartOptions { response_mode: .Some(.FormPost) })?
+    let keys = m.jwks()?
+    let params = form_of([("code", "code-1"), ("state", state_of(tx)), ("iss", ISSUER.clone())])
+    let post = serotype.core.HttpRequest.post_form(REDIRECT, params)
+    assert serotype.rp.verify_authorization_callback(m.client, m.meta, keys, tx, .Request(post.clone()), NOW)?.code == .Some("code-1")
+    let get = serotype.core.HttpRequest.get(serotype.core.append_query(REDIRECT, params))
+    let twice = post.clone()
+    twice.body = std.bytes.of_str("${std.text.from_utf8_lossy(post.body)}&code=code-2")
+    for bad in [get, serotype.core.HttpRequest.post_form(REDIRECT, changed(params, "state", "x")), twice] { assert (try { serotype.rp.verify_authorization_callback(m.client, m.meta, keys, tx, .Request(bad.clone()), NOW)? }) is .Err(_) }
+}
+
+test "JARM RP: signed responses, and what is wrong with the rest" {
+    // fapi2-security-profile-final-client-test-ensure-jarm-*
+    let m = mock()?
+    let tx = m.started(serotype.rp.AuthStartOptions { response_mode: .Some(.Jwt) })?
+    let good = [("code", "\"code-1\""), ("state", quoted(state_of(tx)))]
+    assert m.front(tx, [("response", m.signs(claims_with(good.to_vec()), .None)?)])? is .Ok(r) && r.code == .Some("code-1")
+    for (name, value) in [("iss", "\"https://evil.example\""), ("iss", ""), ("aud", "\"c2\""), ("aud", ""), ("exp", "${NOW - 600}"), ("exp", ""), ("state", "\"x\""), ("state", "")] {
+        let all = good.to_vec()
+        all.push((name.clone(), value.clone()))
+        assert m.front(tx, [("response", m.signs(claims_with(all), .None)?)])? is .Err(_)
+    }
+    let unsigned = serotype.jose.jws_unsigned_compact(serotype.jose.JwsHeader { alg: .None }, std.bytes.of_str(claims_with(good.to_vec())))?
+    assert m.front(tx, [("response", unsigned)])? is .Err(_) && m.front(tx, [("code", "code-1"), ("state", state_of(tx)), ("iss", ISSUER.clone())])? is .Err(_)
+    let refused = m.front(tx, [("response", m.signs(claims_with([("error", "\"access_denied\""), ("state", quoted(state_of(tx)))]), .None)?)])?
+    assert refused is .Err(.Provider(e)) && e.code is .AccessDenied
+}
+
+// Logout RP.
+
+priv const LOGOUT_EVENT: str = "{\"http://schemas.openid.net/event/backchannel-logout\":{}}"
+
+pub fn Mock.logout_call(m: Mock, typ: Option<str>, changes: [(str, str)]) -> serotype.core.HttpRequest fails { serotype.jose.JoseError } {
+    let all: Vec<(str, str)> = [("sid", "\"s1\""), ("jti", "\"j1\""), ("events", LOGOUT_EVENT.clone())]
+    for x in changes { all.push(x.clone()) }
+    serotype.core.HttpRequest.post_form("https://rp.example/backchannel", form_of([("logout_token", m.signs(claims_with(all), typ)?)]))
+}
+
+test "Logout RP: the back channel" {
+    // oidcc-client-test-rp-backchannel-rpinitlogout and its -no-event, -with-nonce, -wrong-*
+    let m = mock()?
+    let keys = m.jwks()?
+    let seen = serotype.rp.JtiReplayCache.new(map_key(), 100)
+    let typ: Option<str> = .Some("logout+jwt")
+    let good = m.logout_call(typ, [])?
+    let told = serotype.rp.verify_backchannel_logout(m.client, m.meta, keys, mut seen, good, NOW)?
+    assert told.sub == .Some("alice") && told.sid == .Some("s1")
+    assert (try { serotype.rp.verify_backchannel_logout(m.client, m.meta, keys, mut seen, good, NOW)? }) is .Err(.Replayed)
+    // Either subject or session is enough, neither is not.
+    assert serotype.rp.verify_backchannel_logout(m.client, m.meta, keys, mut seen, m.logout_call(typ, [("jti", "\"j2\""), ("sub", "")])?, NOW)?.sub.is_none()
+    assert serotype.rp.verify_backchannel_logout(m.client, m.meta, keys, mut seen, m.logout_call(typ, [("jti", "\"j3\""), ("sid", "")])?, NOW)?.sid.is_none()
+    let n: u64 = 10
+    for changes in [
+        [("sub", ""), ("sid", "")].to_vec(), [("nonce", "\"n\"")].to_vec(), [("events", "")].to_vec(), [("events", "{}")].to_vec(), [("events", "{\"http://schemas.openid.net/event/backchannel-logout\":1}")].to_vec(), [("jti", "")].to_vec(),
+        [("iss", "\"https://evil.example\"")].to_vec(), [("aud", "\"c2\"")].to_vec(), [("iat", "")].to_vec(), [("exp", "${NOW - 600}")].to_vec(),
+    ] {
+        n += 1
+        let all: Vec<(str, str)> = [("jti", "\"j$n\"")]
+        for x in changes { all.push(x.clone()) }
+        let call = m.logout_call(typ, all)?
+        assert (try { serotype.rp.verify_backchannel_logout(m.client, m.meta, keys, mut seen, call, NOW)? }) is .Err(_)
+    }
+    for wrong in [Option.Some("JWT"), .Some("at+jwt"), .None] {
+        let call = m.logout_call(wrong, [("jti", "\"j90\"")])?
+        assert (try { serotype.rp.verify_backchannel_logout(m.client, m.meta, keys, mut seen, call, NOW)? }) is .Err(_)
+    }
+    assert serotype.rp.logout_response(.None).status == 200 && serotype.rp.logout_response(.Some(.Replayed)).status == 400 && serotype.rp.logout_response(.Some(.Replayed)).is_no_store()
+}
+
+test "Logout RP: the front channel, and logging out at the provider" {
+    // oidcc-client-test-rp-frontchannel-rpinitlogout, oidcc-client-test-rp-init-logout
+    let m = mock()?
+    let tx = m.started(serotype.rp.AuthStartOptions {})?
+    let signed_in = serotype.rp.verify_token_response(m.client, m.meta, m.jwks()?, tx, m.answers(tx, [("sid", "\"s1\"")])?, .None, NOW)?
+    let .Some(session) = signed_in.id_token else { fail stop("no ID Token") }
+    for (query, ends) in [("iss=https%3A%2F%2Fop.example&sid=s1", true), ("iss=https%3A%2F%2Fop.example&sid=s2", false)] {
+        assert serotype.rp.verify_frontchannel_logout(m.meta, session, serotype.core.HttpRequest.get("https://rp.example/front?$query"), true)? == ends
+    }
+    for query in ["iss=https%3A%2F%2Fevil.example&sid=s1", "sid=s1", ""] { assert (try { serotype.rp.verify_frontchannel_logout(m.meta, session, serotype.core.HttpRequest.get("https://rp.example/front?$query"), true)? }) is .Err(_) }
+    let q = serotype.core.HttpRequest.get(serotype.rp.build_logout_url(m.client, m.meta, .Some(session.clone()), .Some("https://rp.example/bye"), .Some("s-1"))?).query()?
+    for (name, value) in [("id_token_hint", session.token.clone()), ("client_id", "c1"), ("post_logout_redirect_uri", "https://rp.example/bye"), ("state", "s-1")] { assert q.get(name) == .Some(value.clone()) }
+}
+
+// FAPI 2.0 RP.
+
+pub fn Mock.begun(m: Mock) -> Result<(serotype.rp.AuthRequestPlan, serotype.rp.AuthTransaction), serotype.rp.RpError> { try { serotype.rp.build_authorization_request(m.client, m.meta, serotype.rp.AuthStartOptions {}, NOW, seed(80))? } }
+
+test "FAPI 2.0 RP: it pushes, proves its key, and takes no weaker tokens" {
+    // fapi2-security-profile-final-client-test-*
+    let m = mock()?
+    m.meta.id_token_signing_alg_values_supported = ["ES256", "RS256"]
+    m.client.security_profile = .Fapi2
+    m.client.auth_method = .PrivateKeyJwt
+    m.client.client_signing_key = .Some(ec_key(60)?)
+    assert m.begun() is .Err(.NotAllowed(_))
+    let key = ed_key(61)?
+    m.client.dpop_key = .Some(key.clone())
+    let .Ok(got) = m.begun() else { fail stop("refused") }
+    let .Push(req) = got.0.clone() else { fail stop("not pushed") }
+    let form = req.form()?
+    let assertion = claims_of(form.get("client_assertion") ?? "")?
+    assert req.url == "$ISSUER/par" && form.get("code_challenge_method") == .Some("S256") && form.get("response_type") == .Some("code") && text(assertion, "iss") == "c1" && text(assertion, "sub") == "c1" && text(assertion, "aud") == ISSUER && text(assertion, "jti") != ""
+
+    let tx = got.1.clone()
+    let asking = serotype.rp.build_token_exchange_request(m.client, m.meta, tx, "code-1", .Some("server-nonce"), NOW, seed(81))?
+    let dpop = asking.header("DPoP")? ?? ""
+    let (head, claims) = (header_of(dpop)?, claims_of(dpop)?)
+    assert text(head, "typ") == "dpop+jwt" && text(head, "alg") == "EdDSA" && text(claims, "htm") == "POST" && text(claims, "htu") == "$ISSUER/token" && text(claims, "nonce") == "server-nonce" && !text(head, "jwk").contains("\"d\"")
+    // A bearer token, an ID Token of the wrong algorithm, and one bound to another key.
+    let plain = m.answers(tx, [])?
+    assert m.verdict(tx, plain)? == serotype.rp.RpError.KeyBindingMismatch.message()
+    let bound = plain.clone()
+    bound.body = std.bytes.of_str(body_text(plain).replace("Bearer", "DPoP"))
+    assert m.verdict(tx, bound)? == "accepted"
+    // fapi2-security-profile-final-client-test-token-type-case-insensitivity
+    let shouted = plain.clone()
+    shouted.body = std.bytes.of_str(body_text(plain).replace("Bearer", "dPOP"))
+    assert m.verdict(tx, shouted)? == "accepted"
+    let weak = serotype.jose.jwt_sign(serotype.jose.JwsHeader { alg: .RS256, kid: rsa_key()?.kid.clone() }, claims_with([("nonce", quoted(nonce_of(tx)))]), rsa_key()?)?
+    m.keys.push(rsa_key()?)
+    let by_rsa = token_response(weak)
+    by_rsa.body = std.bytes.of_str(body_text(by_rsa).replace("Bearer", "DPoP"))
+    assert m.verdict(tx, by_rsa)? != "accepted"
+    // The nonce challenge asks for one more try, and says with what.
+    let challenge = serotype.core.HttpResponse.json(400, "{\"error\":\"use_dpop_nonce\"}")
+    challenge.add_header("DPoP-Nonce", "next-nonce")?
+    let keys = m.jwks()?
+    let again = try { serotype.rp.verify_token_response(m.client, m.meta, keys, tx, challenge, .None, NOW)? }
+    assert again is .Err(.UseDpopNonce(nonce)) && nonce == "next-nonce"
+}

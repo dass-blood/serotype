@@ -1,0 +1,70 @@
+name: CI
+
+# Nothing in the ignored files is built or tested here, and a change to them alone should not take up four
+# runners. The site has its own workflow. If a job here is ever made a required check, drop the list under
+# pull_request: a check that never starts blocks the merge.
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+      - LICENSE
+      - assets/**
+      - docs/**
+      - site/**
+      - .github/ISSUE_TEMPLATE/**
+      - .github/workflows/pages.yml
+  pull_request:
+    paths-ignore:
+      - "**.md"
+      - LICENSE
+      - assets/**
+      - docs/**
+      - site/**
+      - .github/ISSUE_TEMPLATE/**
+      - .github/workflows/pages.yml
+  workflow_dispatch:
+  # release.yml runs all of this before it builds anything.
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Also in release.yml.
+  BLOOD_VERSION: "0.0.26"
+
+jobs:
+  test:
+    name: Test ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Every system Blood has a release for.
+        include:
+          - { target: linux-x86_64, os: ubuntu-latest }
+          - { target: linux-arm64, os: ubuntu-24.04-arm }
+          - { target: macos-arm64, os: macos-latest }
+          # Blood calls this one experimental.
+          - { target: windows-x86_64, os: windows-latest, exe: .exe }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blood
+        with:
+          version: ${{ env.BLOOD_VERSION }}
+      # From the root these cover all seven packages.
+      - run: blood check --all-errors
+      - run: blood lint
+      - run: blood test
+      - name: Build the demo
+        run: blood build serotype.demo.main -o build/serotype-demo${{ matrix.exe }}
+      - name: Start the demo
+        run: ./build/serotype-demo${{ matrix.exe }} --help

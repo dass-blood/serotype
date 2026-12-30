@@ -1,0 +1,75 @@
+/// The hashes that bind OpenID Connect artifacts together: `at_hash`, `c_hash` and `s_hash`, pairwise
+/// subjects, and the session state of OpenID Connect Session Management.
+namespace serotype.core
+
+/// Base64url of the left half of the hash of `value` (OpenID Connect Core §3.1.3.6), where the hash
+/// is that of the ID Token's `alg`. EdDSA uses SHA-512, the hash inside Ed25519.
+pub fn compute_oidc_hash(value: str, alg: serotype.jose.JwsAlg) -> str fails { OidcError } {
+    let digest: Vec<u8> = match alg.hash_len() {
+        32 => std.slice.to_vec(std.crypto.sha256(value))
+        48 => std.slice.to_vec(std.crypto.sha384(value))
+        64 => std.slice.to_vec(std.crypto.sha512(value))
+        _ => fail .Unsupported("hash of an unsigned token")
+    }
+    serotype.jose.base64url_encode(digest.view_of()[..digest.len() / 2])
+}
+
+/// Checks `at_hash`, `c_hash` or `s_hash` in constant time.
+pub fn verify_oidc_hash(value: str, expected: str, alg: serotype.jose.JwsAlg) fails { OidcError } {
+    if !std.crypto.ct_eq(std.bytes.of_str(compute_oidc_hash(value, alg)?), std.bytes.of_str(expected)) { fail .HashMismatch }
+}
+
+/// The sector of a client: the host of its `sector_identifier_uri`, or the one host all its
+/// `redirect_uris` share. Several hosts without a sector URI have no sector
+/// (OpenID Connect Core §8.1).
+pub fn sector_identifier(sector_identifier_uri: Option<str>, redirect_uris: Vec<str>) -> str fails { OidcError } {
+    if sector_identifier_uri is .Some(uri) { return secure_url(uri, "sector_identifier_uri", false)?.host }
+    let host: Option<str> = .None
+    for uri in redirect_uris {
+        let h = strict_url(uri, "redirect_uri")?.host
+        if h.is_empty() || (host is .Some(first) && first != h) { fail .Missing("sector_identifier_uri") }
+        host = .Some(h)
+    }
+    let .Some(h) = host else { fail .Missing("sector_identifier_uri") }
+    h
+}
+
+/// A pairwise `sub`: HMAC-SHA-256 under a provider secret of at least 32 bytes over the sector and the
+/// local account, each length-prefixed so no two pairs collide.
+pub fn pairwise_sub(sector: str, local_sub: str, secret: [u8]) -> str fails { OidcError } {
+    if secret.len() < 32 { fail .Invalid("pairwise secret") }
+    let input: Vec<u8> = []
+    for part in [sector.clone(), local_sub.clone()] {
+        input.push_u32_be(part.len().to_u32())
+        input.push_bytes(part)
+    }
+    serotype.jose.base64url_encode(std.crypto.hmac_sha256(secret, input))
+}
+
+/// The construction OpenID Connect Core §8.1 gives as its first example,
+/// `SHA-256(sector || local_sub || salt)`, for providers that already issue such subjects.
+pub fn pairwise_sub_sha256(sector: str, local_sub: str, salt: [u8]) -> str {
+    let input: Vec<u8> = []
+    input.push_bytes(sector)
+    input.push_bytes(local_sub)
+    input.push_bytes(salt)
+    serotype.jose.base64url_encode(std.crypto.sha256(input))
+}
+
+/// What a session state speaks for: the client, the origin of its page, and the provider's opaque
+/// browser state cookie.
+pub struct SessionBinding { pub client_id: str, pub origin: str, pub op_browser_state: str }
+
+/// `session_state` (OpenID Connect Session Management §3.2):
+/// `base64url(SHA-256(client_id " " origin " " opbs " " salt)) "." salt`.
+pub fn session_state(b: SessionBinding, salt: str) -> str {
+    let digest = std.crypto.sha256("${b.client_id} ${b.origin} ${b.op_browser_state} $salt")
+    "${serotype.jose.base64url_encode(digest)}.$salt"
+}
+
+/// Whether `state` is current for this client, origin and browser state.
+pub fn verify_session_state(b: SessionBinding, state: str) -> bool {
+    let at = state.find(".") ?? state.len()
+    if at + 1 >= state.len() { return false }
+    std.crypto.ct_eq(std.bytes.of_str(session_state(b, state[at + 1..])), std.bytes.of_str(state))
+}

@@ -1,0 +1,219 @@
+/// What the provider remembers, as ports: four services an application implements over its own
+/// database. `Ports.Memory` is a complete implementation that keeps everything in this process.
+///
+/// Every operation must be atomic. The ones that answer yes or no decide a race: of two requests that
+/// use the same code or refresh token at once, exactly one may hear yes. All keys of codes, tokens and
+/// handles are hashes already. `StoreError` means the store could not answer; it must never mean no.
+namespace serotype.op
+
+// What is stored.
+
+/// What the user, or for client credentials the client, allowed. Every code and token of one
+/// authorization shares it, and `grant_id` revokes them all at once: it is the family of the refresh
+/// tokens too.
+pub struct GrantContext {
+    pub grant_id: str
+    pub client_id: str
+    /// The provider's own identifier of the user, not the one the client sees. None for a token of the
+    /// client itself.
+    pub sub: Option<str> = .None
+    pub scopes: Vec<str> = []
+    pub claims: serotype.core.ClaimsRequest = serotype.core.ClaimsRequest {}
+    pub auth_time: Option<i64> = .None
+    pub acr: Option<str> = .None
+    pub amr: Vec<str> = []
+    /// The session the user was in. Its end revokes the grant, unless it has `offline_access`.
+    pub session_id: Option<str> = .None
+}
+
+/// What a token is bound to: a DPoP key (`jkt`) or a client certificate (`x5t#S256`).
+@derive(Eq)
+pub struct TokenBinding { pub jkt: Option<str> = .None, pub x5t_s256: Option<str> = .None }
+
+pub struct CodeRecord {
+    pub grant: GrantContext
+    pub redirect_uri: str
+    pub nonce: Option<str> = .None
+    /// S256 is the only method.
+    pub code_challenge: Option<str> = .None
+    pub dpop_jkt: Option<str> = .None
+    pub expires_at: i64
+    /// A used code stays, so that a second use can be recognized and answered by revoking the grant.
+    pub used: bool = false
+    /// When the store may forget it: once every token it could have led to is dead.
+    pub keep_until: i64
+}
+
+pub struct AccessRecord {
+    pub grant: GrantContext
+    pub binding: TokenBinding = TokenBinding {}
+    pub issued_at: i64
+    pub expires_at: i64
+}
+
+pub struct RefreshRecord {
+    pub grant: GrantContext
+    /// `jkt` binds this token only for a public client (RFC 9449 §5); for any client it means the
+    /// access tokens must stay bound.
+    pub binding: TokenBinding = TokenBinding {}
+    pub issued_at: i64
+    pub expires_at: i64
+    /// Replaced by a newer one. Seeing it again means one of the two holders is a thief.
+    pub used: bool = false
+}
+
+/// A pushed authorization request (RFC 9126), checked and with any request object opened.
+pub struct PushedRecord { pub client_id: str, pub params: serotype.core.Params, pub signed: bool, pub expires_at: i64 }
+
+/// How a user authenticated, as the login page reports it.
+pub struct Authentication {
+    pub sub: str
+    pub auth_time: i64
+    pub acr: Option<str> = .None
+    pub amr: Vec<str> = []
+    pub session_id: Option<str> = .None
+}
+
+@derive(Copy, Eq)
+pub enum PendingKind { Device, Ciba }
+
+/// A device or CIBA request waiting for its user.
+pub struct PendingRecord {
+    pub kind: PendingKind
+    pub client_id: str
+    pub scopes: Vec<str>
+    /// The device flow's code as the user means it: see `serotype.core.normalize_user_code`.
+    pub user_code: Option<str> = .None
+    /// CIBA: who has to approve.
+    pub sub: Option<str> = .None
+    pub acr_values: Vec<str> = []
+    pub binding_message: Option<str> = .None
+    pub delivery_mode: serotype.core.CibaDeliveryMode = .Poll
+    pub notification_token: Option<std.Redacted<str>> = .None
+    pub progress: serotype.core.PendingGrant
+    /// Set together with `progress.decision` when the user approves.
+    pub approval: Option<Authentication> = .None
+}
+
+/// The answer to one poll of a pending request.
+pub enum PollAnswer {
+    Unknown
+    /// `authorization_pending`, `slow_down`, `expired_token` or `access_denied`.
+    NotYet { error: serotype.core.OAuthError }
+    /// Approved, and deleted from the store in the same step.
+    Ready { record: PendingRecord }
+}
+
+pub struct Session {
+    pub session_id: str
+    pub sub: str
+    pub auth_time: i64
+    pub acr: Option<str> = .None
+    pub amr: Vec<str> = []
+    pub expires_at: i64
+    /// The clients that got tokens in this session, and have to hear of its end.
+    pub clients: Vec<str> = []
+}
+
+/// What a user has allowed a client, across sessions.
+pub struct Consent {
+    pub sub: str
+    pub client_id: str
+    pub scopes: Vec<str>
+    /// Claims asked for one by one with the `claims` parameter.
+    pub claims: Vec<str> = []
+    pub granted_at: i64
+}
+
+pub struct UserRecord {
+    pub sub: str
+    pub username: str
+    /// None for a user who signs in some other way.
+    pub password: Option<PasswordVerifier> = .None
+    /// `sub` in here is ignored.
+    pub claims: serotype.core.StandardClaims
+}
+
+// The ports.
+
+pub shareable service ClientStore {
+    fn find_client(client_id: str) -> Option<RegisteredClient> fails { StoreError };
+    fn save_client(client: RegisteredClient) fails { StoreError };
+    /// Also forgets the consents given to it.
+    fn remove_client(client_id: str) fails { StoreError };
+}
+
+pub shareable service GrantStore {
+    fn save_code(key: str, code: CodeRecord) fails { StoreError };
+    fn find_code(key: str) -> Option<CodeRecord> fails { StoreError };
+    /// Marks the code used. False when it already was, or is gone.
+    fn use_code(key: str) -> bool fails { StoreError };
+
+    fn save_pushed(key: str, request: PushedRecord) fails { StoreError };
+    fn find_pushed(key: str) -> Option<PushedRecord> fails { StoreError };
+    /// Deletes the request. False when it is gone already.
+    fn use_pushed(key: str) -> bool fails { StoreError };
+
+    /// False, saving nothing, when the grant has been revoked meanwhile.
+    fn save_access(key: str, token: AccessRecord) -> bool fails { StoreError };
+    /// None once it or its grant has been revoked.
+    fn find_access(key: str) -> Option<AccessRecord> fails { StoreError };
+    fn revoke_access(key: str) fails { StoreError };
+
+    /// False, saving nothing, when the grant has been revoked meanwhile.
+    fn save_refresh(key: str, token: RefreshRecord) -> bool fails { StoreError };
+    fn find_refresh(key: str) -> Option<RefreshRecord> fails { StoreError };
+    /// Marks the token used. False when it already was, or is gone.
+    fn use_refresh(key: str) -> bool fails { StoreError };
+
+    /// Revokes every code and token of the grant, and refuses new ones until `until`.
+    fn revoke_grant(grant_id: str, until: i64) fails { StoreError };
+    /// Revokes every grant of the session that lacks `offline_access`, in the same way.
+    fn revoke_session(session_id: str, until: i64) fails { StoreError };
+
+    /// False when the user code is taken.
+    fn save_pending(key: str, request: PendingRecord) -> bool fails { StoreError };
+    fn find_pending(key: str) -> Option<PendingRecord> fails { StoreError };
+    /// The key of the live device request with this normalized user code.
+    fn find_user_code(user_code: str, now: i64) -> Option<str> fails { StoreError };
+    /// Records the user's decision, a refusal when `approval` is none. False unless the request was
+    /// live and undecided.
+    fn decide_pending(key: str, approval: Option<Authentication>, now: i64) -> bool fails { StoreError };
+    /// Runs `serotype.core.PendingGrant.poll` on the record and keeps its outcome.
+    fn poll_pending(key: str, now: i64) -> PollAnswer fails { StoreError };
+    fn remove_pending(key: str) fails { StoreError };
+
+    /// Records that `jti` was seen in `namespace`. False when it was seen before and has not expired:
+    /// the caller refuses the message then.
+    fn consume_jti(scope: str, jti: str, expires_at: i64, now: i64) -> bool fails { StoreError };
+    /// Forgets everything that expired. Call it from time to time.
+    fn prune(now: i64) fails { StoreError };
+}
+
+pub shareable service SessionStore {
+    fn save_session(session: Session) fails { StoreError };
+    /// Expired ones too; the caller compares `expires_at`.
+    fn find_session(session_id: str) -> Option<Session> fails { StoreError };
+    /// Adds a client to the session. False when the session is gone.
+    fn join_session(session_id: str, client_id: str) -> bool fails { StoreError };
+    /// Removes the session and returns it; none when someone else did.
+    fn end_session(session_id: str) -> Option<Session> fails { StoreError };
+    fn find_consent(sub: str, client_id: str) -> Option<Consent> fails { StoreError };
+    /// Replaces any earlier one.
+    fn save_consent(consent: Consent) fails { StoreError };
+    fn revoke_consent(sub: str, client_id: str) fails { StoreError };
+}
+
+pub shareable service UserStore {
+    fn find_user(sub: str) -> Option<UserRecord> fails { StoreError };
+    /// By user name, or whatever else users type to say who they are.
+    fn find_login(login: str) -> Option<UserRecord> fails { StoreError };
+    /// By a `login_hint_token`, whose form is between the provider and its clients (CIBA Core §7.1).
+    /// None unless the token is genuine.
+    fn find_hint_token(token: str, now: i64) -> Option<UserRecord> fails { StoreError };
+    /// Remembers whom a pairwise subject stands for.
+    fn save_subject(subject: str, sub: str) fails { StoreError };
+    fn find_subject(subject: str) -> Option<str> fails { StoreError };
+}
+
+pub bundle Ports = { ClientStore, GrantStore, SessionStore, UserStore }

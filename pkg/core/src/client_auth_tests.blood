@@ -1,0 +1,157 @@
+namespace serotype.core
+
+priv const NOW: i64 = 1_800_000_000
+
+priv fn secret(text: str) -> std.Redacted<str> { std.Redacted.new(text.clone()) }
+
+priv fn token_request(params: Vec<Param>) -> HttpRequest { HttpRequest.post_form("https://op.example/token", Params { items: params.clone() }) }
+
+priv fn param(name: str, value: str) -> Param { Param { name: name.clone(), value: value.clone() } }
+
+priv fn ec_key(seed: u8) -> serotype.jose.Jwk fails { serotype.jose.JoseError } { serotype.jose.Jwk.generate(.P256, Vec.filled<u8>(32, seed))? }
+
+test "client_secret_basic: the RFC 6749 §2.3.1 example and every awkward character" {
+    assert client_secret_basic("s6BhdRkqt3", secret("7Fjfp0ZBr1KtDRbnfVdmIw")) == "Basic czZCaGRSa3F0Mzo3RmpmcDBaQnIxS3REUmJuZlZkbUl3"
+    for (id, pw) in [("a:b", "c:d:e"), ("a b", "p+q r"), ("é", "ü%&=\"'\n"), ("https://rp.example/?x=1", "%3A"), ("id", "")] {
+        let value = client_secret_basic(id, secret(pw))
+        let (got_id, got_pw) = parse_client_secret_basic(value)?
+        assert got_id == id && got_pw == pw
+    }
+    // A colon in the identifier cannot shift the boundary.
+    assert std.text.from_utf8(std.enc.base64_decode_vec(client_secret_basic("a:b", secret("c"))[6..], .Standard)?)? == "a%3Ab:c"
+}
+
+test "client_secret_basic: malformed values" {
+    for bad in ["", "Basic", "Basic ", "Basic !!!", "Bearer abc", "Basic YWJj", "Basic OnB3", "Basic ${std.enc.base64_str("a:%zz", .Standard)}", "Basic /zo="] {
+        assert (try { parse_client_secret_basic(bad)? }) is .Err(OAuthError { code: .InvalidClient, .. })
+    }
+    assert parse_client_secret_basic("bAsIc YTpi")?.0 == "a"
+}
+
+test "extract: each method on its own" {
+    let basic = token_request([param("grant_type", "x")])
+    basic.add_header("Authorization", client_secret_basic("c1", secret("s")))?
+    let a = extract_client_auth(basic)?
+    assert a.client_id() == "c1" && a.matches(.ClientSecretBasic) && !a.matches(.ClientSecretPost) && !a.matches(.None)
+    let post = extract_client_auth(token_request([param("client_id", "c1"), param("client_secret", "s")]))?
+    assert post.client_id() == "c1" && post.matches(.ClientSecretPost)
+    let none = extract_client_auth(token_request([param("client_id", "c1")]))?
+    assert none is .None(_) && none.matches(.None) && !none.matches(.ClientSecretBasic)
+    let mtls = token_request([param("client_id", "c1")])
+    mtls.client_cert = .Some([1, 2, 3])
+    assert extract_client_auth(mtls)? is .Tls { client_id, thumbprint } && client_id == "c1" && thumbprint == cert_thumbprint([1u8, 2, 3])
+    let jwt = new_client_assertion(AssertionParams { client_id: "c1", audience: "a", jti: "j", now_epoch: NOW }, .ES256, ec_key(1)?)?
+    let form = Params.new()
+    add_client_assertion(mut form, "c1", jwt)
+    let signed = extract_client_auth(HttpRequest.post_form("https://op.example/token", form))?
+    assert signed.client_id() == "c1" && signed.matches(.PrivateKeyJwt) && signed.matches(.ClientSecretJwt) && !signed.matches(.None)
+    // Without client_id the assertion still names the client, and with a certificate it stays the method.
+    let bare = token_request([param("client_assertion_type", CLIENT_ASSERTION_TYPE), param("client_assertion", jwt)])
+    bare.client_cert = .Some([1])
+    assert extract_client_auth(bare)?.client_id() == "c1"
+}
+
+test "extract: more than one method is refused, even when they agree" {
+    let jwt = new_client_assertion(AssertionParams { client_id: "c1", audience: "a", jti: "j", now_epoch: NOW }, .ES256, ec_key(1)?)?
+    let both = token_request([param("client_id", "c1"), param("client_secret", "s")])
+    both.add_header("Authorization", client_secret_basic("c1", secret("s")))?
+    let post_and_jwt = token_request([param("client_id", "c1"), param("client_secret", "s"), param("client_assertion_type", CLIENT_ASSERTION_TYPE), param("client_assertion", jwt)])
+    let basic_and_jwt = token_request([param("client_assertion_type", CLIENT_ASSERTION_TYPE), param("client_assertion", jwt)])
+    basic_and_jwt.add_header("Authorization", client_secret_basic("c1", secret("s")))?
+    for r in [both, post_and_jwt, basic_and_jwt] { assert (try { extract_client_auth(r)? }) is .Err(OAuthError { code: .InvalidRequest, .. }) }
+}
+
+test "extract: mismatched, misplaced and repeated credentials" {
+    let mismatch = token_request([param("client_id", "c2")])
+    mismatch.add_header("Authorization", client_secret_basic("c1", secret("s")))?
+    let in_url = token_request([param("client_id", "c1")])
+    in_url.url = "https://op.example/token?client_secret=s"
+    let twice = token_request([param("client_id", "c1"), param("client_id", "c1")])
+    let get = token_request([param("client_id", "c1")])
+    get.method = .Get
+    let two_headers = token_request([])
+    two_headers.add_header("Authorization", client_secret_basic("c1", secret("s")))?
+    two_headers.add_header("authorization", client_secret_basic("c1", secret("s")))?
+    let kind_only = token_request([param("client_id", "c1"), param("client_assertion_type", CLIENT_ASSERTION_TYPE)])
+    for r in [mismatch, in_url, twice, get, two_headers, kind_only, token_request([]), token_request([param("client_secret", "s")])] {
+        assert (try { extract_client_auth(r)? }) is .Err(OAuthError { code: .InvalidRequest, .. })
+    }
+    for r in [token_request([param("client_assertion_type", "saml"), param("client_assertion", "a.b.c")]), token_request([param("client_assertion_type", CLIENT_ASSERTION_TYPE), param("client_assertion", "a.b.c")])] {
+        assert (try { extract_client_auth(r)? }) is .Err(OAuthError { code: .InvalidClient, .. })
+    }
+}
+
+test "client secrets: comparison, and no leak through Show" {
+    verify_client_secret(secret("abc"), secret("abc"))?
+    for (a, b) in [("abc", "abd"), ("abc", "ab"), ("", ""), ("", "x"), ("x", "")] { assert (try { verify_client_secret(secret(a), secret(b))? }) is .Err(OAuthError { code: .InvalidClient, .. }) }
+    assert !"${secret("hunter2")}".contains("hunter2")
+}
+
+priv fn assertion_policy(method: ClientAuthMethod) -> AssertionPolicy {
+    AssertionPolicy { client_id: "c1", method, allowed_algs: serotype.jose.JWS_ALGS.to_vec(), audiences: ["https://op.example", "https://op.example/token"], now_epoch: NOW }
+}
+
+priv fn assertion_with(claims: str) -> str fails { serotype.jose.JoseError } {
+    serotype.jose.jwt_sign(serotype.jose.JwsHeader { alg: .ES256 }, claims, ec_key(1)?)?
+}
+
+test "private_key_jwt: accepted, and refused for every broken claim" {
+    let keys = serotype.jose.Jwks.of(ec_key(1)?.to_public()?)
+    let p = AssertionParams { client_id: "c1", audience: "https://op.example/token", jti: "j1", now_epoch: NOW }
+    let v = verify_client_assertion(new_client_assertion(p, .ES256, ec_key(1)?)?, keys, assertion_policy(.PrivateKeyJwt))?
+    assert v.client_id == "c1" && v.jti == "j1" && v.expires_at == NOW + 60
+    let good = "\"iss\":\"c1\",\"sub\":\"c1\",\"aud\":\"https://op.example\",\"jti\":\"j\",\"exp\":${NOW + 60}"
+    let _ = verify_client_assertion(assertion_with("{$good}")?, keys, assertion_policy(.PrivateKeyJwt))?
+    for (from, to) in [
+        ("\"iss\":\"c1\"", "\"iss\":\"c2\""), ("\"sub\":\"c1\"", "\"sub\":\"c2\""), ("\"iss\"", "\"iss2\""), ("\"sub\"", "\"sub2\""), ("\"aud\"", "\"aud2\""), ("https://op.example", "https://op.example/"),
+        ("\"jti\"", "\"jti2\""), ("\"j\"", "\"\""), ("\"exp\"", "\"exp2\""), ("${NOW + 60}", "${NOW - 61}"), ("${NOW + 60}", "${NOW + 661}"),
+    ] {
+        let broken = assertion_with("{$good}".replace(from, to))?
+        assert (try { verify_client_assertion(broken, keys, assertion_policy(.PrivateKeyJwt))? }) is .Err(OAuthError { code: .InvalidClient, .. })
+    }
+    let stranger = new_client_assertion(p, .ES256, ec_key(2)?)?
+    assert (try { verify_client_assertion(stranger, keys, assertion_policy(.PrivateKeyJwt))? }) is .Err(_)
+}
+
+test "private_key_jwt: a single audience when the profile wants one" {
+    let keys = ec_key(1)?.to_public()?
+    let two = assertion_with("{\"iss\":\"c1\",\"sub\":\"c1\",\"aud\":[\"https://op.example\",\"https://evil.example\"],\"jti\":\"j\",\"exp\":${NOW + 60}}")?
+    assert (try { verify_client_assertion(two, keys, assertion_policy(.PrivateKeyJwt))? }) is .Ok(_)
+    let p = assertion_policy(.PrivateKeyJwt)
+    p.require_single_audience = true
+    assert (try { verify_client_assertion(two, keys, p)? }) is .Err(_)
+}
+
+test "client_secret_jwt: HMAC only, with a long enough secret, and never confused with private_key_jwt" {
+    let long = secret("a client secret of at least 32 bytes!")
+    let p = AssertionParams { client_id: "c1", audience: "https://op.example", jti: "j1", now_epoch: NOW }
+    let jwt = new_client_assertion(p, .HS256, client_secret_key(long)?)?
+    assert verify_client_assertion(jwt, client_secret_key(long)?, assertion_policy(.ClientSecretJwt))?.jti == "j1"
+    let key = client_secret_key(long)?
+    let other = client_secret_key(secret("another client secret, 32 bytes or more"))?
+    let ec = ec_key(1)?
+    let short = client_secret_key(secret("short"))?
+    assert (try { verify_client_assertion(jwt, other, assertion_policy(.ClientSecretJwt))? }) is .Err(_)
+    assert (try { verify_client_assertion(jwt, key, assertion_policy(.PrivateKeyJwt))? }) is .Err(OAuthError { code: .InvalidClient, .. })
+    let signed = new_client_assertion(p, .ES256, ec_key(1)?)?
+    assert (try { verify_client_assertion(signed, ec, assertion_policy(.ClientSecretJwt))? }) is .Err(_)
+    assert (try { verify_client_assertion(signed, ec, assertion_policy(.ClientSecretBasic))? }) is .Err(_)
+    assert (try { new_client_assertion(p, .HS256, short)? }) is .Err(.Jose(.WeakKey(_)))
+    assert (try { new_client_assertion(AssertionParams { client_id: "c1", audience: "a", jti: "", now_epoch: NOW }, .ES256, ec)? }) is .Err(.Missing("jti"))
+}
+
+test "mTLS: certificate-bound tokens and registered certificates" {
+    let der: Vec<u8> = [1, 2, 3, 4]
+    let bound = json_doc(std.bytes.of_str("{\"cnf\":${cert_confirmation(der)}}"))?
+    verify_cert_binding(bound, .Some(der.clone()))?
+    assert (try { verify_cert_binding(bound, .Some([9]))? }) is .Err(OAuthError { code: .InvalidToken, .. })
+    assert (try { verify_cert_binding(bound, .None)? }) is .Err(_)
+    for bad in ["{}", "{\"cnf\":{}}", "{\"cnf\":{\"x5t#S256\":1}}", "{\"cnf\":{\"jkt\":\"x\"}}"] {
+        let claims = json_doc(std.bytes.of_str(bad))?
+        assert (try { verify_cert_binding(claims, .Some(der.clone()))? }) is .Err(_)
+    }
+    let k = ec_key(1)?.to_public()?
+    assert !is_registered_certificate(serotype.jose.Jwks.of(k.clone()), der)
+    k.x5c = [std.enc.base64_str(der, .Standard)]
+    assert is_registered_certificate(serotype.jose.Jwks.of(k.clone()), der) && !is_registered_certificate(serotype.jose.Jwks.of(k), [1u8])
+}

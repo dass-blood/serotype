@@ -1,0 +1,160 @@
+/// Making tokens.
+namespace serotype.op
+
+/// When nothing of a grant issued now can be alive any more: how long its revocation has to be
+/// remembered.
+priv fn grant_horizon(config: Config, now: i64) -> i64 {
+    let longest = config.refresh_token_ttl_secs
+    if config.access_token_ttl_secs > longest { longest = config.access_token_ttl_secs }
+    after(now, std.u64.saturating_add(longest, std.u64.saturating_add(config.code_ttl_secs, 1)))
+}
+
+/// Issues an access token, an opaque handle whose meaning stays in the store.
+priv fn issue_access_token(config: Config, grant: GrantContext, binding: TokenBinding, now: i64, mut rng: serotype.core.Entropy) -> str needs { GrantStore } fails { StoreError, serotype.core.OAuthError } {
+    let token = rng.token()
+    let saved = GrantStore.save_access(handle_key(token), AccessRecord { grant: grant.clone(), binding: binding.clone(), issued_at: now, expires_at: after(now, config.access_token_ttl_secs) })?
+    if !saved { fail bad_grant("the grant was revoked") }
+    token
+}
+
+priv fn issue_refresh_token(grant: GrantContext, binding: TokenBinding, now: i64, expires_at: i64, mut rng: serotype.core.Entropy) -> str needs { GrantStore } fails { StoreError, serotype.core.OAuthError } {
+    let token = rng.token()
+    if !GrantStore.save_refresh(handle_key(token), RefreshRecord { grant: grant.clone(), binding: binding.clone(), issued_at: now, expires_at })? { fail bad_grant("the grant was revoked") }
+    token
+}
+
+// ID Tokens.
+
+/// What an ID Token says besides who the user is.
+priv struct IdTokenParts {
+    nonce: Option<str> = .None
+    /// Hashed into `at_hash`, `c_hash` and `s_hash`.
+    access_token: Option<str> = .None
+    code: Option<str> = .None
+    state: Option<str> = .None
+    /// The claims of the scopes go into the token itself: for `response_type=id_token`, where there is
+    /// no UserInfo request to fetch them (OpenID Connect Core §5.4).
+    with_scope_claims: bool = false
+    /// CIBA push: the request the token answers, and the refresh token next to it.
+    auth_req_id: Option<str> = .None
+    refresh_token: Option<str> = .None
+}
+
+/// The claims this provider writes itself, whatever a user's record or a request says.
+priv const PROTOCOL_CLAIMS: [str; 18] = [
+    "iss", "sub", "aud", "exp", "iat", "nbf", "jti", "auth_time", "nonce", "acr", "amr", "azp", "sid", "at_hash", "c_hash", "s_hash", "cnf", "events",
+]
+
+priv fn is_protocol_claim(name: str) -> bool {
+    for p in PROTOCOL_CLAIMS {
+        if p == name { return true }
+    }
+    false
+}
+
+priv fn user_of(grant: GrantContext) -> UserRecord needs { UserStore } fails { StoreError, serotype.core.OAuthError } {
+    let .Some(sub) = grant.sub else { fail bad_grant("the grant has no user") }
+    let .Some(user) = UserStore.find_user(sub)? else { fail bad_grant("the user no longer exists") }
+    user
+}
+
+/// Signs an ID Token for the client, and encrypts it when the client registered for that.
+priv fn issue_id_token(server: Server, client: RegisteredClient, grant: GrantContext, parts: IdTokenParts, now: i64, mut rng: serotype.core.Entropy) -> str needs { UserStore } fails { StoreError, serotype.core.OAuthError, serotype.core.OidcError } {
+    let c = server.config
+    let user = user_of(grant)?
+    let sub = client_subject(client, c, user.sub)?
+    if client.subject_type is .Pairwise { UserStore.save_subject(sub, user.sub)? }
+    let alg = client.id_token_alg
+    let w = serotype.jose.JsonWriter.new()
+    w.str("iss", c.issuer)
+    w.str("sub", sub)
+    w.str("aud", client.client_id)
+    w.int("exp", after(now, c.id_token_ttl_secs))
+    w.int("iat", now)
+    w.opt_int("auth_time", grant.auth_time)
+    w.opt_str("nonce", parts.nonce)
+    w.opt_str("acr", grant.acr)
+    w.some_strs("amr", grant.amr)
+    if grant.session_id is .Some(id) { w.str("sid", client_sid(client, c, id)) }
+    for (name, value) in [("at_hash", parts.access_token.clone()), ("c_hash", parts.code.clone()), ("s_hash", parts.state.clone()), (serotype.core.CIBA_RT_HASH_CLAIM, parts.refresh_token.clone())] {
+        if value is .Some(text) { w.str(name, serotype.core.compute_oidc_hash(text, alg)?) }
+    }
+    w.opt_str(serotype.core.CIBA_AUTH_REQ_ID_CLAIM, parts.auth_req_id)
+    let scopes: Vec<str> = if parts.with_scope_claims { grant.scopes.clone() } else { [] }
+    write_user_claims(mut w, user, scopes, grant.claims.id_token)?
+    let encryption = response_encryption(client.metadata.id_token_encrypted_response_alg, client.metadata.id_token_encrypted_response_enc)?
+    protect(server, client, w.finish(), alg, encryption, mut rng)?
+}
+
+/// Adds the claims of `user` that `scopes` and `requested` release, and none this provider writes
+/// itself.
+priv fn write_user_claims(mut w: serotype.jose.JsonWriter, user: UserRecord, scopes: Vec<str>, requested: Vec<serotype.core.ClaimEntry>) fails { serotype.core.OidcError } {
+    let released = user.claims.release(scopes, requested.map { r => r.name.clone() })?
+    let doc = serotype.jose.json_object(std.bytes.of_str(released)) catch { e => fail jose_failure(e) }
+    if doc is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !is_protocol_claim(keys[i]) { w.value(keys[i], values[i]) }
+        }
+    }
+}
+
+// Protecting what goes to a client.
+
+@derive(Copy)
+priv struct ResponseEncryption { alg: serotype.jose.JweAlg, enc: serotype.jose.JweEnc }
+
+/// What the client registered; `A128CBC-HS256` when it named only the key algorithm.
+priv fn response_encryption(alg: Option<str>, enc: Option<str>) -> Option<ResponseEncryption> fails { serotype.core.OidcError } {
+    let .Some(name) = alg else { return .None }
+    try { .Some(ResponseEncryption { alg: serotype.jose.JweAlg.parse(name)?, enc: serotype.jose.JweEnc.parse(enc ?? "A128CBC-HS256")? }) } catch { e => fail jose_failure(e) }
+}
+
+/// Signs `claims` as a JWT with `alg`, and nests it in a JWE when `encryption` says so.
+priv fn protect(server: Server, client: RegisteredClient, claims: str, alg: serotype.jose.JwsAlg, encryption: Option<ResponseEncryption>, mut rng: serotype.core.Entropy) -> str fails { serotype.core.OidcError } {
+    let key = if alg.is_symmetric() { serotype.core.client_secret_key(client_secret(client)?)? } else { server.keys.signing_key(alg)? }
+    let signed = serotype.jose.jwt_sign(serotype.jose.JwsHeader { alg, typ: .Some("JWT"), kid: key.kid.clone() }, claims, key) catch { e => fail jose_failure(e) }
+    let .Some(e) = encryption else { return signed }
+    let recipient = recipient_key(client, e)?
+    serotype.jose.jwt_encrypt(serotype.jose.JweHeader { alg: e.alg, enc: e.enc, kid: recipient.kid.clone() }, signed, recipient, rng.bytes()) catch { x => fail jose_failure(x) }
+}
+
+/// Encrypts `claims` without signing them, for a client that registered only encryption.
+priv fn encrypt_plain(client: RegisteredClient, claims: str, e: ResponseEncryption, mut rng: serotype.core.Entropy) -> str fails { serotype.core.OidcError } {
+    let recipient = recipient_key(client, e)?
+    serotype.jose.jwe_encrypt_compact(serotype.jose.JweHeader { alg: e.alg, enc: e.enc, kid: recipient.kid.clone() }, std.bytes.of_str(claims), recipient, rng.bytes()) catch { x => fail jose_failure(x) }
+}
+
+priv fn client_secret(client: RegisteredClient) -> std.Redacted<str> fails { serotype.core.OidcError } {
+    let .Some(secret) = client.client_secret else { fail .Missing("client_secret") }
+    secret.clone()
+}
+
+priv fn recipient_key(client: RegisteredClient, e: ResponseEncryption) -> serotype.jose.Jwk fails { serotype.core.OidcError } {
+    if e.alg.is_symmetric() { return serotype.core.client_secret_encryption_key(client_secret(client)?, e.alg, e.enc)? }
+    client.keys.find_encryption_key(e.alg, e.enc) catch { x => fail jose_failure(x) }
+}
+
+// Token responses.
+
+/// The tokens of one token response.
+priv struct IssuedTokens {
+    access_token: str
+    binding: TokenBinding
+    expires_in: u64
+    refresh_token: Option<str> = .None
+    id_token: Option<str> = .None
+    scopes: Vec<str>
+}
+
+priv fn token_type(binding: TokenBinding) -> str { if binding.jkt.is_some() { "DPoP" } else { "Bearer" } }
+
+priv fn token_response(t: IssuedTokens) -> serotype.core.HttpResponse {
+    let w = serotype.jose.JsonWriter.new()
+    w.str("access_token", t.access_token)
+    w.str("token_type", token_type(t.binding))
+    w.uint("expires_in", t.expires_in)
+    w.opt_str("refresh_token", t.refresh_token)
+    if !t.scopes.is_empty() { w.str("scope", std.text.join(t.scopes, " ")) }
+    w.opt_str("id_token", t.id_token)
+    serotype.core.HttpResponse.json(200, w.finish())
+}

@@ -1,0 +1,328 @@
+/// Authorization requests and responses that travel as more than plain query parameters: signed
+/// request objects (RFC 9101), pushed requests (RFC 9126), signed responses (JARM), and the
+/// `form_post` response mode.
+namespace serotype.core
+
+// Request objects (RFC 9101, OpenID Connect Core §6).
+
+pub const REQUEST_OBJECT_TYP: str = "oauth-authz-req+jwt"
+
+/// Parameters whose value is JSON, not text, inside a request object.
+priv fn is_json_param(name: str) -> bool { name == "claims" || name == "authorization_details" || name == "client_metadata" }
+
+/// A decimal number and nothing around it.
+priv fn decimal(text: str) -> Option<u64> {
+    let bytes = std.bytes.of_str(text)
+    let at: u64 = 0
+    let n: Option<u64> = try { .Some(std.bytes.parse_u64(bytes, 10, mut at)?) } catch { std.Malformed => .None, std.Overflow => .None }
+    if at == bytes.len() { n } else { .None }
+}
+
+/// Writes request parameters as claims: numbers and JSON values in their own type, repeated
+/// `resource` values as an array.
+priv fn write_params(mut w: serotype.jose.JsonWriter, params: Params) fails { OidcError } {
+    let done: Vec<str> = []
+    for p in params.items {
+        if done.contains(p.name) { continue }
+        done.push(p.name.clone())
+        let all = params.get_all(p.name)
+        if all.len() > 1 {
+            if p.name != REPEATABLE[0] && p.name != REPEATABLE[1] { fail .Invalid(p.name.clone()) }
+            w.strs(p.name, all)
+        } else if is_json_param(p.name) {
+            let v = try { std.json.Doc.parse_bytes_with(std.bytes.of_str(p.value), std.json.ParseOptions { max_depth: 32, surrogates: .Reject })?.to_value() } catch { std.json.Bad { .. } => fail .Invalid(p.name.clone()) }
+            w.value(p.name, v)
+        } else if p.name == "max_age" || p.name == "requested_expiry" {
+            let .Some(n) = decimal(p.value) else { fail .Invalid(p.name.clone()) }
+            w.uint(p.name, n)
+        } else { w.str(p.name, p.value) }
+    }
+}
+
+/// Reads claims back as request parameters, leaving out the claims that belong to the JWT itself.
+priv fn params_of_claims(claims: std.json.Value, jwt_claims: Vec<str>) -> Params fails { OidcError } {
+    let out = Params.new()
+    if claims is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if jwt_claims.contains(keys[i]) { continue }
+            match values[i] {
+                .Str(s) => if !s.is_empty() { out.add(keys[i], s) }
+                .Null => fail .Invalid(keys[i].clone())
+                .List(items) => if is_json_param(keys[i]) { out.add(keys[i], values[i].encode()) } else {
+                    if keys[i] != REPEATABLE[0] && keys[i] != REPEATABLE[1] { fail .Invalid(keys[i].clone()) }
+                    for item in items.view_of() {
+                        let .Some(s) = item.as_str() else { fail .Invalid(keys[i].clone()) }
+                        out.add(keys[i], s)
+                    }
+                }
+                _ => out.add(keys[i], values[i].encode())
+            }
+        }
+    }
+    out
+}
+
+pub struct RequestObject {
+    pub client_id: str
+    /// The provider's issuer identifier.
+    pub audience: str
+    /// The authorization request parameters, `client_id` and `response_type` among them.
+    pub params: Params
+    pub now_epoch: i64
+    pub lifetime_secs: i64 = 300
+    pub jti: Option<str> = .None
+}
+
+/// Signs a request object. It must hold neither `request` nor `request_uri` (RFC 9101 §4).
+pub fn RequestObject.sign(r: RequestObject, alg: serotype.jose.JwsAlg, key: serotype.jose.Jwk) -> str fails { OidcError } {
+    for name in ["request", "request_uri", "iss", "aud", "exp", "nbf", "iat", "jti"] {
+        if r.params.has(name) { fail .Invalid(name.clone()) }
+    }
+    if r.params.get("client_id") is .Some(id) && id != r.client_id { fail .Invalid("client_id") }
+    let w = serotype.jose.JsonWriter.new()
+    w.str("iss", r.client_id)
+    w.str("aud", r.audience)
+    w.int("iat", r.now_epoch)
+    w.int("nbf", r.now_epoch)
+    w.int("exp", std.i64.saturating_add(r.now_epoch, r.lifetime_secs))
+    w.opt_str("jti", r.jti)
+    if !r.params.has("client_id") { w.str("client_id", r.client_id) }
+    write_params(mut w, r.params)?
+    try { serotype.jose.jwt_sign(serotype.jose.JwsHeader { alg, typ: .Some(REQUEST_OBJECT_TYP), kid: key.kid.clone() }, w.finish(), key)? } catch { e => fail .Jose(e) }
+}
+
+/// Encrypts a signed request object to one of the provider's encryption keys (RFC 9101 §6.1).
+pub fn encrypt_request_object(signed: str, header: serotype.jose.JweHeader, recipient: serotype.jose.Jwk, entropy: [u8]) -> str fails { OidcError } {
+    try { serotype.jose.jwt_encrypt(header, signed, recipient, entropy)? } catch { e => fail .Jose(e) }
+}
+
+/// The provider's decryption keys and what it accepts in the encryption layer.
+pub struct Decryption { pub keys: serotype.jose.Jwks, pub policy: serotype.jose.JwePolicy }
+
+pub struct RequestObjectPolicy {
+    pub client_id: str
+    pub issuer: str
+    pub allowed_algs: Vec<serotype.jose.JwsAlg>
+    pub now_epoch: i64
+    pub clock_skew_secs: i64 = 60
+    /// OpenID Connect Core leaves `iss`, `aud` and `exp` optional; RFC 9101 and FAPI want them. Clear
+    /// only for old clients.
+    pub require_claims: bool = true
+    /// FAPI 2.0 Message Signing: `nbf` required, no older than an hour, and `exp` within an hour of it.
+    pub require_nbf: bool = false
+    /// Requires `typ: oauth-authz-req+jwt` instead of also accepting `JWT` or nothing.
+    pub require_typ: bool = false
+    /// OpenID Connect Core §6.1 lets parameters outside the object fill gaps. RFC 9101 §5 forbids it, and
+    /// so does this default: only signed parameters count.
+    pub combine_outer: bool = false
+}
+
+/// A signed request that passed: the parameters to act on, and what the caller needs to refuse a second
+/// use. Without a `jti` the token itself has to serve as the replay key.
+pub struct VerifiedRequest { pub params: Params, pub jti: Option<str>, pub expires_at: Option<i64> }
+
+priv fn bad_request_object(why: str) -> OAuthError { OAuthError.new(.InvalidRequestObject, why) }
+
+/// Verifies a request object, signed or signed-then-encrypted, and returns the parameters to act on.
+///
+/// `outer` are the parameters next to it in the request: their `client_id` must be the object's, and
+/// their `response_type`, if any, must agree. Every failure is `invalid_request_object`, except a
+/// disagreement with `outer`, which is `invalid_request`.
+pub fn verify_request_object<K: serotype.jose.KeySource>(token: str, keys: K, outer: Params, p: RequestObjectPolicy, decryption: Option<Decryption>) -> Params fails { OAuthError } {
+    open_request_object(token, keys, outer, p, decryption)?.params
+}
+
+/// `verify_request_object` with the `jti` and `exp` of the object, for a caller that refuses replays.
+pub fn open_request_object<K: serotype.jose.KeySource>(token: str, keys: K, outer: Params, p: RequestObjectPolicy, decryption: Option<Decryption>) -> VerifiedRequest fails { OAuthError } {
+    let policy = serotype.jose.JwtValidationPolicy {
+        allowed_algs: p.allowed_algs.clone(), now_epoch: p.now_epoch, clock_skew_secs: p.clock_skew_secs, require_exp: p.require_claims,
+        expected_issuer: if p.require_claims { .Some(p.client_id.clone()) } else { .None },
+        expected_audience: if p.require_claims { .Some(p.issuer.clone()) } else { .None },
+        required_typ: if p.require_typ { .Some(REQUEST_OBJECT_TYP) } else { .None },
+    }
+    let v = open_jwt(token, keys, policy, decryption) catch { e => fail bad_request_object("request object: ${e.message()}") }
+    // An ID Token, logout token or proof signed with the same key must not pass as a request.
+    if v.header.typ is .Some(t) && !serotype.jose.media_type_eq(t, REQUEST_OBJECT_TYP) && !serotype.jose.media_type_eq(t, "JWT") { fail bad_request_object("unexpected request object type") }
+    let c = v.claims
+    if c.iss is .Some(iss) && iss != p.client_id { fail bad_request_object("iss is not the client") }
+    if !c.aud.is_empty() && !c.aud.contains(p.issuer) { fail bad_request_object("aud is not this issuer") }
+    if p.require_nbf {
+        let .Some(nbf) = c.nbf else { fail bad_request_object("missing nbf") }
+        let .Some(exp) = c.exp else { fail bad_request_object("missing exp") }
+        if std.i64.saturating_sub(p.now_epoch, nbf) > 3600 + p.clock_skew_secs { fail bad_request_object("nbf is too old") }
+        if std.i64.saturating_sub(exp, nbf) > 3600 { fail bad_request_object("lifetime is too long") }
+    }
+    let inner = params_of_claims(c.all, ["iss", "aud", "exp", "nbf", "iat", "jti", "sub"]) catch { e => fail bad_request_object("request object: ${e.message()}") }
+    if inner.has("request") || inner.has("request_uri") { fail bad_request_object("nested request object") }
+    let .Some(client_id) = inner.get("client_id") else { fail bad_request_object("missing client_id") }
+    if client_id != p.client_id { fail bad_request_object("client_id is not the client") }
+    if !(outer.get("client_id") is .Some(id) && id == client_id) { fail bad_request("client_id does not match the request object") }
+    if outer.get("response_type") is .Some(t) && inner.get("response_type") is .Some(u) {
+        if ResponseType.parse(t)? != ResponseType.parse(u)? { fail bad_request("response_type does not match the request object") }
+    }
+    if p.combine_outer {
+        for x in outer.items {
+            if x.name != "request" && x.name != "request_uri" && !inner.has(x.name) { inner.add(x.name, x.value) }
+        }
+    }
+    VerifiedRequest { params: inner, jti: c.jti, expires_at: c.exp }
+}
+
+/// Verifies a JWT that may be nested in a JWE, by the number of its parts.
+priv fn open_jwt<K: serotype.jose.KeySource>(token: str, keys: K, policy: serotype.jose.JwtValidationPolicy, decryption: Option<Decryption>) -> serotype.jose.VerifiedJwt fails { serotype.jose.JoseError } {
+    let dots: u64 = 0
+    for c in std.bytes.of_str(token) {
+        if c == '.' { dots += 1 }
+    }
+    if dots == 4 && decryption is .Some(d) { return serotype.jose.jwt_decrypt_verify(token, d.keys, d.policy, keys, policy)?.inner }
+    serotype.jose.jwt_verify(token, keys, policy)?
+}
+
+// Pushed authorization requests (RFC 9126).
+
+/// The form of the `request_uri` values this package creates.
+pub const PAR_URI_PREFIX: str = "urn:ietf:params:oauth:request_uri:"
+
+@derive(Eq)
+pub struct ParResponse { pub request_uri: str, pub expires_in: u64 }
+
+/// A single-use reference no one can guess, from at least 16 random bytes.
+pub fn ParResponse.new(entropy: [u8], expires_in: u64) -> ParResponse fails { OidcError } {
+    if entropy.len() < 16 { fail .Invalid("request_uri entropy") }
+    ParResponse { request_uri: "$PAR_URI_PREFIX${serotype.jose.base64url_encode(entropy)}", expires_in }
+}
+
+pub fn ParResponse.to_json(r: ParResponse) -> str {
+    let w = serotype.jose.JsonWriter.new()
+    w.str("request_uri", r.request_uri)
+    w.uint("expires_in", r.expires_in)
+    w.finish()
+}
+
+/// `201 Created`, never stored.
+pub fn ParResponse.to_response(r: ParResponse) -> HttpResponse { HttpResponse.json(201, r.to_json()) }
+
+pub fn ParResponse.parse(json: [u8]) -> ParResponse fails { OidcError } {
+    let v = json_doc(json)?
+    let .Some(request_uri) = str_field(v, "request_uri")? else { fail .Missing("request_uri") }
+    let .Some(expires_in) = uint_field(v, "expires_in")? else { fail .Missing("expires_in") }
+    if request_uri.is_empty() || expires_in == 0 { fail .Invalid("PAR response") }
+    ParResponse { request_uri, expires_in }
+}
+
+/// RFC 9126 §2.1: a pushed request must not itself use `request_uri`.
+pub fn check_pushed_request(form: Params) fails { OAuthError } {
+    if form.has("request_uri") { fail bad_request("request_uri is not allowed in a pushed request") }
+    let _ = form.require("client_id")?
+}
+
+/// The authorization URL after a push: `client_id` and `request_uri` and nothing else.
+pub fn pushed_authorization_url(authorization_endpoint: str, client_id: str, response: ParResponse) -> str {
+    let p = Params.new()
+    p.add("client_id", client_id)
+    p.add("request_uri", response.request_uri)
+    append_query(authorization_endpoint, p)
+}
+
+// Signed authorization responses (JARM).
+
+pub struct JarmResponse {
+    pub issuer: str
+    pub client_id: str
+    /// `code`, `state` and the rest, or the `error` parameters of `OAuthError.to_params`.
+    pub params: Params
+    pub now_epoch: i64
+    /// JARM §2.1 recommends no more than ten minutes.
+    pub lifetime_secs: i64 = 120
+}
+
+/// Signs an authorization response; the result is the value of the `response` parameter.
+pub fn JarmResponse.sign(r: JarmResponse, alg: serotype.jose.JwsAlg, key: serotype.jose.Jwk) -> str fails { OidcError } {
+    let w = serotype.jose.JsonWriter.new()
+    w.str("iss", r.issuer)
+    w.str("aud", r.client_id)
+    w.int("exp", std.i64.saturating_add(r.now_epoch, r.lifetime_secs))
+    for p in r.params.items {
+        if p.name == "iss" && p.value == r.issuer { continue }
+        if p.name == "iss" || p.name == "aud" || p.name == "exp" { fail .Invalid(p.name.clone()) }
+        w.str(p.name, p.value)
+    }
+    try { serotype.jose.jwt_sign(serotype.jose.JwsHeader { alg, typ: .Some("JWT"), kid: key.kid.clone() }, w.finish(), key)? } catch { e => fail .Jose(e) }
+}
+
+pub struct JarmPolicy {
+    pub issuer: str
+    pub client_id: str
+    pub allowed_algs: Vec<serotype.jose.JwsAlg>
+    pub now_epoch: i64
+    pub clock_skew_secs: i64 = 60
+}
+
+/// Verifies the `response` parameter (JARM §2.4): issuer, audience, expiry and signature. An error
+/// response comes back as `OidcError.OAuth`, and only after it was authenticated. The caller still
+/// compares `state`.
+pub fn verify_jarm<K: serotype.jose.KeySource>(token: str, keys: K, p: JarmPolicy, decryption: Option<Decryption>) -> Params fails { OidcError } {
+    let out = open_jarm(token, keys, p, decryption)?
+    response_outcome(out)?
+    out
+}
+
+/// `verify_jarm` that returns an error response as parameters too, so `state` can be compared first;
+/// `response_outcome` then raises it.
+pub fn open_jarm<K: serotype.jose.KeySource>(token: str, keys: K, p: JarmPolicy, decryption: Option<Decryption>) -> Params fails { OidcError } {
+    let policy = serotype.jose.JwtValidationPolicy {
+        allowed_algs: p.allowed_algs.clone(), now_epoch: p.now_epoch, clock_skew_secs: p.clock_skew_secs,
+        expected_issuer: .Some(p.issuer.clone()), expected_audience: .Some(p.client_id.clone()),
+    }
+    let v = open_jwt(token, keys, policy, decryption) catch { e => fail .Jose(e) }
+    params_of_claims(v.claims.all, ["iss", "aud", "exp", "iat", "nbf", "jti"])?
+}
+
+/// Fails with the protocol error when the parameters are an error response.
+pub fn response_outcome(params: Params) fails { OidcError } {
+    if params.get("error") is .Some(code) {
+        fail .OAuth(OAuthError { code: ErrorCode.parse(code), description: params.get("error_description"), uri: params.get("error_uri") })
+    }
+}
+
+/// RFC 9207: an `iss` in the response must be the issuer the request went to. `required` is the
+/// provider's `authorization_response_iss_parameter_supported`.
+pub fn check_response_issuer(params: Params, expected_issuer: str, required: bool) fails { OidcError } {
+    match params.get("iss") {
+        .None => if required { fail .Missing("iss") }
+        .Some(iss) => if !same_issuer(iss, expected_issuer) { fail .IssuerMismatch }
+    }
+}
+
+// Sending the response to the client.
+
+priv const SUBMIT_SCRIPT: str = "document.forms[0].submit()"
+
+/// The self-submitting page of OAuth 2.0 Form Post Response Mode. Every value is escaped, and the
+/// action must be an `http` or `https` URL so it can never be a script.
+pub fn form_post_html(redirect_uri: str, params: Params) -> str fails { OidcError } {
+    let u = strict_url(redirect_uri, "redirect_uri")?
+    if !(u.scheme == "https" || u.scheme == "http") { fail .BadUrl("redirect_uri") }
+    let fields = ""
+    for p in params.items { fields.push("<input type=\"hidden\" name=\"${html_escape(p.name)}\" value=\"${html_escape(p.value)}\"/>\n") }
+    "<!DOCTYPE html>\n<html>\n<head><meta charset=\"utf-8\"/><title>Submit This Form</title></head>\n<body>\n<form method=\"post\" action=\"${html_escape(redirect_uri)}\">\n$fields<noscript><button type=\"submit\">Continue</button></noscript>\n</form>\n<script>$SUBMIT_SCRIPT</script>\n</body>\n</html>\n"
+}
+
+/// The authorization response as HTTP, by the mode in force. For the `.jwt` modes `params` is just
+/// `response`, holding the JWT of `JarmResponse.sign`. The form page comes with a policy that lets
+/// its one script run and nothing else.
+pub fn authorization_response(redirect_uri: str, mode: ResponseMode, params: Params) -> HttpResponse fails { OidcError } {
+    if mode.is_jwt() && !(params.items.len() == 1 && params.has("response")) { fail .Invalid("JARM response parameters") }
+    match mode {
+        .Query | .QueryJwt | .Jwt => HttpResponse.redirect(append_query(redirect_uri, params))?
+        .Fragment | .FragmentJwt => HttpResponse.redirect(append_fragment(redirect_uri, params))?
+        .FormPost | .FormPostJwt => {
+            let r = HttpResponse { status: 200, headers: [Header { name: "Content-Type", value: "text/html;charset=UTF-8" }], body: std.bytes.of_str(form_post_html(redirect_uri, params)?) }
+            let hash = std.enc.base64_str(std.crypto.sha256(SUBMIT_SCRIPT), .Standard)
+            r.add_header("Content-Security-Policy", "default-src 'none'; script-src 'sha256-$hash'; base-uri 'none'")?
+            r.add_header("Referrer-Policy", "no-referrer")?
+            r.set_no_store()
+            r
+        }
+    }
+}

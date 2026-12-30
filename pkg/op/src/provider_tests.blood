@@ -1,0 +1,175 @@
+/// The provider's own documents and keys, passwords, certificates, and the store in memory.
+namespace serotype.op
+
+test "discovery says what each profile allows" {
+    for profile in [serotype.core.SecurityProfile.Standard, .Strict, .Fapi2] {
+        let config = op_config()
+        config.security_profile = profile
+        let server = op_server(config)?
+        let m = build_discovery_metadata(server)
+        let read = serotype.core.ProviderMetadata.accept(std.bytes.of_str(m.to_json()), ISSUER, false)?
+        assert read.issuer == ISSUER && read.supports_pkce_s256() && read.code_challenge_methods_supported == ["S256"] && read.authorization_response_iss_parameter_supported == .Some(true)
+        assert !read.id_token_signing_alg_values_supported.contains("none") && read.subject_types_supported == ["public", "pairwise"] && read.registration_endpoint.is_none()
+        assert read.supports_response_type(.IdToken) == (profile is .Standard) && read.supports_response_type(.CodeIdToken) == !(profile is .Fapi2) && read.supports_client_auth(.ClientSecretBasic) == !(profile is .Fapi2) && read.supports_client_auth(.PrivateKeyJwt)
+    }
+}
+
+test "WebFinger finds the issuer for its own users" {
+    provide { Ports.Memory(new_state()) } {
+        let server = op_server(op_config())?
+        let client = serotype.rp.Config.new("c1", REDIRECT, map_key())
+        for id in ["alice@op.example", "https://op.example/alice"] {
+            assert serotype.rp.accept_webfinger_response(client, sent(server, serotype.rp.build_webfinger_request(client, id)?, 1))? == ISSUER
+        }
+        let other = serotype.rp.build_webfinger_request(client, "alice@elsewhere.example")?
+        other.url = other.url.replace("https://elsewhere.example/", "$ISSUER/")
+        assert sent(server, other, 2).status == 404 && sent(server, serotype.core.HttpRequest.get("$ISSUER/.well-known/webfinger"), 3).status == 400
+    }
+}
+
+test "key rotation: a new kid makes the client fetch the keys again, a retired key still verifies" {
+    provide { Ports.Memory(new_state()) } {
+        let p = pair(op_config(), client_metadata())?
+        let cache = serotype.rp.JwksCache.new()
+        cache.accept_response(sent(p.server, serotype.rp.build_jwks_request(p.meta)?, 1), NOW)?
+        let before = login(p, serotype.rp.AuthStartOptions {}, 100)?
+
+        let rotated = p.clone()
+        rotated.server = Server.new(op_config(), KeyRing.new([ec_key(2)?, ed_key(1)?], [ec_key(1)?], [])?)?
+        let (plan, tx) = serotype.rp.build_authorization_request(p.client, p.meta, serotype.rp.AuthStartOptions { response_type: .CodeIdToken }, NOW, seed(2))?
+        let .Received(params) = authorized(rotated, plan, 10)? else { fail serotype.rp.RpError.StateMismatch }
+        let kid = serotype.rp.token_kid(params.get("id_token") ?? "")
+        assert kid.is_some() && !cache.needs_refresh(kid, NOW + 10) && cache.needs_refresh(kid, NOW + 60)
+        let missed: Result<serotype.rp.CallbackResult, serotype.rp.RpError> = try { serotype.rp.verify_authorization_callback(p.client, p.meta, cache.jwks, tx, .Received(params.clone()), NOW)? }
+        assert missed is .Err(e) && cache.needs_refresh_after(e, NOW + 60) && !cache.needs_refresh_after(e, NOW + 10)
+        cache.accept_response(sent(rotated.server, serotype.rp.build_jwks_request(p.meta)?, 3), NOW + 60)?
+        assert serotype.rp.verify_authorization_callback(p.client, p.meta, cache.jwks, tx, .Received(params), NOW)?.id_token.is_some() && !cache.needs_refresh(kid, NOW + 1000)
+
+        // The provider takes its own old token as a hint until the old key is gone for good.
+        let .Some(old) = before.tokens.id_token else { fail serotype.rp.RpError.NonceMismatch }
+        let url = serotype.rp.build_logout_url(p.client, p.meta, .Some(old), .None, .None)?
+        let forgetful = Server.new(op_config(), KeyRing.new([ec_key(2)?], [], [])?)?
+        assert answered(forgetful.handle(serotype.core.HttpRequest.get(url), .Some("session-alice"), NOW, seed(4))).status == 400
+        assert rotated.server.handle(serotype.core.HttpRequest.get(url), .Some("session-alice"), NOW, seed(4)) is .LoggedOut { .. }
+    }
+}
+
+test "only public keys leave the key ring, and only private ones enter" {
+    provide { Ports.Memory(new_state()) } {
+        let published = body_text(sent(op_server(op_config())?, serotype.core.HttpRequest.get("$ISSUER/jwks"), 1))
+        assert published.contains("\"x\"") && !published.contains("\"d\"") && !"${op_keys()?}".contains(ec_key(1)?.kid ?? "?")
+        assert serotype.jose.Jwks.parse(std.bytes.of_str(published))?.keys.len() == 3
+        let public = serotype.jose.Jwks.new([ec_key(1)?]).to_public_jwks()?.keys[0].clone()
+        assert (try { KeyRing.new([public], [], [])? }) is .Err(_) && (try { KeyRing.new([], [], [])? }) is .Err(_)
+        let one = ec_key(1)?
+        assert (try { KeyRing.new([one.clone(), one], [], [])? }) is .Err(_)
+        let symmetric = serotype.core.client_secret_key(std.Redacted.new(SECRET.clone()))?
+        assert (try { KeyRing.new([symmetric], [], [])? }) is .Err(_)
+    }
+}
+
+test "a server that cannot be safe does not start" {
+    for spoil in [0u64, 1, 2, 3] {
+        let config = op_config()
+        if spoil == 0 { config.issuer = "http://op.example" } else if spoil == 1 { config.issuer = "$ISSUER?x=1" } else if spoil == 2 { config.pairwise_salt = std.Redacted.new(Vec.filled<u8>(31, 1)) } else { config.code_ttl_secs = 0 }
+        let keys = op_keys()?
+        assert (try { Server.new(config, keys)? }) is .Err(_)
+    }
+}
+
+test "passwords" {
+    provide { Ports.Memory(new_state()) } {
+        let cost = PasswordCost { mem_kib: 64, iterations: 1 }
+        let good = std.Redacted.new("correct horse")
+        let v = PasswordVerifier.new(good, seed(1), cost)?
+        assert v.matches(good) && !v.matches(std.Redacted.new("correct horsf")) && "$v" == "PasswordVerifier(<REDACTED>)"
+        assert v.hash != PasswordVerifier.new(good, seed(2), cost)?.hash
+        assert (try { PasswordVerifier.new(good, [1u8, 2, 3], cost)? }) is .Err(_) && (try { PasswordVerifier.new(std.Redacted.new(""), seed(1), cost)? }) is .Err(_)
+        assert authenticate_password("alice", good, cost)?.is_none() && authenticate_password("nobody", good, cost)?.is_none()
+    }
+    let state = MemoryState.new(map_key())
+    let user = alice()
+    let cost = PasswordCost { mem_kib: 64, iterations: 1 }
+    user.password = .Some(PasswordVerifier.new(std.Redacted.new("correct horse"), seed(1), cost)?)
+    state.add_user(user)
+    provide { Ports.Memory((move state).shared()) } {
+        assert authenticate_password("alice", std.Redacted.new("correct horse"), cost)? is .Some(u) && u.sub == "alice-1"
+        assert authenticate_password("alice", std.Redacted.new("wrong"), cost)?.is_none()
+    }
+}
+
+/// A certificate authority with this name, and a client certificate from it.
+priv fn certificates(name: str) -> (Vec<u8>, Vec<u8>) fails { tls.CertWriteError } {
+    let validity = tls.CertValidity { not_before: std.time.Timestamp { ns: 1_700_000_000_000_000_000 }, not_after: std.time.Timestamp { ns: 1_900_000_000_000_000_000 } }
+    let ca = tls.cert_ca_p256(tls.CertAuthority { common_name: name.clone(), key: [3u8; 32], serial: [1u8; 16], validity })?
+    let leaf = tls.cert_client_leaf_p256("spiffe://rp.example/client", validity, ca, [3u8; 32], [4u8; 32], [2u8; 16])?;
+    (ca, leaf)
+}
+
+test "certificate names" {
+    let (ca, leaf) = certificates("Example, Inc. + \"Friends\"")?
+    let m = client_metadata()
+    assert !has_registered_name(ca, m)
+    for (dn, same) in [("CN=Example\\, Inc. \\+ \\\"Friends\\\"", true), (" cn = Example\\, Inc. \\+ \\\"Friends\\\" ", true), ("CN=example\\, inc. \\+ \\\"friends\\\"", false), ("CN=Example", false), ("", false)] {
+        m.tls_client_auth_subject_dn = .Some(dn.clone())
+        assert has_registered_name(ca, m) == same && !has_registered_name(leaf, m)
+    }
+    m.tls_client_auth_san_uri = .Some("spiffe://rp.example/client")
+    // Two names are one too many.
+    assert !has_registered_name(leaf, m)
+    m.tls_client_auth_subject_dn = .None
+    assert has_registered_name(leaf, m) && !has_registered_name(ca, m) && !has_registered_name([1u8, 2, 3], m)
+    m.tls_client_auth_san_uri = .Some("spiffe://rp.example/other")
+    assert !has_registered_name(leaf, m)
+}
+
+test "tls_client_auth with a certificate from an authority" {
+    provide { Ports.Memory(new_state()) } {
+        let (ca, leaf) = certificates("CA")?
+        let metadata = client_metadata()
+        metadata.token_endpoint_auth_method = .Some("tls_client_auth")
+        metadata.tls_client_auth_san_uri = .Some("spiffe://rp.example/client")
+        let p = pair(op_config(), metadata)?
+        let req = serotype.rp.build_client_credentials_request(p.client, p.meta, [], .None, NOW, seed(1))?
+        assert error_of(sent(p.server, req, 2)) == "invalid_client"
+        req.client_cert = .Some(ca)
+        assert error_of(sent(p.server, req, 3)) == "invalid_client"
+        req.client_cert = .Some(leaf)
+        assert sent(p.server, req, 4).status == 200
+    }
+}
+
+test "a DPoP proof is used up at every endpoint" {
+    provide { Ports.Memory(new_state()) } {
+        let p = pair(op_config(), client_metadata())?
+        p.client.dpop_key = .Some(ec_key(80)?)
+        let tokens = login(p, serotype.rp.AuthStartOptions {}, 100)?.tokens
+        let req = serotype.rp.build_userinfo_request(p.client, p.meta, tokens.access_token, .None, NOW, seed(1))?
+        assert sent(p.server, req, 2).status == 200
+        let replayed: Result<serotype.core.StandardClaims, serotype.rp.RpError> = try { serotype.rp.verify_userinfo_response(p.client, p.meta, p.jwks, "alice-1", sent(p.server, req, 3), NOW)? }
+        assert replayed is .Err(.Provider(e)) && e.code is .InvalidDpopProof
+        // The same proof as another client's, or for another method, does not fit.
+        let grant = serotype.rp.build_client_credentials_request(p.client, p.meta, [], .None, NOW, seed(4))?
+        assert sent(p.server, grant, 5).status == 200 && error_of(sent(p.server, grant, 6)) == "invalid_dpop_proof"
+        // A bound token with a plain Bearer header is a stolen one.
+        let plain = serotype.core.HttpRequest.get("$ISSUER/userinfo")
+        plain.add_header("Authorization", "Bearer ${tokens.access_token.expose()}")?
+        assert error_of(sent(p.server, plain, 7)) == "invalid_token"
+    }
+}
+
+test "the store in memory forgets what has expired and nothing else" {
+    provide { Ports.Memory(new_state()) } {
+        let p = pair(op_config(), client_metadata())?
+        let tokens = login(p, serotype.rp.AuthStartOptions {}, 100)?.tokens
+        let key = handle_key(tokens.access_token.expose())
+        let refresh_key = handle_key((tokens.refresh_token ?? std.Redacted.new("")).expose())
+        GrantStore.prune(NOW + 3599)?
+        assert GrantStore.find_access(key)?.is_some()
+        GrantStore.prune(NOW + 3600)?
+        assert GrantStore.find_access(key)?.is_none() && GrantStore.find_refresh(refresh_key)?.is_some()
+        GrantStore.prune(NOW + 2_592_000)?
+        assert GrantStore.find_refresh(refresh_key)?.is_none() && SessionStore.find_session("session-alice")?.is_none() && ClientStore.find_client("c1")?.is_some()
+        assert GrantStore.consume_jti("a", "j", NOW + 10, NOW)? && !GrantStore.consume_jti("a", "j", NOW + 10, NOW)? && GrantStore.consume_jti("b", "j", NOW + 10, NOW)? && GrantStore.consume_jti("a", "j", NOW + 20, NOW + 10)?
+    }
+}

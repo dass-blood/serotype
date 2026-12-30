@@ -1,0 +1,260 @@
+/// The provider and `rp_client` against each other over a socket.
+namespace serotype.web
+
+test "server: code flow from the first redirect to the last token" {
+    provide { Wire, http.ClientFetch(LOCAL), serotype.op.Ports.Memory(new_state()?) } {
+        serving("/op", OpOptions {}) { app =>
+            let c = client(app, "shop", |mut m| { m.scope = .Some("openid profile email") })?
+            let meta = fetch_discovery(c, app.server.config.issuer)?
+            assert meta.token_endpoint == .Some("${app.server.config.issuer}/token")
+            // Keys nobody signs with any more: the first token makes the client fetch the new ones.
+            let cache = serotype.rp.JwksCache.new()
+            cache.jwks = serotype.jose.Jwks.new([signing_key(9)?.to_public()?])
+            let now = now_secs()
+            let (url, tx) = start_authorization(c, meta, serotype.rp.AuthStartOptions { scopes: ["openid", "profile", "email"] }, now, seed(20))?
+            let b = new_browser(app.server.config.issuer)
+
+            let login = b.follow(b.get(url)?)?
+            assert login.status == 200 && login.text.contains("Sign in") && !login.text.contains("<script")
+            assert login.header("Content-Security-Policy").contains("form-action 'self' http://127.0.0.1:9;")
+            let consent = b.follow(b.submit(login, [("username", "alice"), ("password", "alice-pass")])?)?
+            assert consent.text.contains("Alice &lt;Example&gt;") && consent.text.contains("Your email address")
+            let back = b.submit(consent, [("decision", "approve")])?
+            assert back.status == 303 && back.header("Location").starts_with("http://127.0.0.1:9/cb?code=") && back.header("Cache-Control") == "no-store"
+
+            let front = accept_callback(c, meta, mut cache, tx, callback(back), now)?
+            let tokens = exchange_code(c, meta, mut cache, tx, front.code ?? "", .None, now, seed(21))?
+            let .Some(id_token) = tokens.id_token else { assert false; return }
+            assert id_token.sub == "alice-1" && cache.fetched_at == .Some(now)
+            let claims = fetch_userinfo(c, meta, mut cache, tokens.access_token, id_token.sub, .None, now, seed(22))?
+            assert claims.email == .Some("alice@example.com") && claims.name == .Some("Alice <Example>")
+
+            let known = introspect_token(c, meta, serotype.core.TokenReference { token: tokens.access_token.clone() }, now, seed(23))?
+            assert known.active && known.client_id == .Some("shop")
+            let .Some(refresh) = tokens.refresh_token else { assert false; return }
+            let renewed = refresh_tokens(c, meta, mut cache, id_token, refresh, [], .None, now, seed(24))?
+            assert !(renewed.access_token.expose() == tokens.access_token.expose())
+            revoke_token(c, meta, serotype.core.TokenReference { token: renewed.access_token.clone() }, now, seed(25))?
+            assert !introspect_token(c, meta, serotype.core.TokenReference { token: renewed.access_token.clone() }, now, seed(26))?.active
+
+            // Signed in and approved already: straight through.
+            let (again, _) = start_authorization(c, meta, serotype.rp.AuthStartOptions { scopes: ["openid"] }, now, seed(27))?
+            assert b.get(again)?.header("Location").starts_with("http://127.0.0.1:9/cb?code=")
+        }?
+    }
+}
+
+test "server: a pushed request with DPoP, and the nonce the server insists on" {
+    provide { Wire, http.ClientFetch(LOCAL), serotype.op.Ports.Memory(new_state()?) } {
+        serving("", OpOptions {}) { app =>
+            let c = client(app, "bank", |mut m| { m.dpop_bound_access_tokens = .Some(true) })?
+            c.dpop_key = .Some(signing_key(30)?)
+            let meta = fetch_discovery(c, app.server.config.issuer)?
+            let cache = serotype.rp.JwksCache.new()
+            let now = now_secs()
+            let (url, tx) = push_authorization_request(c, meta, serotype.rp.AuthStartOptions {}, now, seed(31))?
+            assert query_of(url, "request_uri")?.starts_with("urn:ietf:params:oauth:request_uri:") && query_of(url, "redirect_uri")? == ""
+            let b = new_browser(app.server.config.issuer)
+            let front = accept_callback(c, meta, mut cache, tx, callback(b.authorize(url, "bob")?), now)?
+            // No nonce is known at first, so this only works by asking again with the one in the refusal.
+            let tokens = exchange_code(c, meta, mut cache, tx, front.code ?? "", .None, now, seed(32))?
+            assert tokens.token_type == "DPoP"
+            assert fetch_userinfo(c, meta, mut cache, tokens.access_token, "bob-1", .None, now, seed(33))?.sub == "bob-1"
+            // The token is worth nothing without its key.
+            let stolen = http.ClientRequest.get(meta.userinfo_endpoint ?? "").with_header("Authorization", "Bearer ${tokens.access_token.expose().to_owned()}")?
+            assert http.Client.execute(stolen)?.status == 401
+        }?
+    }
+}
+
+test "server: a sign-in form answers to its own browser only" {
+    provide { Wire, http.ClientFetch(LOCAL), serotype.op.Ports.Memory(new_state()?) } {
+        serving("/op", OpOptions { max_attempts: 3 }) { app =>
+            let c = client(app, "shop", |mut _m| {})?
+            let meta = fetch_discovery(c, app.server.config.issuer)?
+            let (url, _) = start_authorization(c, meta, serotype.rp.AuthStartOptions {}, now_secs(), seed(40))?
+            let b = new_browser(app.server.config.issuer)
+            let login = b.follow(b.get(url)?)?
+            let good: [(str, str); 2] = [("username", "alice"), ("password", "alice-pass")]
+
+            let forged = login.clone()
+            forged.text = login.text.replace("name=\"csrf\" value=\"", "name=\"csrf\" value=\"x")
+            let refused = b.submit(forged, good)?
+            assert refused.status == 403 && refused.header("Location") == "" && refused.header("Set-Cookie") == ""
+            // Somebody else who got hold of the whole page.
+            let thief = new_browser(app.server.config.issuer)
+            assert thief.submit(login, good)?.status == 403
+            assert thief.get(attribute(login.text, "action").replace("/op/", "/"))?.status == 400
+
+            let wrong = b.submit(login, [("username", "alice"), ("password", "guess")])?
+            assert wrong.status == 403 && wrong.text.contains("The user name or password is not right.") && wrong.text.contains("role=\"alert\"")
+            assert b.submit(login, [("username", "nobody"), ("password", "guess")])?.status == 403
+            assert b.submit(login, [("username", "Alice"), ("password", "guess")])?.status == 403
+            assert b.submit(login, [("username", "alice"), ("password", "guess")])?.status == 403
+            // The limit holds for the right password too.
+            let limited = b.submit(login, good)?
+            assert limited.status == 429 && limited.header("Retry-After") == "300"
+
+            // Bob is not affected, and the page works once.
+            assert b.submit(login, [("username", "bob"), ("password", "bob-pass")])?.status == 303
+            assert b.submit(login, [("username", "bob"), ("password", "bob-pass")])?.status == 400
+        }?
+    }
+}
+
+test "server: consent belongs to the user who saw it" {
+    provide { Wire, http.ClientFetch(LOCAL), serotype.op.Ports.Memory(new_state()?) } {
+        serving("/op", OpOptions {}) { app =>
+            let c = client(app, "shop", |mut _m| {})?
+            let meta = fetch_discovery(c, app.server.config.issuer)?
+            let b = new_browser(app.server.config.issuer)
+            let (url, tx) = start_authorization(c, meta, serotype.rp.AuthStartOptions {}, now_secs(), seed(50))?
+            let for_alice = b.follow(b.submit(b.follow(b.get(url)?)?, [("username", "alice"), ("password", "alice-pass")])?)?
+            assert for_alice.text.contains("value=\"approve\"")
+            // In another tab, Bob takes over the browser.
+            let (fresh, _) = start_authorization(c, meta, serotype.rp.AuthStartOptions { prompt: [.Login] }, now_secs(), seed(51))?
+            let for_bob = b.follow(b.submit(b.follow(b.get(fresh)?)?, [("username", "bob"), ("password", "bob-pass")])?)?
+            assert for_bob.text.contains("Bob &lt;Example&gt;")
+            // Alice's page gives away nothing of Bob's: it asks again.
+            let asked = b.follow(b.submit(for_alice, [("decision", "approve")])?)?
+            assert asked.status == 200 && asked.text.contains("Bob &lt;Example&gt;")
+            let denied = b.submit(asked, [("decision", "deny")])?
+            assert query_of(denied.header("Location"), "error")? == "access_denied" && query_of(denied.header("Location"), "state")? == (tx.state ?? "-")
+        }?
+    }
+}
+
+test "server: errors that must not be redirected become a page" {
+    provide { Wire, http.ClientFetch(LOCAL), serotype.op.Ports.Memory(new_state()?) } {
+        serving("/op", OpOptions {}) { app =>
+            let _ = client(app, "shop", |mut _m| {})?
+            let b = new_browser(app.server.config.issuer)
+            for bad in ["client_id=shop&redirect_uri=https%3A%2F%2Fevil.example%2Fcb", "client_id=%22%3E%3Cscript%3E&redirect_uri=http%3A%2F%2F127.0.0.1%3A9%2Fcb"] {
+                let page = b.get("/authorize?response_type=code&scope=openid&$bad")?
+                assert page.status == 400 && page.header("Location") == "" && page.header("Content-Type").starts_with("text/html")
+                assert page.text.contains("This link does not work") && !page.text.contains("<script")
+            }
+            // Clients still get JSON, and other paths and methods their usual answers.
+            assert b.ask(.Post, "/token", .Some(serotype.core.Params.new()))?.header("Content-Type") == "application/json"
+            assert b.get("/nowhere")?.status == 404 && b.ask(.Delete, "/authorize", .None)?.status == 405 && b.ask(.Get, "/token", .None)?.status == 405
+            assert b.get("/serotype.css")?.header("Content-Type").starts_with("text/css")
+            assert b.get("/consent?txn=none")?.status == 400
+        }?
+    }
+}
+
+test "server: a device is connected by the page that names it" {
+    provide { Wire, http.ClientFetch(LOCAL), serotype.op.Ports.Memory(new_state()?) } {
+        serving("/op", OpOptions { max_attempts: 3 }) { app =>
+            let c = client(app, "tv", |mut _m| {})?
+            let meta = fetch_discovery(c, app.server.config.issuer)?
+            let cache = serotype.rp.JwksCache.new()
+            let now = now_secs()
+            let started = start_device_authorization(c, meta, ["openid", "profile"], now, seed(60))?
+            assert started.verification_uri == "${app.server.config.issuer}/device"
+            let b = new_browser(app.server.config.issuer)
+            // The link leads through the sign-in page to a form that is filled in, no further.
+            let login = b.follow(b.get(started.verification_uri_complete ?? "")?)?
+            assert login.text.contains("name=\"password\"")
+            let entry = b.follow(b.submit(login, [("username", "alice"), ("password", "alice-pass")])?)?
+            assert entry.text.contains("value=\"${started.user_code}\"")
+            // Approving without having seen what for.
+            assert b.submit(entry, [("user_code", started.user_code.clone()), ("decision", "approve")])?.status == 403
+            let review = b.submit(entry, [("user_code", started.user_code.clone()), ("decision", "review")])?
+            assert review.status == 200 && review.text.contains("Your name, picture") && !review.text.contains("<script")
+            assert b.submit(review, [("decision", "approve")])?.text.contains("Your device is connected")
+            let done = poll_device_token(c, meta, mut cache, started.device_code, now, seed(61))?
+            assert done is .Authorized(tokens) && tokens.id_token is .Some(t) && t.sub == "alice-1"
+
+            // Refusing, and guessing.
+            let second = start_device_authorization(c, meta, ["openid"], now, seed(62))?
+            let ask = b.submit(b.get("/device")?, [("user_code", second.user_code.clone()), ("decision", "review")])?
+            assert b.submit(ask, [("decision", "deny")])?.text.contains("not connected")
+            assert poll_device_token(c, meta, mut cache, second.device_code, now, seed(63))? is .AccessDenied
+            let form = b.get("/device")?
+            for _ in 0..3 { assert b.submit(form, [("user_code", "BBBB-BBBB"), ("decision", "review")])?.status == 400 }
+            assert b.submit(form, [("user_code", "BBBB-BBBB"), ("decision", "review")])?.status == 429
+        }?
+    }
+}
+
+test "server: signing out asks first, then ends the session" {
+    provide { Wire, http.ClientFetch(LOCAL), serotype.op.Ports.Memory(new_state()?) } {
+        serving("/op", OpOptions {}) { app =>
+            let c = client(app, "shop", |mut m| { m.backchannel_logout_uri = .Some("${app.server.config.issuer}/nowhere") })?
+            let meta = fetch_discovery(c, app.server.config.issuer)?
+            let cache = serotype.rp.JwksCache.new()
+            let now = now_secs()
+            let b = new_browser(app.server.config.issuer)
+            let (url, tx) = start_authorization(c, meta, serotype.rp.AuthStartOptions {}, now, seed(70))?
+            let front = accept_callback(c, meta, mut cache, tx, callback(b.authorize(url, "alice")?), now)?
+            let tokens = exchange_code(c, meta, mut cache, tx, front.code ?? "", .None, now, seed(71))?
+
+            // A link from anywhere: nothing happens without a click.
+            let ask = b.get("/logout?client_id=shop&post_logout_redirect_uri=http%3A%2F%2F127.0.0.1%3A9%2Fbye&state=s")?
+            assert ask.status == 200 && ask.text.contains("Sign out?") && !ask.text.contains("<script")
+            assert b.submit(ask, [("decision", "cancel")])?.text.contains("still signed in")
+            assert introspect_token(c, meta, serotype.core.TokenReference { token: tokens.access_token.clone() }, now, seed(72))?.active
+            let sure = b.get("/logout?client_id=shop&post_logout_redirect_uri=http%3A%2F%2F127.0.0.1%3A9%2Fbye&state=s")?
+            let bye = b.submit(sure, [("decision", "confirm")])?
+            assert bye.status == 303 && bye.header("Location") == "http://127.0.0.1:9/bye?state=s" && bye.header("Set-Cookie").contains("Max-Age=0")
+            assert !introspect_token(c, meta, serotype.core.TokenReference { token: tokens.access_token.clone() }, now, seed(73))?.active
+            // The client's logout token waits in the outbox and leaves with it, received or not.
+            app.close()
+            app.run_outbox()
+            // No session, nothing to ask.
+            let nothing = b.get("/logout")?
+            assert nothing.status == 200 && nothing.text.contains("You are signed out") && nothing.text.contains("/op/serotype.css")
+        }?
+    }
+}
+
+test "server: CIBA waits for the application's own approval" {
+    provide { Wire, http.ClientFetch(LOCAL), serotype.op.Ports.Memory(new_state()?) } {
+        serving("/op", OpOptions {}) { app =>
+            let c = client(app, "desk", |mut _m| {})?
+            let meta = fetch_discovery(c, app.server.config.issuer)?
+            let cache = serotype.rp.JwksCache.new()
+            let now = now_secs()
+            let started = start_ciba(c, meta, serotype.core.BackchannelAuthRequest { scope: "openid", hint: .LoginHint("alice"), binding_message: .Some("K7") }, now, seed(80))?
+            let waiting = app.pending_ciba()
+            assert waiting.len() == 1 && waiting[0].sub == "alice-1" && waiting[0].binding_message == .Some("K7")
+            assert !app.decide_ciba(std.Redacted.new("made up"), true, .None, [])
+            assert app.decide_ciba(started.auth_req_id, true, .None, ["face"])
+            assert app.pending_ciba().is_empty() && !app.decide_ciba(started.auth_req_id, true, .None, [])
+            let done = poll_ciba_token(c, meta, mut cache, started.auth_req_id, now, seed(81))?
+            assert done is .Authorized(tokens) && tokens.id_token is .Some(t) && t.sub == "alice-1" && t.amr == ["face"]
+        }?
+    }
+}
+
+test "server: clients register themselves, and documents are fetched only when that is allowed" {
+    provide { Wire, http.ClientFetch(LOCAL), serotype.op.Ports.Memory(new_state()?) } {
+        serving("/op", OpOptions {}) { app =>
+            let c = client(app, "shop", |mut _m| {})?
+            let meta = fetch_discovery(c, app.server.config.issuer)?
+            let m = serotype.core.ClientMetadata { redirect_uris: ["http://127.0.0.1:9/new"], client_name: .Some("New") }
+            let made = register_client(c, meta, m, .None)?
+            assert made.client_secret.is_some() && made.registration_client_uri.is_some()
+            // This provider's own keys stand in for a client's.
+            m.jwks_uri = meta.jwks_uri.clone()
+            m.token_endpoint_auth_method = .Some("private_key_jwt")
+            let refused = try { register_client(c, meta, m, .None)?.client_id == "" } catch { serotype.rp.RpError.Provider(e) => e.code is .InvalidClientMetadata, _ => ? }
+            assert refused
+            let other = op_app(app.server.config.issuer, OpOptions { fetch_documents: true })?
+            defer other.release()
+            let answer = other.answer(serotype.rp.build_registration_request(c, meta, m, .None)?)
+            assert answer.status == 201
+        }?
+    }
+}
+
+test "server: a certificate the HTTP client cannot show is an error before anything is sent" {
+    provide { Wire, http.ClientFetch(LOCAL) } {
+        let c = serotype.rp.Config.new("bank", "http://127.0.0.1:9/cb", map_key())
+        c.auth_method = .TlsClientAuth
+        let meta = serotype.core.ProviderMetadata { issuer: "https://op.example", introspection_endpoint: .Some("https://op.example/introspect") }
+        let refused = try { introspect_token(c, meta, serotype.core.TokenReference { token: std.Redacted.new("t") }, 1000, seed(1))?; false } catch { serotype.rp.RpError.NotAllowed(_) => true, _ => ? }
+        assert refused
+    }
+}

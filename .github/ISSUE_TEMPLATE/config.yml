@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Documentation
+    url: https://dass-blood.github.io/serotype/
+    about: Guides, the packages and the specification tables.
+  - name: Security problem
+    url: https://github.com/dass-blood/serotype/security/policy
+    about: How to report it without making it public.
+  - name: Blood, std.crypto or tls bug
+    url: https://github.com/anomalyco/blood/issues
+    about: For problems that also happen without serotype.

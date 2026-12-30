@@ -1,0 +1,28 @@
+---
+title: Page not found
+description: Nothing in the serotype documentation has this address.
+template: splash
+pagefind: false
+head:
+  - tag: link
+    attrs:
+      rel: canonical
+      href: https://dass-blood.github.io/serotype/404.html
+  - tag: meta
+    attrs:
+      property: og:url
+      content: https://dass-blood.github.io/serotype/404.html
+  - tag: meta
+    attrs:
+      name: robots
+      content: noindex
+---
+
+Nothing here has that address. You may be looking for one of these:
+
+<ul>
+  <li><a href={import.meta.env.BASE_URL}>The start page</a></li>
+  <li><a href={import.meta.env.BASE_URL + 'quickstart/'}>Quick start</a></li>
+  <li><a href={import.meta.env.BASE_URL + 'guides/demo-server/'}>Demo server</a></li>
+  <li><a href={import.meta.env.BASE_URL + 'reference/specifications/'}>Specifications</a></li>
+</ul>

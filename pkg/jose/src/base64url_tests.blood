@@ -1,0 +1,48 @@
+namespace serotype.jose
+
+priv fn b64_rejects(text: str) -> bool {
+    (try { base64url_decode(text)? }) is .Err(JoseError.MalformedBase64)
+}
+
+test "base64url: RFC 4648 vectors without padding" {
+    let plain: Vec<str> = ["", "f", "fo", "foo", "foob", "fooba", "foobar"]
+    let coded: Vec<str> = ["", "Zg", "Zm8", "Zm9v", "Zm9vYg", "Zm9vYmE", "Zm9vYmFy"]
+    for i in 0..plain.len() {
+        assert base64url_encode(plain[i]) == coded[i]
+        assert base64url_decode(coded[i])? == std.bytes.of_str(plain[i])
+    }
+}
+
+test "base64url: RFC 7515 appendix C" {
+    let raw: Vec<u8> = [3, 236, 255, 224, 193]
+    assert base64url_encode(raw) == "A-z_4ME"
+    assert base64url_decode("A-z_4ME")? == raw
+}
+
+test "base64url: every byte value survives a round trip and matches std" {
+    let raw: Vec<u8> = []
+    for i in 0u64..256 { raw.push(i.to_u8()) }
+    for n in 0u64..256 {
+        let text = base64url_encode(raw.view_of()[n..])
+        assert base64url_decode(text)? == raw.slice(n, 256)
+    }
+}
+
+test "base64url: only the 64 alphabet characters are accepted" {
+    let good: u64 = 0
+    for i in 0u64..256 {
+        let c: Vec<u8> = ['A', 'A', 'A', i.to_u8()]
+        if (try { base64url_decode(c)? }) is .Ok(_) { good += 1 }
+    }
+    assert good == 64
+}
+
+test "base64url: padding, whitespace and the standard alphabet are refused" {
+    assert b64_rejects("Zg==") && b64_rejects("Zm8=") && b64_rejects("Zm9v\n")
+    assert b64_rejects(" Zm9v") && b64_rejects("Zm 9v") && b64_rejects("A+z/4ME") && b64_rejects("Zm9v.")
+}
+
+test "base64url: impossible lengths and non-canonical trailing bits are refused" {
+    assert b64_rejects("Z") && b64_rejects("Zm9vY")
+    assert b64_rejects("Zh") && b64_rejects("Zm9") && b64_rejects("A-z_4MF")
+}

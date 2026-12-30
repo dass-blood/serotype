@@ -1,0 +1,547 @@
+/// Provider metadata (OpenID Connect Discovery 1.0 §3, RFC 8414 and the extensions that add members),
+/// issuer identifiers, and WebFinger issuer discovery (RFC 7033).
+namespace serotype.core
+
+/// What a provider publishes about itself. Lists are empty and options none when absent; the
+/// `supports_*` methods apply the defaults the specifications give to absent members.
+pub struct ProviderMetadata {
+    /// The provider's identifier: an https URL without query or fragment.
+    pub issuer: str
+    pub authorization_endpoint: Option<str> = .None
+    pub token_endpoint: Option<str> = .None
+    pub userinfo_endpoint: Option<str> = .None
+    pub jwks_uri: Option<str> = .None
+    pub registration_endpoint: Option<str> = .None
+    pub scopes_supported: Vec<str> = []
+    pub response_types_supported: Vec<str> = []
+    pub response_modes_supported: Vec<str> = []
+    pub grant_types_supported: Vec<str> = []
+    pub acr_values_supported: Vec<str> = []
+    pub subject_types_supported: Vec<str> = []
+    pub id_token_signing_alg_values_supported: Vec<str> = []
+    pub id_token_encryption_alg_values_supported: Vec<str> = []
+    pub id_token_encryption_enc_values_supported: Vec<str> = []
+    pub userinfo_signing_alg_values_supported: Vec<str> = []
+    pub userinfo_encryption_alg_values_supported: Vec<str> = []
+    pub userinfo_encryption_enc_values_supported: Vec<str> = []
+    pub request_object_signing_alg_values_supported: Vec<str> = []
+    pub request_object_encryption_alg_values_supported: Vec<str> = []
+    pub request_object_encryption_enc_values_supported: Vec<str> = []
+    pub token_endpoint_auth_methods_supported: Vec<str> = []
+    pub token_endpoint_auth_signing_alg_values_supported: Vec<str> = []
+    pub display_values_supported: Vec<str> = []
+    pub claim_types_supported: Vec<str> = []
+    pub claims_supported: Vec<str> = []
+    pub service_documentation: Option<str> = .None
+    pub claims_locales_supported: Vec<str> = []
+    pub ui_locales_supported: Vec<str> = []
+    pub claims_parameter_supported: Option<bool> = .None
+    pub request_parameter_supported: Option<bool> = .None
+    /// Absent means true (OpenID Connect Discovery §3).
+    pub request_uri_parameter_supported: Option<bool> = .None
+    pub require_request_uri_registration: Option<bool> = .None
+    pub op_policy_uri: Option<str> = .None
+    pub op_tos_uri: Option<str> = .None
+    // OAuth 2.0 Authorization Server Metadata (RFC 8414), PKCE and RFC 9207.
+    pub revocation_endpoint: Option<str> = .None
+    pub revocation_endpoint_auth_methods_supported: Vec<str> = []
+    pub revocation_endpoint_auth_signing_alg_values_supported: Vec<str> = []
+    pub introspection_endpoint: Option<str> = .None
+    pub introspection_endpoint_auth_methods_supported: Vec<str> = []
+    pub introspection_endpoint_auth_signing_alg_values_supported: Vec<str> = []
+    pub code_challenge_methods_supported: Vec<str> = []
+    pub signed_metadata: Option<str> = .None
+    pub authorization_response_iss_parameter_supported: Option<bool> = .None
+    // PAR (RFC 9126), JAR (RFC 9101) and DPoP (RFC 9449).
+    pub pushed_authorization_request_endpoint: Option<str> = .None
+    pub require_pushed_authorization_requests: Option<bool> = .None
+    pub require_signed_request_object: Option<bool> = .None
+    pub dpop_signing_alg_values_supported: Vec<str> = []
+    // JARM.
+    pub authorization_signing_alg_values_supported: Vec<str> = []
+    pub authorization_encryption_alg_values_supported: Vec<str> = []
+    pub authorization_encryption_enc_values_supported: Vec<str> = []
+    // Device authorization (RFC 8628) and CIBA.
+    pub device_authorization_endpoint: Option<str> = .None
+    pub backchannel_authentication_endpoint: Option<str> = .None
+    pub backchannel_token_delivery_modes_supported: Vec<str> = []
+    pub backchannel_authentication_request_signing_alg_values_supported: Vec<str> = []
+    pub backchannel_user_code_parameter_supported: Option<bool> = .None
+    // Session management and logout.
+    pub check_session_iframe: Option<str> = .None
+    pub end_session_endpoint: Option<str> = .None
+    pub frontchannel_logout_supported: Option<bool> = .None
+    pub frontchannel_logout_session_supported: Option<bool> = .None
+    pub backchannel_logout_supported: Option<bool> = .None
+    pub backchannel_logout_session_supported: Option<bool> = .None
+    // Mutual TLS (RFC 8705), step-up and prompt.
+    pub tls_client_certificate_bound_access_tokens: Option<bool> = .None
+    /// Endpoint names and their URLs for clients that present a certificate.
+    pub mtls_endpoint_aliases: Vec<Param> = []
+    pub prompt_values_supported: Vec<str> = []
+    pub authorization_details_types_supported: Vec<str> = []
+    /// Members this package has no field for, in document order.
+    pub extra: Vec<serotype.jose.ExtraParam> = []
+}
+
+priv const METADATA_MEMBERS: [str; 66] = [
+    "issuer", "authorization_endpoint", "token_endpoint",
+    "userinfo_endpoint", "jwks_uri", "registration_endpoint",
+    "scopes_supported", "response_types_supported", "response_modes_supported",
+    "grant_types_supported", "acr_values_supported", "subject_types_supported",
+    "id_token_signing_alg_values_supported", "id_token_encryption_alg_values_supported", "id_token_encryption_enc_values_supported",
+    "userinfo_signing_alg_values_supported", "userinfo_encryption_alg_values_supported", "userinfo_encryption_enc_values_supported",
+    "request_object_signing_alg_values_supported", "request_object_encryption_alg_values_supported", "request_object_encryption_enc_values_supported",
+    "token_endpoint_auth_methods_supported", "token_endpoint_auth_signing_alg_values_supported", "display_values_supported",
+    "claim_types_supported", "claims_supported", "service_documentation",
+    "claims_locales_supported", "ui_locales_supported", "claims_parameter_supported",
+    "request_parameter_supported", "request_uri_parameter_supported", "require_request_uri_registration",
+    "op_policy_uri", "op_tos_uri", "revocation_endpoint",
+    "revocation_endpoint_auth_methods_supported", "revocation_endpoint_auth_signing_alg_values_supported", "introspection_endpoint",
+    "introspection_endpoint_auth_methods_supported", "introspection_endpoint_auth_signing_alg_values_supported", "code_challenge_methods_supported",
+    "signed_metadata", "authorization_response_iss_parameter_supported", "pushed_authorization_request_endpoint",
+    "require_pushed_authorization_requests", "require_signed_request_object", "dpop_signing_alg_values_supported",
+    "authorization_signing_alg_values_supported", "authorization_encryption_alg_values_supported", "authorization_encryption_enc_values_supported",
+    "device_authorization_endpoint", "backchannel_authentication_endpoint", "backchannel_token_delivery_modes_supported",
+    "backchannel_authentication_request_signing_alg_values_supported", "backchannel_user_code_parameter_supported", "check_session_iframe",
+    "end_session_endpoint", "frontchannel_logout_supported", "frontchannel_logout_session_supported",
+    "backchannel_logout_supported", "backchannel_logout_session_supported", "tls_client_certificate_bound_access_tokens",
+    "mtls_endpoint_aliases", "prompt_values_supported", "authorization_details_types_supported",
+]
+
+// Issuer identifiers.
+
+/// Checks an issuer identifier: an `https` URL with no query, no fragment and no credentials
+/// (OpenID Connect Core §2). `allow_insecure_loopback` also takes `http` on the loopback interface,
+/// for development.
+pub fn validate_issuer(issuer: str, allow_insecure_loopback: bool) fails { OidcError } {
+    let u = secure_url(issuer, "issuer", allow_insecure_loopback)?
+    if u.query.is_some() || u.fragment.is_some() || issuer.contains("?") || issuer.contains("#") { fail .BadUrl("issuer") }
+}
+
+/// Compares issuers byte for byte: no case folding, no trailing slash forgiveness, no default ports
+/// (RFC 3986 §6.2.1).
+pub fn same_issuer(a: str, b: str) -> bool { a == b }
+
+/// `issuer` + `/.well-known/openid-configuration` (OpenID Connect Discovery §4).
+pub fn discovery_url(issuer: str, allow_insecure_loopback: bool) -> str fails { OidcError } {
+    validate_issuer(issuer, allow_insecure_loopback)?
+    let base = if issuer.ends_with("/") { issuer[..issuer.len() - 1].clone() } else { issuer.clone() }
+    "$base/.well-known/openid-configuration"
+}
+
+/// The RFC 8414 §3.1 location, where the well-known part goes between host and path.
+pub fn oauth_metadata_url(issuer: str, allow_insecure_loopback: bool) -> str fails { OidcError } {
+    validate_issuer(issuer, allow_insecure_loopback)?
+    let host_at = (issuer.find("://") ?? 0) + 3
+    let rest = issuer[host_at..].clone()
+    let slash = rest.find("/") ?? rest.len()
+    let path = if rest.ends_with("/") { rest[slash..rest.len() - 1].clone() } else { rest[slash..].clone() }
+    "${issuer[..host_at]}${rest[..slash]}/.well-known/oauth-authorization-server$path"
+}
+
+// The document.
+
+pub fn ProviderMetadata.new(issuer: str) -> ProviderMetadata { ProviderMetadata { issuer: issuer.clone() } }
+
+pub fn ProviderMetadata.to_json(m: ProviderMetadata) -> str {
+    let w = serotype.jose.JsonWriter.new()
+    w.str("issuer", m.issuer)
+    w.opt_str("authorization_endpoint", m.authorization_endpoint)
+    w.opt_str("token_endpoint", m.token_endpoint)
+    w.opt_str("userinfo_endpoint", m.userinfo_endpoint)
+    w.opt_str("jwks_uri", m.jwks_uri)
+    w.opt_str("registration_endpoint", m.registration_endpoint)
+    w.some_strs("scopes_supported", m.scopes_supported)
+    w.some_strs("response_types_supported", m.response_types_supported)
+    w.some_strs("response_modes_supported", m.response_modes_supported)
+    w.some_strs("grant_types_supported", m.grant_types_supported)
+    w.some_strs("acr_values_supported", m.acr_values_supported)
+    w.some_strs("subject_types_supported", m.subject_types_supported)
+    w.some_strs("id_token_signing_alg_values_supported", m.id_token_signing_alg_values_supported)
+    w.some_strs("id_token_encryption_alg_values_supported", m.id_token_encryption_alg_values_supported)
+    w.some_strs("id_token_encryption_enc_values_supported", m.id_token_encryption_enc_values_supported)
+    w.some_strs("userinfo_signing_alg_values_supported", m.userinfo_signing_alg_values_supported)
+    w.some_strs("userinfo_encryption_alg_values_supported", m.userinfo_encryption_alg_values_supported)
+    w.some_strs("userinfo_encryption_enc_values_supported", m.userinfo_encryption_enc_values_supported)
+    w.some_strs("request_object_signing_alg_values_supported", m.request_object_signing_alg_values_supported)
+    w.some_strs("request_object_encryption_alg_values_supported", m.request_object_encryption_alg_values_supported)
+    w.some_strs("request_object_encryption_enc_values_supported", m.request_object_encryption_enc_values_supported)
+    w.some_strs("token_endpoint_auth_methods_supported", m.token_endpoint_auth_methods_supported)
+    w.some_strs("token_endpoint_auth_signing_alg_values_supported", m.token_endpoint_auth_signing_alg_values_supported)
+    w.some_strs("display_values_supported", m.display_values_supported)
+    w.some_strs("claim_types_supported", m.claim_types_supported)
+    w.some_strs("claims_supported", m.claims_supported)
+    w.opt_str("service_documentation", m.service_documentation)
+    w.some_strs("claims_locales_supported", m.claims_locales_supported)
+    w.some_strs("ui_locales_supported", m.ui_locales_supported)
+    w.opt_bool("claims_parameter_supported", m.claims_parameter_supported)
+    w.opt_bool("request_parameter_supported", m.request_parameter_supported)
+    w.opt_bool("request_uri_parameter_supported", m.request_uri_parameter_supported)
+    w.opt_bool("require_request_uri_registration", m.require_request_uri_registration)
+    w.opt_str("op_policy_uri", m.op_policy_uri)
+    w.opt_str("op_tos_uri", m.op_tos_uri)
+    w.opt_str("revocation_endpoint", m.revocation_endpoint)
+    w.some_strs("revocation_endpoint_auth_methods_supported", m.revocation_endpoint_auth_methods_supported)
+    w.some_strs("revocation_endpoint_auth_signing_alg_values_supported", m.revocation_endpoint_auth_signing_alg_values_supported)
+    w.opt_str("introspection_endpoint", m.introspection_endpoint)
+    w.some_strs("introspection_endpoint_auth_methods_supported", m.introspection_endpoint_auth_methods_supported)
+    w.some_strs("introspection_endpoint_auth_signing_alg_values_supported", m.introspection_endpoint_auth_signing_alg_values_supported)
+    w.some_strs("code_challenge_methods_supported", m.code_challenge_methods_supported)
+    w.opt_str("signed_metadata", m.signed_metadata)
+    w.opt_bool("authorization_response_iss_parameter_supported", m.authorization_response_iss_parameter_supported)
+    w.opt_str("pushed_authorization_request_endpoint", m.pushed_authorization_request_endpoint)
+    w.opt_bool("require_pushed_authorization_requests", m.require_pushed_authorization_requests)
+    w.opt_bool("require_signed_request_object", m.require_signed_request_object)
+    w.some_strs("dpop_signing_alg_values_supported", m.dpop_signing_alg_values_supported)
+    w.some_strs("authorization_signing_alg_values_supported", m.authorization_signing_alg_values_supported)
+    w.some_strs("authorization_encryption_alg_values_supported", m.authorization_encryption_alg_values_supported)
+    w.some_strs("authorization_encryption_enc_values_supported", m.authorization_encryption_enc_values_supported)
+    w.opt_str("device_authorization_endpoint", m.device_authorization_endpoint)
+    w.opt_str("backchannel_authentication_endpoint", m.backchannel_authentication_endpoint)
+    w.some_strs("backchannel_token_delivery_modes_supported", m.backchannel_token_delivery_modes_supported)
+    w.some_strs("backchannel_authentication_request_signing_alg_values_supported", m.backchannel_authentication_request_signing_alg_values_supported)
+    w.opt_bool("backchannel_user_code_parameter_supported", m.backchannel_user_code_parameter_supported)
+    w.opt_str("check_session_iframe", m.check_session_iframe)
+    w.opt_str("end_session_endpoint", m.end_session_endpoint)
+    w.opt_bool("frontchannel_logout_supported", m.frontchannel_logout_supported)
+    w.opt_bool("frontchannel_logout_session_supported", m.frontchannel_logout_session_supported)
+    w.opt_bool("backchannel_logout_supported", m.backchannel_logout_supported)
+    w.opt_bool("backchannel_logout_session_supported", m.backchannel_logout_session_supported)
+    w.opt_bool("tls_client_certificate_bound_access_tokens", m.tls_client_certificate_bound_access_tokens)
+    write_aliases(mut w, m.mtls_endpoint_aliases)
+    w.some_strs("prompt_values_supported", m.prompt_values_supported)
+    w.some_strs("authorization_details_types_supported", m.authorization_details_types_supported)
+    for x in m.extra {
+        if !is_metadata_member(x.name) { w.value(x.name, x.value) }
+    }
+    w.finish()
+}
+
+/// Reads a metadata document without deciding whether to trust it. Relying parties want
+/// `ProviderMetadata.accept`.
+pub fn ProviderMetadata.parse(json: [u8]) -> ProviderMetadata fails { OidcError } {
+    let v = json_doc(json)?
+    let .Some(issuer) = str_field(v, "issuer")? else { fail .Missing("issuer") }
+    let m = ProviderMetadata.new(issuer)
+    m.authorization_endpoint = str_field(v, "authorization_endpoint")?
+    m.token_endpoint = str_field(v, "token_endpoint")?
+    m.userinfo_endpoint = str_field(v, "userinfo_endpoint")?
+    m.jwks_uri = str_field(v, "jwks_uri")?
+    m.registration_endpoint = str_field(v, "registration_endpoint")?
+    m.scopes_supported = list_field(v, "scopes_supported")?
+    m.response_types_supported = list_field(v, "response_types_supported")?
+    m.response_modes_supported = list_field(v, "response_modes_supported")?
+    m.grant_types_supported = list_field(v, "grant_types_supported")?
+    m.acr_values_supported = list_field(v, "acr_values_supported")?
+    m.subject_types_supported = list_field(v, "subject_types_supported")?
+    m.id_token_signing_alg_values_supported = list_field(v, "id_token_signing_alg_values_supported")?
+    m.id_token_encryption_alg_values_supported = list_field(v, "id_token_encryption_alg_values_supported")?
+    m.id_token_encryption_enc_values_supported = list_field(v, "id_token_encryption_enc_values_supported")?
+    m.userinfo_signing_alg_values_supported = list_field(v, "userinfo_signing_alg_values_supported")?
+    m.userinfo_encryption_alg_values_supported = list_field(v, "userinfo_encryption_alg_values_supported")?
+    m.userinfo_encryption_enc_values_supported = list_field(v, "userinfo_encryption_enc_values_supported")?
+    m.request_object_signing_alg_values_supported = list_field(v, "request_object_signing_alg_values_supported")?
+    m.request_object_encryption_alg_values_supported = list_field(v, "request_object_encryption_alg_values_supported")?
+    m.request_object_encryption_enc_values_supported = list_field(v, "request_object_encryption_enc_values_supported")?
+    m.token_endpoint_auth_methods_supported = list_field(v, "token_endpoint_auth_methods_supported")?
+    m.token_endpoint_auth_signing_alg_values_supported = list_field(v, "token_endpoint_auth_signing_alg_values_supported")?
+    m.display_values_supported = list_field(v, "display_values_supported")?
+    m.claim_types_supported = list_field(v, "claim_types_supported")?
+    m.claims_supported = list_field(v, "claims_supported")?
+    m.service_documentation = str_field(v, "service_documentation")?
+    m.claims_locales_supported = list_field(v, "claims_locales_supported")?
+    m.ui_locales_supported = list_field(v, "ui_locales_supported")?
+    m.claims_parameter_supported = bool_field(v, "claims_parameter_supported")?
+    m.request_parameter_supported = bool_field(v, "request_parameter_supported")?
+    m.request_uri_parameter_supported = bool_field(v, "request_uri_parameter_supported")?
+    m.require_request_uri_registration = bool_field(v, "require_request_uri_registration")?
+    m.op_policy_uri = str_field(v, "op_policy_uri")?
+    m.op_tos_uri = str_field(v, "op_tos_uri")?
+    m.revocation_endpoint = str_field(v, "revocation_endpoint")?
+    m.revocation_endpoint_auth_methods_supported = list_field(v, "revocation_endpoint_auth_methods_supported")?
+    m.revocation_endpoint_auth_signing_alg_values_supported = list_field(v, "revocation_endpoint_auth_signing_alg_values_supported")?
+    m.introspection_endpoint = str_field(v, "introspection_endpoint")?
+    m.introspection_endpoint_auth_methods_supported = list_field(v, "introspection_endpoint_auth_methods_supported")?
+    m.introspection_endpoint_auth_signing_alg_values_supported = list_field(v, "introspection_endpoint_auth_signing_alg_values_supported")?
+    m.code_challenge_methods_supported = list_field(v, "code_challenge_methods_supported")?
+    m.signed_metadata = str_field(v, "signed_metadata")?
+    m.authorization_response_iss_parameter_supported = bool_field(v, "authorization_response_iss_parameter_supported")?
+    m.pushed_authorization_request_endpoint = str_field(v, "pushed_authorization_request_endpoint")?
+    m.require_pushed_authorization_requests = bool_field(v, "require_pushed_authorization_requests")?
+    m.require_signed_request_object = bool_field(v, "require_signed_request_object")?
+    m.dpop_signing_alg_values_supported = list_field(v, "dpop_signing_alg_values_supported")?
+    m.authorization_signing_alg_values_supported = list_field(v, "authorization_signing_alg_values_supported")?
+    m.authorization_encryption_alg_values_supported = list_field(v, "authorization_encryption_alg_values_supported")?
+    m.authorization_encryption_enc_values_supported = list_field(v, "authorization_encryption_enc_values_supported")?
+    m.device_authorization_endpoint = str_field(v, "device_authorization_endpoint")?
+    m.backchannel_authentication_endpoint = str_field(v, "backchannel_authentication_endpoint")?
+    m.backchannel_token_delivery_modes_supported = list_field(v, "backchannel_token_delivery_modes_supported")?
+    m.backchannel_authentication_request_signing_alg_values_supported = list_field(v, "backchannel_authentication_request_signing_alg_values_supported")?
+    m.backchannel_user_code_parameter_supported = bool_field(v, "backchannel_user_code_parameter_supported")?
+    m.check_session_iframe = str_field(v, "check_session_iframe")?
+    m.end_session_endpoint = str_field(v, "end_session_endpoint")?
+    m.frontchannel_logout_supported = bool_field(v, "frontchannel_logout_supported")?
+    m.frontchannel_logout_session_supported = bool_field(v, "frontchannel_logout_session_supported")?
+    m.backchannel_logout_supported = bool_field(v, "backchannel_logout_supported")?
+    m.backchannel_logout_session_supported = bool_field(v, "backchannel_logout_session_supported")?
+    m.tls_client_certificate_bound_access_tokens = bool_field(v, "tls_client_certificate_bound_access_tokens")?
+    m.mtls_endpoint_aliases = parse_aliases(v)?
+    m.prompt_values_supported = list_field(v, "prompt_values_supported")?
+    m.authorization_details_types_supported = list_field(v, "authorization_details_types_supported")?
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !is_metadata_member(keys[i]) { m.extra.push(serotype.jose.ExtraParam { name: keys[i].clone(), value: values[i].clone() }) }
+        }
+    }
+    m
+}
+
+/// Reads the document fetched for `expected_issuer`. The `issuer` inside must equal it byte for byte
+/// (OpenID Connect Discovery §4.3), which is what stops a provider from speaking for another, and the
+/// document must pass `validate`.
+pub fn ProviderMetadata.accept(json: [u8], expected_issuer: str, allow_insecure_loopback: bool) -> ProviderMetadata fails { OidcError } {
+    let m = ProviderMetadata.parse(json)?
+    if !same_issuer(m.issuer, expected_issuer) { fail .IssuerMismatch }
+    m.validate(allow_insecure_loopback)?
+    m
+}
+
+/// The required members of OpenID Connect Discovery §3 are present, and every endpoint is an
+/// acceptable URL.
+pub fn ProviderMetadata.validate(m: ProviderMetadata, allow_insecure_loopback: bool) fails { OidcError } {
+    validate_issuer(m.issuer, allow_insecure_loopback)?
+    if m.authorization_endpoint.is_none() { fail .Missing("authorization_endpoint") }
+    if m.jwks_uri.is_none() { fail .Missing("jwks_uri") }
+    if m.response_types_supported.is_empty() { fail .Missing("response_types_supported") }
+    if m.subject_types_supported.is_empty() { fail .Missing("subject_types_supported") }
+    if m.id_token_signing_alg_values_supported.is_empty() { fail .Missing("id_token_signing_alg_values_supported") }
+    // Only a purely implicit provider may lack a token endpoint.
+    if m.token_endpoint.is_none() {
+        for t in m.response_types_supported {
+            if (try { ResponseType.parse(t)? }) is .Ok(rt) && rt.has_code() { fail .Missing("token_endpoint") }
+        }
+    }
+    // OpenID Connect Discovery §3: `none` is not a way to authenticate a client with a JWT.
+    if m.token_endpoint_auth_signing_alg_values_supported.contains("none") { fail .Invalid("token_endpoint_auth_signing_alg_values_supported") }
+    check_endpoint(m.authorization_endpoint, "authorization_endpoint", allow_insecure_loopback)?
+    check_endpoint(m.token_endpoint, "token_endpoint", allow_insecure_loopback)?
+    check_endpoint(m.userinfo_endpoint, "userinfo_endpoint", allow_insecure_loopback)?
+    check_endpoint(m.jwks_uri, "jwks_uri", allow_insecure_loopback)?
+    check_endpoint(m.registration_endpoint, "registration_endpoint", allow_insecure_loopback)?
+    check_endpoint(m.revocation_endpoint, "revocation_endpoint", allow_insecure_loopback)?
+    check_endpoint(m.introspection_endpoint, "introspection_endpoint", allow_insecure_loopback)?
+    check_endpoint(m.pushed_authorization_request_endpoint, "pushed_authorization_request_endpoint", allow_insecure_loopback)?
+    check_endpoint(m.device_authorization_endpoint, "device_authorization_endpoint", allow_insecure_loopback)?
+    check_endpoint(m.backchannel_authentication_endpoint, "backchannel_authentication_endpoint", allow_insecure_loopback)?
+    check_endpoint(m.check_session_iframe, "check_session_iframe", allow_insecure_loopback)?
+    check_endpoint(m.end_session_endpoint, "end_session_endpoint", allow_insecure_loopback)?
+    for a in m.mtls_endpoint_aliases { check_endpoint(.Some(a.value.clone()), a.name, allow_insecure_loopback)? }
+}
+
+priv fn check_endpoint(url: Option<str>, name: str, allow_insecure_loopback: bool) fails { OidcError } {
+    if url is .Some(text) {
+        let u = secure_url(text, name, allow_insecure_loopback)?
+        if u.fragment.is_some() { fail .BadUrl(name.clone()) }
+    }
+}
+
+priv fn is_metadata_member(name: str) -> bool {
+    for k in METADATA_MEMBERS {
+        if k == name { return true }
+    }
+    false
+}
+
+priv fn write_aliases(mut w: serotype.jose.JsonWriter, aliases: Vec<Param>) {
+    if aliases.is_empty() { return }
+    let inner = serotype.jose.JsonWriter.new()
+    for a in aliases { inner.str(a.name, a.value) }
+    w.raw("mtls_endpoint_aliases", inner.finish())
+}
+
+priv fn parse_aliases(v: std.json.Value) -> Vec<Param> fails { OidcError } {
+    let out: Vec<Param> = []
+    let .Some(m) = v.get_view("mtls_endpoint_aliases") else { return out }
+    if m is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let .Some(url) = values[i].as_str() else { fail .Invalid("mtls_endpoint_aliases") }
+            out.push(Param { name: keys[i].clone(), value: url })
+        }
+        return out
+    }
+    fail .Invalid("mtls_endpoint_aliases")
+}
+
+/// The endpoint for a client using mutual TLS: the alias when there is one (RFC 8705 §5).
+pub fn ProviderMetadata.mtls_endpoint(m: ProviderMetadata, name: str, regular: Option<str>) -> Option<str> {
+    for a in m.mtls_endpoint_aliases {
+        if a.name == name { return .Some(a.value.clone()) }
+    }
+    regular.clone()
+}
+
+/// Absent `grant_types_supported` means `authorization_code` and `implicit`.
+pub fn ProviderMetadata.supports_grant(m: ProviderMetadata, g: GrantType) -> bool {
+    if m.grant_types_supported.is_empty() { return g is .AuthorizationCode | .Implicit }
+    m.grant_types_supported.contains(g.name())
+}
+
+/// Absent `response_modes_supported` means `query` and `fragment`.
+pub fn ProviderMetadata.supports_mode(m: ProviderMetadata, mode: ResponseMode) -> bool {
+    if m.response_modes_supported.is_empty() { return mode is .Query | .Fragment }
+    m.response_modes_supported.contains(mode.name())
+}
+
+pub fn ProviderMetadata.supports_response_type(m: ProviderMetadata, t: ResponseType) -> bool {
+    for text in m.response_types_supported {
+        if (try { ResponseType.parse(text)? }) is .Ok(have) && have == t { return true }
+    }
+    false
+}
+
+/// Absent `token_endpoint_auth_methods_supported` means `client_secret_basic`.
+pub fn ProviderMetadata.supports_client_auth(m: ProviderMetadata, method: ClientAuthMethod) -> bool {
+    if m.token_endpoint_auth_methods_supported.is_empty() { return method is .ClientSecretBasic }
+    m.token_endpoint_auth_methods_supported.contains(method.name())
+}
+
+/// Whether the provider advertises PKCE with S256. Silence means nothing either way (RFC 8414 §2).
+pub fn ProviderMetadata.supports_pkce_s256(m: ProviderMetadata) -> bool { m.code_challenge_methods_supported.contains("S256") }
+
+// WebFinger (RFC 7033, OpenID Connect Discovery §2).
+
+/// The link relation of an OpenID Connect issuer.
+pub const ISSUER_REL: str = "http://openid.net/specs/connect/1.0/issuer"
+
+/// What to look up, and where.
+@derive(Eq)
+pub struct WebFingerTarget { pub resource: str, pub host: str }
+
+/// Normalizes what a user typed (OpenID Connect Discovery §2.1.2): `acct:` and URLs with a scheme are
+/// kept, `user@host` becomes `acct:user@host`, and anything else is read as an `https` URL. A
+/// fragment is dropped.
+pub fn WebFingerTarget.parse(input: str) -> WebFingerTarget fails { OidcError } {
+    let text = input.trim()
+    if text.is_empty() || text.starts_with("xri:") || "=@+$$!(".contains(text[..1]) { fail .Unsupported("identifier") }
+    let resource = if text.starts_with("acct:") || text.starts_with("https://") || text.starts_with("http://") {
+        text.clone()
+    } else if text.contains("://") {
+        fail .Unsupported("identifier scheme")
+    } else if text.contains("@") && !text.contains("/") && !text.contains("?") && !text.contains("#") {
+        "acct:$text"
+    } else { "https://$text" }
+    let end = resource.find("#") ?? resource.len()
+    resource = resource[..end].clone()
+    if resource.starts_with("acct:") {
+        let account = resource[5..].clone()
+        let at: u64 = account.len()
+        for i in 0..account.len() {
+            if std.bytes.of_str(account)[i] == '@' { at = i }
+        }
+        if at == 0 || at + 1 >= account.len() || !is_acct_user(account[..at]) { fail .Invalid("identifier") }
+        // The authority may carry a port; it is parsed as a URL so it cannot smuggle a path.
+        let u = secure_url("https://${account[at + 1..]}/", "identifier", false)?
+        if u.path != "/" || u.query.is_some() { fail .Invalid("identifier") }
+        return WebFingerTarget { resource, host: authority(u) }
+    }
+    let u = strict_url(resource, "identifier")?
+    if u.host.is_empty() || !u.userinfo.is_empty() { fail .Invalid("identifier") }
+    WebFingerTarget { resource, host: authority(u) }
+}
+
+/// The `userpart` of RFC 7565 §7: unreserved, sub-delims and percent escapes. A second `@` must be
+/// escaped.
+priv fn is_acct_user(text: str) -> bool {
+    for c in std.bytes.of_str(text) {
+        if !is_alnum(c) && std.bytes.find_byte_opt("-._~!$$&'()*+,;=%", c).is_none() { return false }
+    }
+    true
+}
+
+priv fn authority(u: std.url.Url) -> str { if u.port is .Some(p) { "${u.host}:$p" } else { u.host.clone() } }
+
+/// The request URL, always `https` (RFC 7033 §4).
+pub fn WebFingerTarget.url(t: WebFingerTarget) -> str {
+    let p = Params.new()
+    p.add("resource", t.resource)
+    p.add("rel", ISSUER_REL)
+    append_query("https://${t.host}/.well-known/webfinger", p)
+}
+
+pub struct JrdLink { pub rel: str, pub href: Option<str> = .None, pub kind: Option<str> = .None }
+
+/// A JSON Resource Descriptor (RFC 7033 §4.4). `kind` in a link is its `type` member.
+pub struct Jrd { pub subject: Option<str> = .None, pub aliases: Vec<str> = [], pub links: Vec<JrdLink> = [] }
+
+/// The descriptor a provider answers with.
+pub fn Jrd.for_issuer(resource: str, issuer: str) -> Jrd {
+    Jrd { subject: .Some(resource.clone()), links: [JrdLink { rel: ISSUER_REL, href: .Some(issuer.clone()) }] }
+}
+
+pub fn Jrd.to_json(j: Jrd) -> str {
+    let links: Vec<str> = []
+    for l in j.links {
+        let w = serotype.jose.JsonWriter.new()
+        w.str("rel", l.rel)
+        w.opt_str("type", l.kind)
+        w.opt_str("href", l.href)
+        links.push(w.finish())
+    }
+    let w = serotype.jose.JsonWriter.new()
+    w.opt_str("subject", j.subject)
+    w.some_strs("aliases", j.aliases)
+    w.raw("links", "[${std.text.join(links, ",")}]")
+    w.finish()
+}
+
+pub fn Jrd.parse(json: [u8]) -> Jrd fails { OidcError } {
+    let v = json_doc(json)?
+    let j = Jrd { subject: str_field(v, "subject")?, aliases: list_field(v, "aliases")? }
+    if v.get_view("links") is .Some(list) {
+        if !list.is_array() { fail .Invalid("links") }
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(item) {
+                let .Some(rel) = str_field(item, "rel")? else { fail .Missing("rel") }
+                j.links.push(JrdLink { rel, href: str_field(item, "href")?, kind: str_field(item, "type")? })
+            }
+        }
+    }
+    j
+}
+
+/// The issuer the descriptor names, validated. It is only a hint until its own metadata confirms it.
+pub fn Jrd.issuer(j: Jrd, allow_insecure_loopback: bool) -> str fails { OidcError } {
+    for l in j.links {
+        if l.rel == ISSUER_REL && l.href is .Some(url) {
+            validate_issuer(url, allow_insecure_loopback)?
+            return url.clone()
+        }
+    }
+    fail .Missing("issuer link")
+}
+
+/// The provider's side: the `resource` of a WebFinger request, or none when the request asks only for
+/// other relations, in which case the answer has no links (RFC 7033 §4.3).
+pub fn webfinger_resource(url: str) -> Option<str> fails { OAuthError } {
+    let resource: Option<str> = .None
+    let rels: Vec<str> = []
+    let end = url.find("#") ?? url.len()
+    let at = url[..end].find("?") ?? end
+    let query = if at < end { url[at + 1..end].clone() } else { "" }
+    let from: u64 = 0
+    loop {
+        let next: Option<std.url.Param> = try { .Some(std.url.next_param(query, mut from)?) } catch {
+            NotFound { .. } => .None
+            std.Malformed { .. } => fail OAuthError.new(.InvalidRequest, "malformed parameters")
+        }
+        let .Some(p) = next else { break }
+        if p.key == "resource" {
+            if resource.is_some() { fail OAuthError.new(.InvalidRequest, "repeated parameter resource") }
+            resource = .Some(p.value)
+        } else if p.key == "rel" { rels.push(p.value) }
+    }
+    if resource.is_none() { fail OAuthError.new(.InvalidRequest, "missing parameter resource") }
+    if !rels.is_empty() && !rels.contains(ISSUER_REL) { return .None }
+    resource
+}

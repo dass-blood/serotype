@@ -1,0 +1,147 @@
+/// The clients the provider knows.
+namespace serotype.op
+
+/// A client as registered, with the parts every request needs already parsed. Build it with
+/// `RegisteredClient.new`, which is what keeps those parts and `metadata` in agreement.
+pub struct RegisteredClient {
+    pub client_id: str
+    pub client_secret: Option<std.Redacted<str>>
+    /// Zero or none: never.
+    pub client_secret_expires_at: Option<i64> = .None
+    pub client_id_issued_at: Option<i64> = .None
+    /// Lets the client manage its own registration (RFC 7592). None for one an operator set up.
+    pub registration_access_token: Option<std.Redacted<str>> = .None
+    /// Everything registered: redirect URIs, algorithms, logout URIs, `scope` as the scopes allowed.
+    pub metadata: serotype.core.ClientMetadata
+    /// The client's public keys, from `jwks` or fetched from `jwks_uri`.
+    pub keys: serotype.jose.Jwks
+    pub auth_method: serotype.core.ClientAuthMethod
+    pub subject_type: serotype.core.SubjectType
+    pub id_token_alg: serotype.jose.JwsAlg
+    /// A client of the operator itself, for which nobody is asked for consent.
+    pub skip_consent: bool = false
+    /// A resource server that may introspect tokens issued to any client. Others see only their own.
+    pub introspects_all: bool = false
+}
+
+/// Validates `metadata` against the server and fills in what it leaves open: the authentication
+/// method, grant and response types by the specifications' defaults, and an ID Token algorithm this
+/// server has a key for.
+pub fn RegisteredClient.new(server: Server, client_id: str, client_secret: Option<std.Redacted<str>>, metadata: serotype.core.ClientMetadata) -> RegisteredClient fails { serotype.core.OAuthError } {
+    let c = server.config
+    let m = metadata.clone()
+    if m.id_token_signed_response_alg.is_none() {
+        let own = server.keys.signing_algs(c.security_profile)
+        m.id_token_signed_response_alg = .Some(if own.contains(.RS256) { "RS256" } else { own[0].name() })
+    }
+    m.validate(serotype.core.RegistrationPolicy { profile: c.security_profile, allow_insecure_loopback: c.allow_insecure_loopback })?
+    let parsed = try {
+        check_own_algs(server, m, client_secret)?
+        let subject: serotype.core.SubjectType = match m.subject_type {
+            .Some(s) => serotype.core.SubjectType.parse(s)?
+            .None => .Public
+        };
+        (m.auth_method()?, m.id_token_alg()?, subject, m.keys()?)
+    } catch { e => fail e.to_oauth(.InvalidClientMetadata) }
+    let (auth_method, id_token_alg, subject_type, keys) = parsed
+    if client_id.is_empty() { fail refuse(.InvalidClientMetadata, "missing client_id") }
+    if needs_secret(m) && client_secret.is_none() { fail refuse(.InvalidClientMetadata, "the client needs a secret") }
+    m.token_endpoint_auth_method = .Some(auth_method.name())
+    m.grant_types = m.effective_grant_types()
+    if m.response_types.is_empty() && m.grant_types.contains("authorization_code") { m.response_types = m.effective_response_types() }
+    RegisteredClient { client_id: client_id.clone(), client_secret: client_secret.clone(), metadata: m, keys, auth_method, subject_type, id_token_alg }
+}
+
+/// Whether anything the client registered rests on a shared secret: how it authenticates, or an
+/// algorithm keyed with it.
+priv fn needs_secret(m: serotype.core.ClientMetadata) -> bool {
+    if (m.token_endpoint_auth_method ?? "client_secret_basic").starts_with("client_secret_") { return true }
+    for a in [m.id_token_signed_response_alg.clone(), m.userinfo_signed_response_alg.clone(), m.authorization_signed_response_alg.clone(), m.request_object_signing_alg.clone()] {
+        if (a ?? "").starts_with("HS") { return true }
+    }
+    for a in [m.id_token_encrypted_response_alg.clone(), m.userinfo_encrypted_response_alg.clone(), m.authorization_encrypted_response_alg.clone()] {
+        if a is .Some(name) && (try { serotype.jose.JweAlg.parse(name)? }) is .Ok(alg) && alg.is_symmetric() { return true }
+    }
+    false
+}
+
+/// Refuses response algorithms the provider has no key for, and unsigned responses.
+priv fn check_own_algs(server: Server, m: serotype.core.ClientMetadata, secret: Option<std.Redacted<str>>) fails { serotype.core.OidcError } {
+    let own = server.keys.signing_algs(server.config.security_profile)
+    for (value, name) in [(m.id_token_signed_response_alg.clone(), "id_token_signed_response_alg"), (m.userinfo_signed_response_alg.clone(), "userinfo_signed_response_alg"), (m.authorization_signed_response_alg.clone(), "authorization_signed_response_alg")] {
+        let .Some(text) = value else { continue }
+        let alg = serotype.jose.JwsAlg.parse(text) catch { _ => fail .Unsupported(name.clone()) }
+        if alg.is_symmetric() {
+            if !client_algs(server.config).contains(alg) { fail .Unsupported(name.clone()) }
+            // OpenID Connect Core §10.1: the secret must be as long as the hash.
+            if secret is .Some(s) && s.expose().len() < alg.hash_len() { fail .Invalid("client_secret") }
+        } else if !own.contains(alg) { fail .Unsupported(name.clone()) }
+    }
+}
+
+/// Puts the keys fetched from the client's `jwks_uri` in place. Private and symmetric keys in the
+/// document are refused.
+pub fn RegisteredClient.accept_keys(mut c: RegisteredClient, jwks: [u8]) fails { serotype.core.OidcError } {
+    let set = try {
+        let doc = serotype.jose.json_object(jwks)?
+        if doc.get_view("keys") is .Some(keys) {
+            for i in 0..keys.len() {
+                if keys.at_view(i) is .Some(k) && serotype.jose.jwk_value_is_private(k) { fail serotype.jose.JoseError.InvalidKey("private key in a public key set") }
+            }
+        }
+        serotype.jose.Jwks.from_value(doc)?
+    } catch { e => fail jose_failure(e) }
+    c.keys = set
+}
+
+/// The registration as RFC 7591 and RFC 7592 show it to the client.
+pub fn RegisteredClient.registration(c: RegisteredClient, config: Config) -> serotype.core.ClientRegistration {
+    let uri: Option<str> = if c.registration_access_token.is_some() { .Some("${config.url(config.paths.register)}/${serotype.core.percent_encode(c.client_id)}") } else { .None }
+    serotype.core.ClientRegistration {
+        client_id: c.client_id.clone(), client_secret: c.client_secret.clone(), client_id_issued_at: c.client_id_issued_at, client_secret_expires_at: c.client_secret_expires_at,
+        registration_access_token: c.registration_access_token.clone(), registration_client_uri: uri, metadata: c.metadata.clone(),
+    }
+}
+
+/// Whether the client keeps no credential at all.
+pub fn RegisteredClient.is_public(c: RegisteredClient) -> bool { c.auth_method is .None }
+
+priv fn has_grant(c: RegisteredClient, g: serotype.core.GrantType) -> bool { c.metadata.grant_types.contains(g.name()) }
+
+/// Whether every token of this client must be bound to a key.
+priv fn is_sender_constrained(c: RegisteredClient, profile: serotype.core.SecurityProfile) -> bool {
+    profile.requires_sender_constrained_tokens() || c.metadata.dpop_bound_access_tokens == .Some(true) || c.metadata.tls_client_certificate_bound_access_tokens == .Some(true)
+}
+
+/// The scopes of a request: those the server knows. One it knows but the client may not use is
+/// `invalid_scope`; one it does not know is ignored (OpenID Connect Core §3.1.2.1).
+priv fn client_scopes(c: RegisteredClient, config: Config, text: str) -> Vec<str> fails { serotype.core.OAuthError } {
+    let allowed: Option<Vec<str>> = match c.metadata.scope {
+        .Some(list) => .Some(serotype.core.parse_scope(list)?)
+        .None => .None
+    }
+    let out: Vec<str> = []
+    for s in serotype.core.parse_scope(text)? {
+        if !config.scopes_supported.contains(s) { continue }
+        if allowed is .Some(list) && !list.contains(s) { fail refuse(.InvalidScope, "scope $s is not allowed for this client") }
+        out.push(s.clone())
+    }
+    out
+}
+
+/// The `sub` this client knows the user by (OpenID Connect Core §8).
+priv fn client_subject(c: RegisteredClient, config: Config, sub: str) -> str fails { serotype.core.OidcError } {
+    if c.subject_type is .Public { return sub.clone() }
+    let sector = serotype.core.sector_identifier(c.metadata.sector_identifier_uri, c.metadata.redirect_uris)?
+    serotype.core.pairwise_sub(sector, sub, config.pairwise_salt.expose().view_of())?
+}
+
+/// The `sid` this client knows a session by. Clients cannot compare theirs to find out they share a
+/// user.
+priv fn client_sid(c: RegisteredClient, config: Config, session_id: str) -> str {
+    let input: Vec<u8> = []
+    input.push_u32_be(session_id.len().to_u32())
+    input.push_bytes(session_id)
+    input.push_bytes(c.client_id)
+    serotype.jose.base64url_encode(std.crypto.hmac_sha256(derived_secret(config, "sid"), input))
+}

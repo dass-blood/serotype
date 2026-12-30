@@ -1,0 +1,370 @@
+/// The authorization endpoint: reading a request, deciding what it still needs, and answering it.
+namespace serotype.op
+
+/// An authorization request that passed every check and waits for its user. It decides who gets a code,
+/// so keep it on the server; never let it travel through the browser.
+pub struct PendingAuthz {
+    pub client_id: str
+    pub redirect_uri: str
+    pub response_type: serotype.core.ResponseType
+    pub response_mode: serotype.core.ResponseMode
+    pub scopes: Vec<str>
+    pub state: Option<str> = .None
+    pub nonce: Option<str> = .None
+    pub code_challenge: Option<str> = .None
+    pub dpop_jkt: Option<str> = .None
+    pub prompt: Vec<serotype.core.Prompt> = []
+    pub max_age: Option<u64> = .None
+    pub acr_values: Vec<str> = []
+    pub display: Option<serotype.core.Display> = .None
+    pub ui_locales: Vec<str> = []
+    pub login_hint: Option<str> = .None
+    pub claims: serotype.core.ClaimsRequest = serotype.core.ClaimsRequest {}
+    /// The subject the client expects, from `id_token_hint` or the `claims` parameter. Nobody else may
+    /// complete the request.
+    pub expected_sub: Option<str> = .None
+    /// The authentication contexts of which one is essential; empty when any will do.
+    pub essential_acrs: Vec<str> = []
+    pub requested_at: i64
+}
+
+/// Where an authorization response goes, known before the rest of the request is judged.
+priv struct ReturnPath {
+    client: RegisteredClient
+    redirect_uri: str
+    mode: serotype.core.ResponseMode
+    state: Option<str>
+}
+
+/// How the parameters got here.
+@derive(Copy)
+priv struct Arrival { pushed: bool = false, signed: bool = false }
+
+/// Handles GET and POST. Failures up to the check of the redirect URI answer the browser directly: a
+/// redirect to an unchecked address is an open redirector (RFC 9700 §4.11). Later ones go to the
+/// client.
+priv fn authorize(server: Server, req: serotype.core.HttpRequest, session_id: Option<str>, now: i64, mut rng: serotype.core.Entropy) -> Outcome needs { Ports } fails { StoreError, serotype.core.OAuthError, serotype.core.OidcError } {
+    let outer = if req.method is .Post { req.form()? } else { req.query()? }
+    let .Some(client) = ClientStore.find_client(outer.require("client_id")?)? else { fail bad_request("unknown client") }
+    let (params, arrival) = resolve_params(server, client, outer, now)?
+    let back = return_path(server, client, params)?
+    let pending = check_request(server, client, params, back, arrival, now) catch { e => return .Respond(error_response(server, back, e, now, mut rng)?) }
+    advance(server, client, pending, session_id, true, now, mut rng)?
+}
+
+/// The parameters to act on: those of the query or form, those of a pushed request, or those of a
+/// request object, never a mixture.
+priv fn resolve_params(server: Server, client: RegisteredClient, outer: serotype.core.Params, now: i64) -> (serotype.core.Params, Arrival) needs { GrantStore } fails { StoreError, serotype.core.OAuthError } {
+    if outer.get("request_uri") is .Some(uri) {
+        if outer.has("request") { fail bad_request("request and request_uri exclude each other") }
+        if !uri.starts_with(serotype.core.PAR_URI_PREFIX) { fail refuse(.RequestUriNotSupported, "only pushed request_uri values are supported") }
+        let key = handle_key(uri)
+        let stale = refuse(.InvalidRequestUri, "the request_uri is unknown, used or expired")
+        let .Some(pushed) = GrantStore.find_pushed(key)? else { fail stale }
+        // Another client trying it does not use it up.
+        if pushed.client_id != client.client_id || now >= pushed.expires_at { fail stale }
+        if !GrantStore.use_pushed(key)? { fail stale }
+        return (pushed.params.clone(), Arrival { pushed: true, signed: pushed.signed })
+    }
+    if outer.has("request") { return (open_request(server, client, outer, now)?, Arrival { signed: true }) };
+    (outer.clone(), Arrival {})
+}
+
+/// Verifies a request object (RFC 9101), which is good for one use.
+priv fn open_request(server: Server, client: RegisteredClient, outer: serotype.core.Params, now: i64) -> serotype.core.Params needs { GrantStore } fails { StoreError, serotype.core.OAuthError } {
+    let c = server.config
+    let token = outer.require("request")?
+    let keys = client.keys.clone()
+    let algs = client_algs(c)
+    match client.metadata.request_object_signing_alg {
+        .Some(only) => algs = algs.filter { a => a.name() == only }
+        .None => algs = algs.filter { a => a.is_asymmetric() }
+    }
+    if !algs.is_empty() && algs[0].is_symmetric() {
+        let .Some(secret) = client.client_secret else { fail refuse(.InvalidRequestObject, "the client has no secret") }
+        keys = serotype.jose.Jwks.of(serotype.core.client_secret_key(secret) catch { e => fail e.to_oauth(.InvalidRequestObject) })
+    }
+    let policy = serotype.core.RequestObjectPolicy { client_id: client.client_id.clone(), issuer: c.issuer.clone(), allowed_algs: algs, now_epoch: now, clock_skew_secs: CLOCK_SKEW_SECS, require_nbf: c.security_profile is .Fapi2 }
+    let opened = serotype.core.open_request_object(token, keys, outer, policy, request_opener(server.keys))?
+    // An object without a jti is recognized by its own hash.
+    let id = opened.jti ?? handle_key(token)
+    let until = std.i64.saturating_add(opened.expires_at ?? after(now, c.code_ttl_secs), CLOCK_SKEW_SECS + 1)
+    if !GrantStore.consume_jti("request_object:${client.client_id}", id, until, now)? { fail refuse(.InvalidRequestObject, "the request object was used before") }
+    opened.params.clone()
+}
+
+/// Checks the redirect URI against the registration, and works out how to answer there even when the
+/// rest of the request is nonsense.
+priv fn return_path(server: Server, client: RegisteredClient, params: serotype.core.Params) -> ReturnPath fails { serotype.core.OAuthError } {
+    let redirect_uri = params.require("redirect_uri")?
+    if !client.metadata.allows_redirect(redirect_uri) { fail bad_request("redirect_uri is not registered for this client") }
+    let kind: serotype.core.ResponseType = if (try { serotype.core.ResponseType.parse(params.get("response_type") ?? "")? }) is .Ok(t) { t } else { .Code }
+    let mode = if (try { asked_mode(kind, params)? }) is .Ok(m) { m } else { kind.default_mode() }
+    ReturnPath { client: client.clone(), redirect_uri, mode, state: params.get("state") }
+}
+
+priv fn asked_mode(kind: serotype.core.ResponseType, params: serotype.core.Params) -> serotype.core.ResponseMode fails { serotype.core.OAuthError } {
+    let asked: Option<serotype.core.ResponseMode> = match params.get("response_mode") {
+        .Some(name) => .Some(serotype.core.ResponseMode.parse(name)?)
+        .None => .None
+    }
+    serotype.core.effective_mode(kind, asked)?
+}
+
+/// Everything else that must hold for a request, whether it came through the browser or was pushed.
+priv fn check_request(server: Server, client: RegisteredClient, params: serotype.core.Params, back: ReturnPath, arrival: Arrival, now: i64) -> PendingAuthz fails { serotype.core.OAuthError } {
+    let c = server.config
+    let m = client.metadata
+    let profile = c.security_profile
+    if !arrival.pushed && (profile.requires_par() || m.require_pushed_authorization_requests == .Some(true)) { fail bad_request("the request must be pushed") }
+    if !arrival.signed && m.require_signed_request_object == .Some(true) { fail bad_request("the request must be signed") }
+    if params.has("registration") { fail refuse(.RegistrationNotSupported, "registration parameter is not supported") }
+    let kind = serotype.core.ResponseType.parse(params.require("response_type")?)?
+    if kind is .Token || !profile.allows_response_type(kind) { fail refuse(.UnsupportedResponseType, "response_type ${kind.name()} is not supported") }
+    if !registered_response_type(client, kind) { fail refuse(.UnauthorizedClient, "response_type ${kind.name()} is not registered for this client") }
+    // Raises what `return_path` had to pass over.
+    let _ = asked_mode(kind, params)?
+    let scopes = client_scopes(client, c, params.get("scope") ?? "")?
+    if !scopes.contains("openid") { fail refuse(.InvalidScope, "the openid scope is required") }
+    let nonce = params.get("nonce")
+    if kind.is_front_channel() && nonce.is_none() { fail bad_request("nonce is required for response_type ${kind.name()}") }
+    if kind.has_token() && is_sender_constrained(client, profile) { fail bad_request("tokens of this client cannot be sent through the browser") }
+    let out = PendingAuthz {
+        client_id: client.client_id.clone(), redirect_uri: back.redirect_uri.clone(), response_type: kind, response_mode: back.mode, scopes, state: back.state.clone(), nonce,
+        code_challenge: pkce_challenge(client, params, kind, profile)?, dpop_jkt: params.get("dpop_jkt"), prompt: serotype.core.Prompt.parse_list(params.get("prompt") ?? "")?,
+        max_age: m.default_max_age, acr_values: words(params.get("acr_values")), ui_locales: words(params.get("ui_locales")), login_hint: params.get("login_hint"), requested_at: now,
+    }
+    if out.dpop_jkt is .Some(jkt) && jkt.len() != 43 { fail bad_request("malformed dpop_jkt") }
+    if params.get("max_age") is .Some(text) { out.max_age = .Some(std.num.parse_u64(text) catch { _ => fail bad_request("max_age must be a number") }) }
+    if params.get("display") is .Some(text) { out.display = .Some(serotype.core.Display.parse(text)?) }
+    if params.get("claims") is .Some(text) { out.claims = serotype.core.ClaimsRequest.parse(text)? }
+    expectations(server, client, params, mut out)?
+    out
+}
+
+/// Whether the client registered the response type, in whatever order it wrote the values.
+priv fn registered_response_type(client: RegisteredClient, kind: serotype.core.ResponseType) -> bool {
+    for name in client.metadata.response_types {
+        if (try { serotype.core.ResponseType.parse(name)? }) is .Ok(t) && t == kind { return true }
+    }
+    false
+}
+
+/// The S256 challenge. `plain` is refused, and so is a public client without one: nothing else would
+/// tie its code to it (RFC 9700 §2.1.1).
+priv fn pkce_challenge(client: RegisteredClient, params: serotype.core.Params, kind: serotype.core.ResponseType, profile: serotype.core.SecurityProfile) -> Option<str> fails { serotype.core.OAuthError } {
+    let challenge = params.get("code_challenge")
+    let .Some(text) = challenge else {
+        if params.has("code_challenge_method") { fail bad_request("code_challenge_method without code_challenge") }
+        if kind.has_code() && (profile.requires_pkce_s256() || client.is_public()) { fail bad_request("PKCE is required") }
+        return .None
+    }
+    let method = serotype.core.CodeChallengeMethod.parse(params.get("code_challenge_method"))?
+    if !(method is .S256) { fail bad_request("code_challenge_method must be S256") }
+    serotype.core.check_challenge(text, method)?
+    if kind.has_code() { challenge } else { .None }
+}
+
+priv fn words(text: Option<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in (text ?? "").split(" ") {
+        if !w.is_empty() { out.push(w.clone()) }
+    }
+    out
+}
+
+/// Reads who the client expects and how they must have authenticated.
+priv fn expectations(server: Server, client: RegisteredClient, params: serotype.core.Params, mut out: PendingAuthz) fails { serotype.core.OAuthError } {
+    if params.get("id_token_hint") is .Some(hint) { out.expected_sub = check_hint(server, client, hint)?.sub }
+    for e in out.claims.id_token {
+        if e.name == "acr" && e.spec.essential {
+            if e.spec.value is .Some(one) { out.essential_acrs.push(one.clone()) }
+            for one in e.spec.values { out.essential_acrs.push(one.clone()) }
+        }
+    }
+    for list in [out.claims.id_token.clone(), out.claims.userinfo.clone()] {
+        for e in list {
+            if e.name != "sub" || e.spec.value.is_none() { continue }
+            if out.expected_sub.is_some() && out.expected_sub != e.spec.value { fail bad_request("the request names two different subjects") }
+            out.expected_sub = e.spec.value.clone()
+        }
+    }
+}
+
+/// Verifies an `id_token_hint` of this client. Encrypted ones are not accepted: clients are to send
+/// the signed token inside.
+priv fn check_hint(server: Server, client: RegisteredClient, hint: str) -> serotype.jose.JwtClaims fails { serotype.core.OAuthError } {
+    let keys = verification_keys(server.keys)
+    if client.id_token_alg.is_symmetric() && client.client_secret is .Some(secret) {
+        keys = serotype.jose.Jwks.of(serotype.core.client_secret_key(secret) catch { e => fail e.to_oauth(.InvalidRequest) })
+    }
+    serotype.core.verify_id_token_hint(hint, keys, server.config.issuer, .Some(client.client_id.clone()), [client.id_token_alg])?
+}
+
+// The decision.
+
+/// Takes the request as far as it gets: to the login page, the consent page, or the response. `first`
+/// is the request itself; later calls follow a page that did something about it.
+priv fn advance(server: Server, client: RegisteredClient, pending: PendingAuthz, session_id: Option<str>, first: bool, now: i64, mut rng: serotype.core.Entropy) -> Outcome needs { Ports } fails { StoreError, serotype.core.OAuthError, serotype.core.OidcError } {
+    let back = ReturnPath { client: client.clone(), redirect_uri: pending.redirect_uri.clone(), mode: pending.response_mode, state: pending.state.clone() }
+    let silent = pending.prompt.contains(.None)
+    let session = live_session(session_id, now)?
+    let .Some(s) = session else {
+        if silent { return .Respond(error_response(server, back, refuse(.LoginRequired, "the user is not signed in"), now, mut rng)?) }
+        return .NeedsLogin(pending.clone())
+    }
+    if login_problem(server, client, pending, s, first, now)? is .Some(problem) {
+        // A fresh login that still does not fit will not fit the next time either.
+        let retry = first || s.auth_time < pending.requested_at
+        if silent || !retry { return .Respond(error_response(server, back, problem, now, mut rng)?) }
+        return .NeedsLogin(pending.clone())
+    }
+    if needs_consent(client, pending, s.sub, first)? {
+        if silent { return .Respond(error_response(server, back, refuse(.ConsentRequired, "the user has not consented"), now, mut rng)?) }
+        return .NeedsConsent(pending.clone())
+    }
+    .Respond(success_response(server, client, pending, back, s, now, mut rng)?)
+}
+
+priv fn live_session(session_id: Option<str>, now: i64) -> Option<Session> needs { SessionStore } fails { StoreError } {
+    let .Some(id) = session_id else { return .None }
+    let found = SessionStore.find_session(id)?
+    if found is .Some(s) && s.expires_at > now { found } else { .None }
+}
+
+/// Why the user has to authenticate again, if they have to.
+priv fn login_problem(server: Server, client: RegisteredClient, p: PendingAuthz, s: Session, first: bool, now: i64) -> Option<serotype.core.OAuthError> fails { serotype.core.OidcError } {
+    let fresh = !first && s.auth_time >= p.requested_at
+    if (p.prompt.contains(.Login) || p.prompt.contains(.SelectAccount)) && !fresh { return .Some(refuse(.LoginRequired, "the user has to sign in again")) }
+    if p.max_age is .Some(limit) && !fresh && (limit == 0 || now > after(s.auth_time, limit)) { return .Some(refuse(.LoginRequired, "the user signed in too long ago")) }
+    if p.expected_sub is .Some(wanted) && client_subject(client, server.config, s.sub)? != wanted { return .Some(refuse(.LoginRequired, "another user is signed in")) }
+    if !p.essential_acrs.is_empty() && !(s.acr is .Some(acr) && p.essential_acrs.contains(acr)) { return .Some(refuse(.UnmetAuthenticationRequirements, "the required authentication context was not reached")) }
+    .None
+}
+
+/// The claims asked for one by one, which consent has to cover as well.
+priv fn requested_claims(p: PendingAuthz) -> Vec<str> {
+    let out: Vec<str> = []
+    for list in [p.claims.id_token.clone(), p.claims.userinfo.clone()] {
+        for e in list {
+            if !is_protocol_claim(e.name) && !out.contains(e.name) { out.push(e.name.clone()) }
+        }
+    }
+    out
+}
+
+priv fn needs_consent(client: RegisteredClient, p: PendingAuthz, sub: str, first: bool) -> bool needs { SessionStore } fails { StoreError } {
+    let consent = SessionStore.find_consent(sub, client.client_id)?
+    if p.prompt.contains(.Consent) && (first || !(consent is .Some(c) && c.granted_at >= p.requested_at)) { return true }
+    if client.skip_consent { return false }
+    let .Some(c) = consent else { return true }
+    for s in p.scopes {
+        if !c.scopes.contains(s) { return true }
+    }
+    for name in requested_claims(p) {
+        if !c.claims.contains(name) { return true }
+    }
+    false
+}
+
+// The pages' side.
+
+/// Continues a request after the user signed in or decided. The session is looked at afresh, so the
+/// answer may again be a page to show.
+pub fn complete_authorization(server: Server, pending: PendingAuthz, session_id: Option<str>, now: i64, entropy: [u8]) -> Outcome needs { Ports } {
+    settle(server, .Continue(pending.clone()), session_id, now, entropy)
+}
+
+priv fn continue_authorization(server: Server, pending: PendingAuthz, session_id: Option<str>, now: i64, mut rng: serotype.core.Entropy) -> Outcome needs { Ports } fails { StoreError, serotype.core.OAuthError, serotype.core.OidcError } {
+    let .Some(client) = ClientStore.find_client(pending.client_id)? else { fail bad_request("unknown client") }
+    advance(server, client, pending, session_id, false, now, mut rng)?
+}
+
+/// Records that the signed-in user allows what `pending` asks for, on top of what they allowed this
+/// client before, and continues the request. `withheld` are scopes the user struck out; the client gets
+/// the rest. `openid` cannot be withheld.
+pub fn grant_consent(server: Server, pending: PendingAuthz, withheld: Vec<str>, session_id: Option<str>, now: i64, entropy: [u8]) -> Outcome needs { Ports } {
+    let kept = pending.clone()
+    kept.scopes.retain { s => s == "openid" || !withheld.contains(s) }
+    let saved = try {
+        if live_session(session_id, now)? is .Some(s) {
+            let consent = Consent { sub: s.sub.clone(), client_id: pending.client_id.clone(), scopes: kept.scopes.clone(), claims: requested_claims(pending), granted_at: now }
+            if SessionStore.find_consent(s.sub, pending.client_id)? is .Some(before) {
+                for x in before.scopes {
+                    if !consent.scopes.contains(x) && !withheld.contains(x) { consent.scopes.push(x.clone()) }
+                }
+                for x in before.claims {
+                    if !consent.claims.contains(x) { consent.claims.push(x.clone()) }
+                }
+            }
+            SessionStore.save_consent(consent)?
+        }
+    }
+    if saved is .Err(e) { return .Failed { response: unavailable().to_response(), why: "$e" } }
+    complete_authorization(server, kept, session_id, now, entropy)
+}
+
+/// Tells the client that the user refused.
+pub fn deny_authorization(server: Server, pending: PendingAuthz, now: i64, entropy: [u8]) -> Outcome needs { Ports } { settle(server, .Deny(pending.clone()), .None, now, entropy) }
+
+priv fn denied(server: Server, pending: PendingAuthz, now: i64, mut rng: serotype.core.Entropy) -> Outcome needs { ClientStore } fails { StoreError, serotype.core.OAuthError, serotype.core.OidcError } {
+    let .Some(client) = ClientStore.find_client(pending.client_id)? else { fail bad_request("unknown client") }
+    let back = ReturnPath { client, redirect_uri: pending.redirect_uri.clone(), mode: pending.response_mode, state: pending.state.clone() }
+    .Respond(error_response(server, back, refuse(.AccessDenied, "the user denied the request"), now, mut rng)?)
+}
+
+// The answer.
+
+priv fn error_response(server: Server, back: ReturnPath, error: serotype.core.OAuthError, now: i64, mut rng: serotype.core.Entropy) -> serotype.core.HttpResponse fails { serotype.core.OidcError } {
+    send_response(server, back, error.to_params(back.state, .Some(server.config.issuer.clone())), now, mut rng)?
+}
+
+/// Sends the parameters to the client by the mode in force, signed for the `.jwt` modes (JARM).
+priv fn send_response(server: Server, back: ReturnPath, params: serotype.core.Params, now: i64, mut rng: serotype.core.Entropy) -> serotype.core.HttpResponse fails { serotype.core.OidcError } {
+    if !back.mode.is_jwt() { return serotype.core.authorization_response(back.redirect_uri, back.mode, params)? }
+    let m = back.client.metadata
+    let alg = back.client.id_token_alg
+    if m.authorization_signed_response_alg is .Some(name) { alg = serotype.jose.JwsAlg.parse(name) catch { e => fail jose_failure(e) } }
+    let key = if alg.is_symmetric() { serotype.core.client_secret_key(client_secret(back.client)?)? } else { server.keys.signing_key(alg)? }
+    let jwt = serotype.core.JarmResponse { issuer: server.config.issuer.clone(), client_id: back.client.client_id.clone(), params: params.clone(), now_epoch: now }.sign(alg, key)?
+    if response_encryption(m.authorization_encrypted_response_alg, m.authorization_encrypted_response_enc)? is .Some(e) {
+        let recipient = recipient_key(back.client, e)?
+        jwt = serotype.jose.jwt_encrypt(serotype.jose.JweHeader { alg: e.alg, enc: e.enc, kid: recipient.kid.clone() }, jwt, recipient, rng.bytes()) catch { x => fail jose_failure(x) }
+    }
+    let wrapped = serotype.core.Params.new()
+    wrapped.add("response", jwt)
+    serotype.core.authorization_response(back.redirect_uri, back.mode, wrapped)?
+}
+
+priv fn success_response(server: Server, client: RegisteredClient, p: PendingAuthz, back: ReturnPath, s: Session, now: i64, mut rng: serotype.core.Entropy) -> serotype.core.HttpResponse needs { Ports } fails { StoreError, serotype.core.OAuthError, serotype.core.OidcError } {
+    let c = server.config
+    // From here on the client has to hear of the session's end.
+    if !SessionStore.join_session(s.session_id, client.client_id)? { return error_response(server, back, refuse(.LoginRequired, "the session has ended"), now, mut rng)? }
+    let grant = GrantContext {
+        grant_id: rng.token(), client_id: client.client_id.clone(), sub: .Some(s.sub.clone()), scopes: p.scopes.clone(), claims: p.claims.clone(),
+        auth_time: .Some(s.auth_time), acr: s.acr.clone(), amr: s.amr.clone(), session_id: .Some(s.session_id.clone()),
+    }
+    let out = serotype.core.Params.new()
+    let parts = IdTokenParts { nonce: p.nonce.clone(), state: p.state.clone(), with_scope_claims: p.response_type is .IdToken }
+    if p.response_type.has_code() {
+        let code = rng.token()
+        out.add("code", code)
+        GrantStore.save_code(handle_key(code), CodeRecord {
+            grant: grant.clone(), redirect_uri: p.redirect_uri.clone(), nonce: p.nonce.clone(), code_challenge: p.code_challenge.clone(), dpop_jkt: p.dpop_jkt.clone(),
+            expires_at: after(now, c.code_ttl_secs), keep_until: grant_horizon(c, now),
+        })?
+        parts.code = .Some(code)
+    }
+    if p.response_type.has_token() {
+        let token = issue_access_token(c, grant, TokenBinding {}, now, mut rng)?
+        out.add("access_token", token)
+        out.add("token_type", "Bearer")
+        out.add("expires_in", "${c.access_token_ttl_secs}")
+        out.add_list("scope", p.scopes)
+        parts.access_token = .Some(token)
+    }
+    if p.response_type.has_id_token() { out.add("id_token", issue_id_token(server, client, grant, parts, now, mut rng)?) }
+    out.add_opt("state", p.state)
+    out.add("iss", c.issuer)
+    send_response(server, back, out, now, mut rng)?
+}

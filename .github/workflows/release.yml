@@ -1,0 +1,146 @@
+name: Release
+
+# A v* tag publishes a release. Started by hand on a branch, this builds the same archives and stops
+# there, leaving them as artifacts of the run. Started by hand on a tag, it publishes that tag.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+env:
+  # Also in ci.yml.
+  BLOOD_VERSION: "0.0.26"
+
+jobs:
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+
+  # Programs that use the library build it from source. The archives hold the demo server.
+  build:
+    name: Build ${{ matrix.archive }}
+    needs: ci
+    strategy:
+      matrix:
+        include:
+          - { target: linux-x64, archive: linux-x86_64, os: ubuntu-24.04 }
+          - { target: linux-arm64, archive: linux-arm64, os: ubuntu-24.04-arm }
+          - { target: macos-arm64, archive: macos-arm64, os: macos-15 }
+          - { target: windows-x64, archive: windows-x86_64, os: windows-2022, exe: .exe }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      # By default Blood builds for x86-64 CPUs with AVX2. This should start on older ones too.
+      BLOOD_CPU: generic
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blood
+        with:
+          version: ${{ env.BLOOD_VERSION }}
+
+      - name: Check the tag
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          for manifest in pkg/*/package.blood examples/demo_server/package.blood; do
+            if ! grep -qF "version: \"${GITHUB_REF_NAME#v}\"" "$manifest"; then
+              echo "::error file=$manifest::$GITHUB_REF_NAME does not match the version in $manifest"
+              exit 1
+            fi
+          done
+      - name: Build the demo
+        run: blood build serotype.demo.main --release --target ${{ matrix.target }} -o build/serotype-demo${{ matrix.exe }}
+      - name: Start the demo
+        run: ./build/serotype-demo${{ matrix.exe }} --help
+
+      - name: Name the archive
+        id: name
+        shell: bash
+        env:
+          ARCHIVE: ${{ matrix.archive }}
+        run: echo "name=serotype-demo-${GITHUB_REF_NAME//\//-}-$ARCHIVE" >> "$GITHUB_OUTPUT"
+      - name: Pack
+        if: runner.os != 'Windows'
+        env:
+          NAME: ${{ steps.name.outputs.name }}
+          COPYFILE_DISABLE: 1
+        run: |
+          mkdir "$NAME"
+          cp build/serotype-demo README.md LICENSE "$NAME"
+          tar czf "$NAME.tar.gz" "$NAME"
+      - name: Pack
+        if: runner.os == 'Windows'
+        env:
+          NAME: ${{ steps.name.outputs.name }}
+        run: |
+          New-Item -ItemType Directory $env:NAME | Out-Null
+          Copy-Item build\serotype-demo.exe, README.md, LICENSE $env:NAME
+          Compress-Archive $env:NAME "$env:NAME.zip"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.name.outputs.name }}
+          path: ${{ steps.name.outputs.name }}.${{ runner.os == 'Windows' && 'zip' || 'tar.gz' }}
+          if-no-files-found: error
+
+  checksums:
+    name: Checksums
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          # Not the SHA256SUMS of an earlier attempt.
+          pattern: serotype-demo-*
+          merge-multiple: true
+      - name: Write SHA256SUMS.txt
+        working-directory: dist
+        run: |
+          sha256sum -- * > ../SHA256SUMS.txt
+          mv ../SHA256SUMS.txt .
+          cat SHA256SUMS.txt
+          [ "$(wc -l < SHA256SUMS.txt)" -eq 4 ]
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: SHA256SUMS
+          path: dist/SHA256SUMS.txt
+          overwrite: true
+
+  # The only job that can write to the repository, and it runs for tags alone.
+  publish:
+    name: Publish the release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: checksums
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Verify the archives
+        working-directory: dist
+        run: sha256sum --strict -c SHA256SUMS.txt
+      # A second attempt finds the release of the first, maybe still a draft, and completes it.
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+            gh release edit "$GITHUB_REF_NAME" --draft=false
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes
+          fi

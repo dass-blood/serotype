@@ -1,0 +1,130 @@
+/// Logout, seen from the provider, from the client that starts it and from those that are told.
+namespace serotype.op
+
+priv const BYE: str = "https://rp.example/bye"
+
+priv fn logout_metadata() -> serotype.core.ClientMetadata {
+    let m = client_metadata()
+    m.post_logout_redirect_uris = [BYE.clone()]
+    m.backchannel_logout_uri = .Some("https://rp.example/backchannel")
+    m.backchannel_logout_session_required = .Some(true)
+    m
+}
+
+priv fn id_token_of(done: Login) -> serotype.rp.VerifiedIdToken fails { serotype.rp.RpError } {
+    let .Some(t) = done.tokens.id_token else { fail serotype.rp.RpError.NonceMismatch }
+    t.clone()
+}
+
+/// Opens `url` in the browser that holds Alice's session.
+priv fn visited(p: Pair, url: str, n: u64) -> Outcome needs { Ports } { p.server.handle(serotype.core.HttpRequest.get(url), .Some("session-alice"), NOW, seed(n)) }
+
+priv fn still_active(p: Pair, token: std.Redacted<str>, n: u64) -> bool needs { Ports } fails { serotype.rp.RpError } {
+    serotype.rp.accept_introspection_response(sent(p.server, serotype.rp.build_introspection_request(p.client, p.meta, serotype.core.TokenReference { token: token.clone() }, NOW, seed(n))?, n + 1))?.active
+}
+
+test "logout by a client: the session and its tokens end, and every client is told once" {
+    provide { Ports.Memory(new_state()) } {
+        let first = pair(op_config(), logout_metadata())?
+        let pairwise = logout_metadata()
+        pairwise.subject_type = .Some("pairwise")
+        pairwise.backchannel_logout_uri = .Some("https://two.example/backchannel")
+        let second = pair_named(op_config(), pairwise, "c2")?
+        let bystander = pair_named(op_config(), logout_metadata(), "c3")?
+        let one = login(first, serotype.rp.AuthStartOptions {}, 100)?
+        let two = login(second, serotype.rp.AuthStartOptions {}, 200)?
+        assert id_token_of(one)?.sid.is_some() && id_token_of(one)?.sid != id_token_of(two)?.sid
+
+        let url = serotype.rp.build_logout_url(first.client, first.meta, .Some(id_token_of(one)?), .Some(BYE), .Some("s-9"))?
+        let .LoggedOut { response, backchannel } = visited(first, url, 1) else { fail serotype.rp.RpError.StateMismatch }
+        assert response.status == 303 && location(response)? == "$BYE?state=s-9"
+        assert SessionStore.find_session("session-alice")?.is_none()
+        assert !still_active(first, one.tokens.access_token, 10)? && !still_active(second, two.tokens.refresh_token ?? std.Redacted.new(""), 12)?
+
+        assert backchannel.len() == 2
+        for (p, done, req) in [(first.clone(), one, backchannel[0].clone()), (second, two, backchannel[1].clone())] {
+            let seen = serotype.rp.JtiReplayCache.new(map_key(), 10)
+            let told = serotype.rp.verify_backchannel_logout(p.client, p.meta, p.jwks, mut seen, req, NOW)?
+            assert told.sub == .Some(id_token_of(done)?.sub) && told.sid == id_token_of(done)?.sid
+            let again: Result<serotype.rp.LogoutSubject, serotype.rp.RpError> = try { serotype.rp.verify_backchannel_logout(p.client, p.meta, p.jwks, mut seen, req, NOW)? }
+            assert again is .Err(.Replayed)
+            // Meant for one client only, and not for later.
+            let other: Result<serotype.rp.LogoutSubject, serotype.rp.RpError> = try { serotype.rp.verify_backchannel_logout(bystander.client, p.meta, p.jwks, mut seen, req, NOW)? }
+            assert other is .Err(_)
+            let late: Result<serotype.rp.LogoutSubject, serotype.rp.RpError> = try { serotype.rp.verify_backchannel_logout(p.client, p.meta, p.jwks, mut seen, req, NOW + 1000)? }
+            assert late is .Err(_)
+        }
+        // Nothing is left to end.
+        assert visited(first, url, 2) is .LoggedOut { response, backchannel } && backchannel.is_empty() && location(response)? == "$BYE?state=s-9"
+    }
+}
+
+test "logout without proof asks the user first" {
+    provide { Ports.Memory(new_state()) } {
+        let p = pair(op_config(), logout_metadata())?
+        let done = login(p, serotype.rp.AuthStartOptions {}, 100)?
+        let bare = serotype.rp.build_logout_url(p.client, p.meta, .None, .Some(BYE), .None)?
+        let .NeedsLogoutConfirmation(pending) = visited(p, bare, 1) else { fail serotype.rp.RpError.StateMismatch }
+        assert pending.client_id == .Some("c1") && pending.redirect_to == .Some(BYE) && SessionStore.find_session("session-alice")?.is_some()
+        assert visited(p, "$ISSUER/logout", 2) is .NeedsLogoutConfirmation(_)
+
+        // A hint about a session that is not the one of this browser proves nothing either.
+        SessionStore.save_session(Session { session_id: "session-bob", sub: "bob-1", auth_time: NOW, expires_at: NOW + 1000 })?
+        let url = serotype.rp.build_logout_url(p.client, p.meta, .Some(id_token_of(done)?), .None, .None)?
+        assert p.server.handle(serotype.core.HttpRequest.get(url), .Some("session-bob"), NOW, seed(3)) is .NeedsLogoutConfirmation(_)
+
+        assert confirm_logout(p.server, pending, "session-alice", NOW, seed(4)) is .LoggedOut { response, backchannel } && location(response)? == BYE && backchannel.len() == 1
+        assert SessionStore.find_session("session-alice")?.is_none() && SessionStore.find_session("session-bob")?.is_some()
+    }
+}
+
+test "logout never redirects to an address that is not registered" {
+    provide { Ports.Memory(new_state()) } {
+        let p = pair(op_config(), logout_metadata())?
+        let done = login(p, serotype.rp.AuthStartOptions {}, 100)?
+        for uri in ["https://evil.example/", "https://rp.example/bye/", REDIRECT] {
+            let r = answered(visited(p, serotype.rp.build_logout_url(p.client, p.meta, .Some(id_token_of(done)?), .Some(uri.clone()), .None)?, 1))
+            assert r.status == 400 && r.header("Location")?.is_none()
+        }
+        assert answered(visited(p, "$ISSUER/logout?post_logout_redirect_uri=https%3A%2F%2Fevil.example", 2)).header("Location")?.is_none()
+        assert answered(visited(p, "$ISSUER/logout?client_id=nobody", 3)).status == 400 && answered(visited(p, "$ISSUER/logout?id_token_hint=x.y.z", 4)).status == 400
+        assert SessionStore.find_session("session-alice")?.is_some()
+        // An expired ID Token is still a good hint.
+        let url = serotype.rp.build_logout_url(p.client, p.meta, .Some(id_token_of(done)?), .None, .None)?
+        assert p.server.handle(serotype.core.HttpRequest.get(url), .Some("session-alice"), NOW + 8000, seed(5)) is .LoggedOut { .. }
+    }
+}
+
+test "front-channel logout: the clients' pages load in frames" {
+    provide { Ports.Memory(new_state()) } {
+        let metadata = client_metadata()
+        metadata.post_logout_redirect_uris = [BYE.clone()]
+        metadata.frontchannel_logout_uri = .Some("https://rp.example/front?a=1&b=2")
+        metadata.frontchannel_logout_session_required = .Some(true)
+        let p = pair(op_config(), metadata)?
+        let id = id_token_of(login(p, serotype.rp.AuthStartOptions {}, 100)?)?
+        let out = visited(p, serotype.rp.build_logout_url(p.client, p.meta, .Some(id.clone()), .Some(BYE), .None)?, 1)
+        let .LoggedOut { response, backchannel } = out else { fail serotype.rp.RpError.StateMismatch }
+        let html = body_text(response)
+        assert response.status == 200 && backchannel.is_empty() && html.contains("content=\"3;url=$BYE\"") && html.contains("<iframe")
+        assert (response.header("Content-Security-Policy")? ?? "").contains("frame-src https://rp.example;") && response.is_no_store()
+        let from = (html.find("src=\"") ?? 0) + 5
+        let end = html.find_from("\"", from) ?? html.len()
+        let framed = serotype.core.HttpRequest.get(unescaped(html[from..end].clone()))
+        assert framed.url.starts_with("https://rp.example/front?a=1&b=2&") && serotype.rp.verify_frontchannel_logout(p.meta, id, framed, true)?
+        let elsewhere = id.clone()
+        elsewhere.sid = .Some("another session")
+        assert !serotype.rp.verify_frontchannel_logout(p.meta, elsewhere, framed, true)?
+    }
+}
+
+test "offline access outlives the session" {
+    provide { Ports.Memory(new_state()) } {
+        let p = pair(op_config(), logout_metadata())?
+        let (plan, tx) = serotype.rp.build_authorization_request(p.client, p.meta, serotype.rp.AuthStartOptions { scopes: ["openid", "offline_access"], prompt: [.Consent] }, NOW, seed(1))?
+        let tokens = exchanged(p, tx, serotype.rp.verify_authorization_callback(p.client, p.meta, p.jwks, tx, authorized(p, plan, 10)?, NOW)?, 20)?
+        let session_only = login(p, serotype.rp.AuthStartOptions {}, 100)?.tokens
+        assert confirm_logout(p.server, PendingLogout {}, "session-alice", NOW, seed(2)) is .LoggedOut { .. }
+        assert still_active(p, tokens.refresh_token ?? std.Redacted.new(""), 30)? && !still_active(p, session_only.refresh_token ?? std.Redacted.new(""), 32)?
+    }
+}

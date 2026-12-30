@@ -1,0 +1,158 @@
+/// Algorithm registries (RFC 7518, RFC 8037) limited to what this package implements.
+namespace serotype.jose
+
+@derive(Copy, Eq)
+pub enum JwsAlg { HS256, HS384, HS512, RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384, EdDSA, None }
+
+/// Every algorithm that produces a signature; `None` is deliberately absent.
+pub const JWS_ALGS: [JwsAlg; 12] = [
+    JwsAlg.HS256, JwsAlg.HS384, JwsAlg.HS512, JwsAlg.RS256, JwsAlg.RS384, JwsAlg.RS512,
+    JwsAlg.PS256, JwsAlg.PS384, JwsAlg.PS512, JwsAlg.ES256, JwsAlg.ES384, JwsAlg.EdDSA,
+]
+
+pub fn JwsAlg.name(a: JwsAlg) -> str {
+    match a {
+        .HS256 => "HS256"
+        .HS384 => "HS384"
+        .HS512 => "HS512"
+        .RS256 => "RS256"
+        .RS384 => "RS384"
+        .RS512 => "RS512"
+        .PS256 => "PS256"
+        .PS384 => "PS384"
+        .PS512 => "PS512"
+        .ES256 => "ES256"
+        .ES384 => "ES384"
+        .EdDSA => "EdDSA"
+        .None => "none"
+    }
+}
+
+impl Show for JwsAlg {
+    fn show(x: Self, mut s: str) { s.push(x.name()) }
+}
+
+/// Algorithm names are case-sensitive: `"None"` and `"NONE"` are unknown algorithms, not `none`.
+pub fn JwsAlg.parse(name: str) -> JwsAlg fails { JoseError } {
+    if name == "none" { return .None }
+    for a in JWS_ALGS {
+        if a.name() == name { return a }
+    }
+    fail .UnsupportedAlg(name.clone())
+}
+
+pub fn JwsAlg.is_symmetric(a: JwsAlg) -> bool { a is .HS256 | .HS384 | .HS512 }
+
+pub fn JwsAlg.is_asymmetric(a: JwsAlg) -> bool { !a.is_symmetric() && !(a is .None) }
+
+pub fn JwsAlg.is_rsa(a: JwsAlg) -> bool { a is .RS256 | .RS384 | .RS512 | .PS256 | .PS384 | .PS512 }
+
+/// The algorithms FAPI 2.0 Security Profile §5.4.1 names: PS256, ES256 and EdDSA with Ed25519.
+pub fn JwsAlg.is_fapi2_allowed(a: JwsAlg) -> bool { a is .PS256 | .ES256 | .EdDSA }
+
+/// The hash behind the algorithm. Ed25519 hashes with SHA-512 internally, which is also the hash
+/// OpenID Connect implementations use for `at_hash` and `c_hash` under `EdDSA`.
+pub fn JwsAlg.hash(a: JwsAlg) -> tls.HashAlg fails { JoseError } {
+    match a {
+        .HS256 | .RS256 | .PS256 | .ES256 => .Sha256
+        .HS384 | .RS384 | .PS384 | .ES384 => .Sha384
+        .HS512 | .RS512 | .PS512 | .EdDSA => .Sha512
+        .None => fail .UnsignedToken
+    }
+}
+
+/// Bytes of the algorithm's hash: 32, 48 or 64, and 0 for `none`.
+pub fn JwsAlg.hash_len(a: JwsAlg) -> u64 {
+    match a {
+        .HS256 | .RS256 | .PS256 | .ES256 => 32
+        .HS384 | .RS384 | .PS384 | .ES384 => 48
+        .HS512 | .RS512 | .PS512 | .EdDSA => 64
+        .None => 0
+    }
+}
+
+@derive(Copy, Eq)
+pub enum JweAlg { Dir, A128KW, A256KW, RsaOaep, RsaOaep256, EcdhEs, EcdhEsA128KW, EcdhEsA256KW }
+
+pub const JWE_ALGS: [JweAlg; 8] = [
+    JweAlg.Dir, JweAlg.A128KW, JweAlg.A256KW, JweAlg.RsaOaep, JweAlg.RsaOaep256,
+    JweAlg.EcdhEs, JweAlg.EcdhEsA128KW, JweAlg.EcdhEsA256KW,
+]
+
+pub fn JweAlg.name(a: JweAlg) -> str {
+    match a {
+        .Dir => "dir"
+        .A128KW => "A128KW"
+        .A256KW => "A256KW"
+        .RsaOaep => "RSA-OAEP"
+        .RsaOaep256 => "RSA-OAEP-256"
+        .EcdhEs => "ECDH-ES"
+        .EcdhEsA128KW => "ECDH-ES+A128KW"
+        .EcdhEsA256KW => "ECDH-ES+A256KW"
+    }
+}
+
+impl Show for JweAlg {
+    fn show(x: Self, mut s: str) { s.push(x.name()) }
+}
+
+pub fn JweAlg.parse(name: str) -> JweAlg fails { JoseError } {
+    for a in JWE_ALGS {
+        if a.name() == name { return a }
+    }
+    fail .UnsupportedAlg(name.clone())
+}
+
+pub fn JweAlg.is_symmetric(a: JweAlg) -> bool { a is .Dir | .A128KW | .A256KW }
+
+pub fn JweAlg.is_asymmetric(a: JweAlg) -> bool { !a.is_symmetric() }
+
+pub fn JweAlg.is_ecdh(a: JweAlg) -> bool { a is .EcdhEs | .EcdhEsA128KW | .EcdhEsA256KW }
+
+@derive(Copy, Eq)
+pub enum JweEnc { A128GCM, A256GCM, A128CBC_HS256, A256CBC_HS512 }
+
+pub const JWE_ENCS: [JweEnc; 4] = [JweEnc.A128GCM, JweEnc.A256GCM, JweEnc.A128CBC_HS256, JweEnc.A256CBC_HS512]
+
+pub fn JweEnc.name(e: JweEnc) -> str {
+    match e {
+        .A128GCM => "A128GCM"
+        .A256GCM => "A256GCM"
+        .A128CBC_HS256 => "A128CBC-HS256"
+        .A256CBC_HS512 => "A256CBC-HS512"
+    }
+}
+
+impl Show for JweEnc {
+    fn show(x: Self, mut s: str) { s.push(x.name()) }
+}
+
+pub fn JweEnc.parse(name: str) -> JweEnc fails { JoseError } {
+    for e in JWE_ENCS {
+        if e.name() == name { return e }
+    }
+    fail .UnsupportedAlg(name.clone())
+}
+
+/// Bytes of the content encryption key.
+pub fn JweEnc.key_len(e: JweEnc) -> u64 {
+    match e {
+        .A128GCM => 16
+        .A256GCM | .A128CBC_HS256 => 32
+        .A256CBC_HS512 => 64
+    }
+}
+
+pub fn JweEnc.iv_len(e: JweEnc) -> u64 {
+    match e {
+        .A128GCM | .A256GCM => 12
+        .A128CBC_HS256 | .A256CBC_HS512 => 16
+    }
+}
+
+pub fn JweEnc.tag_len(e: JweEnc) -> u64 {
+    match e {
+        .A128GCM | .A256GCM | .A128CBC_HS256 => 16
+        .A256CBC_HS512 => 32
+    }
+}

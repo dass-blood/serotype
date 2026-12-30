@@ -1,0 +1,511 @@
+/// Attacks that broke other implementations, tried against this one: on tokens, on the authorization
+/// endpoint, on codes and tokens in the wrong hands, and on the pages.
+namespace serotype.conformance
+
+// Tokens.
+
+priv fn b64(bytes: [u8]) -> str { serotype.jose.base64url_encode(bytes) }
+
+/// A compact JWS put together by hand, so nothing refuses to write it.
+priv fn hand_made(header: str, payload: str, signature: [u8]) -> str { "${b64(std.bytes.of_str(header))}.${b64(std.bytes.of_str(payload))}.${b64(signature)}" }
+
+/// The same with an HMAC over it under any bytes at all.
+priv fn maced(header: str, payload: str, secret: [u8]) -> str fails { serotype.jose.JoseError } {
+    let input = "${b64(std.bytes.of_str(header))}.${b64(std.bytes.of_str(payload))}"
+    "$input.${b64(serotype.jose.hmac_sign(.Sha256, secret, input)?)}"
+}
+
+/// Everything a verifier could be talked into: every algorithm is on the list.
+priv fn lenient() -> serotype.jose.JwsPolicy { serotype.jose.JwsPolicy { allowed_algs: serotype.jose.JWS_ALGS.to_vec() } }
+
+priv fn passes(token: str, key: serotype.jose.Jwk, policy: serotype.jose.JwsPolicy) -> bool { (try { serotype.jose.jws_verify_compact(token, key, policy)? }) is .Ok(_) }
+
+/// A client that authenticates with a key, and the form it would send for a token.
+priv fn keyed_pair(key: serotype.jose.Jwk) -> Pair needs { serotype.op.Ports } fails { serotype.op.StoreError, serotype.jose.JoseError, serotype.core.OidcError, serotype.core.OAuthError, serotype.rp.RpError } {
+    let metadata = with_client_keys(client_metadata(), [key.clone()])?
+    metadata.token_endpoint_auth_method = .Some("private_key_jwt")
+    pair(op_config(), metadata)?
+}
+
+priv fn with_assertion(p: Pair, assertion: str, n: u64) -> serotype.core.HttpResponse needs { serotype.op.Ports } {
+    sent(p.server, serotype.core.HttpRequest.post_form("$ISSUER/token", form_of([("grant_type", "client_credentials"), ("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"), ("client_assertion", assertion.clone())])), n)
+}
+
+priv fn assertion_claims(jti: str) -> str { "{\"iss\":\"c1\",\"sub\":\"c1\",\"aud\":\"$ISSUER\",\"jti\":\"$jti\",\"iat\":$NOW,\"exp\":${NOW + 60}}" }
+
+test "attack: alg none in every spelling, everywhere a token is read" {
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let key = ec_key(30)?
+        let p = keyed_pair(key)?
+        let m = mock()?
+        let tx = m.started(serotype.rp.AuthStartOptions {})?
+        let claims = claims_with([("nonce", quoted(nonce_of(tx)))])
+        assert m.verdict(tx, token_response(m.signs(claims, .None)?))? == "accepted"
+        let good_signature = serotype.jose.base64url_decode(std.bytes.of_str(m.signs(claims, .None)?.split(".")[2]))?
+        for name in ["none", "None", "NONE", "nOnE", "none ", ""] {
+            for head in ["{\"alg\":\"$name\"}", "{\"alg\":\"$name\",\"kid\":\"${m.keys[0].kid ?? ""}\"}"] {
+                // Without a signature, with a real one, and with a list that names it.
+                for signature in [Vec.new<u8>(), good_signature.clone()] {
+                    let token = hand_made(head, claims, signature)
+                    assert m.verdict(tx, token_response(token))? != "accepted" && !passes(token, key.to_public()?, lenient())
+                    let hint = changed(changed(plain_request(), "id_token_hint", token), "prompt", "none")
+                    assert redirected_error(asked(p.server, hint, 1))? == "invalid_request"
+                }
+                assert error_of(with_assertion(p, hand_made(head, assertion_claims("j"), ""), 2)) == "invalid_client"
+                assert error_of(answered(asked(p.server, changed(plain_request(), "request", hand_made(head, "{\"iss\":\"c1\",\"aud\":\"$ISSUER\",\"client_id\":\"c1\",\"response_type\":\"code\"}", "")), 3))) == "invalid_request_object"
+            }
+        }
+        // A header with two algorithms is no header.
+        assert !passes(maced("{\"alg\":\"none\",\"alg\":\"HS256\"}", "{}", std.bytes.of_str(SECRET))?, serotype.jose.Jwk.from_oct(std.bytes.of_str(SECRET))?, lenient())
+    }
+}
+
+test "attack: a public key used as an HMAC secret" {
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let n: u64 = 0
+        for (alg, key) in [("RS256", rsa_key()?), ("ES256", ec_key(30)?), ("EdDSA", ed_key(30)?)] {
+            let public = key.to_public()?
+            let doc = serotype.jose.json_object(std.bytes.of_str(public.to_public_json()?))?
+            let p = keyed_pair(key)?
+            assert with_assertion(p, serotype.jose.jwt_sign(serotype.jose.JwsHeader { alg: serotype.jose.JwsAlg.parse(alg)?, kid: key.kid.clone() }, assertion_claims("ok-$alg"), key)?, 1).status == 200
+            // Every encoding of the key that is public knowledge.
+            let secrets: Vec<Vec<u8>> = [std.bytes.of_str(public.to_public_json()?), std.bytes.of_str(public.thumbprint_sha256()), std.bytes.of_str(p.jwks.to_public_json()?)]
+            for part in ["n", "x", "y"] {
+                if text(doc, part) != "" {
+                    secrets.push(std.bytes.of_str(text(doc, part)))
+                    secrets.push(serotype.jose.base64url_decode(std.bytes.of_str(text(doc, part)))?)
+                }
+            }
+            let m = mock()?
+            m.keys = [key.clone()]
+            // Even a client that takes both kinds of algorithm.
+            m.client.allowed_id_token_algs = [serotype.jose.JwsAlg.parse(alg)?, .HS256]
+            let tx = m.started(serotype.rp.AuthStartOptions {})?
+            for secret in secrets {
+                for head in ["{\"alg\":\"HS256\"}", "{\"alg\":\"HS256\",\"kid\":\"${key.kid ?? ""}\"}"] {
+                    n += 1
+                    assert !passes(maced(head, "{}", secret)?, public, lenient())
+                    assert m.verdict(tx, token_response(maced(head, claims_with([("nonce", quoted(nonce_of(tx)))]), secret)?))? != "accepted"
+                    assert error_of(with_assertion(p, maced(head, assertion_claims("j-$n"), secret)?, 2)) == "invalid_client"
+                }
+            }
+        }
+        assert n >= 24
+    }
+}
+
+test "attack: crit that is not understood, empty, or names what is not there" {
+    let key = serotype.jose.Jwk.from_oct(std.bytes.of_str(SECRET))?
+    let knows = lenient()
+    knows.understood_crit = ["exp"]
+    assert passes(maced("{\"alg\":\"HS256\",\"crit\":[\"exp\"],\"exp\":1}", "{}", std.bytes.of_str(SECRET))?, key, knows)
+    for bad in [
+        "\"crit\":[\"http://example.com/unknown\"],\"http://example.com/unknown\":true", "\"crit\":[\"exp\",\"x\"],\"exp\":1,\"x\":1", "\"crit\":[]", "\"crit\":[\"exp\"]", "\"crit\":[\"exp\",\"exp\"],\"exp\":1", "\"crit\":\"exp\",\"exp\":1",
+        "\"crit\":null", "\"crit\":[1]", "\"crit\":[\"alg\"]", "\"crit\":[\"b64\"],\"b64\":false", "\"b64\":false,\"crit\":[]", "\"crit\":[\"\"],\"\":1",
+    ] { assert !passes(maced("{\"alg\":\"HS256\",$bad}", "{}", std.bytes.of_str(SECRET))?, key, knows) }
+    // The same rule for encryption headers.
+    let kek = serotype.jose.Jwk.from_oct(Vec.filled<u8>(32, 7))?
+    let sealed = serotype.jose.jwe_encrypt_compact(serotype.jose.JweHeader { alg: .Dir, enc: .A256GCM, crit: ["x"], extra: [serotype.jose.ExtraParam { name: "x", value: .Str("1") }] }, std.bytes.of_str("hi"), kek, seed(1))?
+    let policy = serotype.jose.JwePolicy { allowed_algs: [.Dir], allowed_encs: [.A256GCM] }
+    assert (try { serotype.jose.jwe_decrypt_compact(sealed, kek, policy)? }) is .Err(.UnknownCrit(_))
+    policy.understood_crit = ["x"]
+    assert (try { serotype.jose.jwe_decrypt_compact(sealed, kek, policy)? }) is .Ok(_)
+}
+
+priv const ALPHABET: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+test "attack: other spellings of the same Base64" {
+    // Two spellings of one token pass a replay check, a deny list or a cache as two tokens.
+    let key = ec_key(1)?
+    let token = serotype.jose.jws_sign_compact(serotype.jose.JwsHeader { alg: .ES256 }, std.bytes.of_str("{\"a\":1}"), key)?
+    let parts = token.split(".")
+    let (h, p, s) = (parts[0].clone(), parts[1].clone(), parts[2].clone())
+    assert passes(token, key, lenient()) && s.len() == 86
+    for bad in ["$h.$p.$s==", "$h.$p.$s=", "$h=.$p.$s", "$h.$p=.$s", " $token", "$token ", "$token\n", "$h.$p.$s.", "$h.$p.${s[..85]}", "$h.$p.${s}A", "$h.$p.${s[..40]}\n${s[40..]}", "$h.$p.${s.replace("-", "+").replace("_", "/")}+", "$h..$s", ".$p.$s"] { assert !passes(bad, key, lenient()) }
+    // 64 bytes leave four unused bits in the last character: fifteen other characters decode to the
+    // same signature in a decoder that ignores them.
+    let last = ALPHABET.find(s[85..86].clone()) ?? 0
+    assert last % 16 == 0
+    for i in 1u64..16 { assert !passes("$h.$p.${s[..85]}${ALPHABET[last + i..last + i + 1]}", key, lenient()) }
+}
+
+priv fn joined(a: [u8], b: [u8]) -> Vec<u8> {
+    let out = a.to_vec()
+    for x in b { out.push(x) }
+    out
+}
+
+/// The order of P-256 minus `s`, big-endian.
+priv fn negated(s: [u8]) -> Vec<u8> {
+    let order: [u8; 32] = [0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51]
+    let out = Vec.filled<u8>(32, 0)
+    let borrow: u64 = 0
+    for k in 0..32 {
+        let i = 31 - k
+        let d = 256 + order[i].to_u64() - s[i].to_u64() - borrow
+        borrow = if d < 256 { 1 } else { 0 }
+        out[i] = (d % 256).to_u8()
+    }
+    out
+}
+
+test "attack: ECDSA signatures of zeros, of the wrong size, in DER, and mirrored" {
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let key = ec_key(30)?
+        let head = "{\"alg\":\"ES256\"}"
+        let claims = assertion_claims("mirror")
+        let token = serotype.jose.jws_sign_compact(serotype.jose.JwsHeader { alg: .ES256 }, std.bytes.of_str(claims), key)?
+        let sig = serotype.jose.base64url_decode(std.bytes.of_str(token.split(".")[2]))?
+        let zeros = Vec.filled<u8>(32, 0)
+        let ones = Vec.filled<u8>(32, 0xff)
+        let (r, half) = (sig.slice(0, 32), sig.slice(32, 64))
+        let one = Vec.filled<u8>(1, 0)
+        let bad: Vec<Vec<u8>> = [
+            Vec.filled<u8>(64, 0), joined(zeros, half), joined(r, zeros), joined(ones, half), joined(r, ones), sig.slice(0, 63), joined(sig, one), joined(one, sig), serotype.jose.ecdsa_der_from_raw(sig, 32)?, Vec.new<u8>(),
+        ]
+        let input = token[..token.len() - token.split(".")[2].len()].clone()
+        for x in bad { assert !passes("$input${b64(x)}", key, lenient()) }
+        assert !passes(hand_made(head, claims.replace("c1", "c2"), sig), key, lenient())
+
+        // (r, n - s) is a second valid signature of the same message. What is good once must not become
+        // good twice by it.
+        let mirrored = "$input${b64(joined(r, negated(half)))}"
+        assert mirrored != token && passes(mirrored, key, lenient())
+        let p = keyed_pair(key)?
+        assert with_assertion(p, token, 1).status == 200
+        assert error_of(with_assertion(p, mirrored, 2)) == "invalid_client"
+    }
+}
+
+test "attack: weak RSA keys, by every door" {
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        assert (try { serotype.jose.Jwk.from_pem(PEM_RSA1024)? }) is .Err(.WeakKey(_))
+        // 1024 and 2040 bits.
+        for bytes in [128u64, 255] {
+            let weak = "{\"kty\":\"RSA\",\"n\":\"${b64(Vec.filled<u8>(bytes, 0xff))}\",\"e\":\"AQAB\"}"
+            assert (try { serotype.jose.Jwk.parse(std.bytes.of_str(weak))? }) is .Err(.WeakKey(_))
+            // A provider's document with only such a key gives a client nothing to verify with.
+            let cache = serotype.rp.JwksCache.new()
+            assert (try { cache.accept_response(serotype.core.HttpResponse.json(200, "{\"keys\":[$weak]}"), NOW)? }) is .Err(_)
+            let metadata = client_metadata()
+            metadata.token_endpoint_auth_method = .Some("private_key_jwt")
+            metadata.jwks = .Some(serotype.jose.json_object(std.bytes.of_str("{\"keys\":[$weak]}"))?)
+            let server = op_server(op_config())?
+            assert (try { serotype.op.RegisteredClient.new(server, "weak", .None, metadata)? }) is .Err(_)
+        }
+        for e in ["AQ", "Aw", "AQAA"] { assert (try { serotype.jose.Jwk.parse(std.bytes.of_str("{\"kty\":\"RSA\",\"n\":\"${b64(rsa_modulus()?)}\",\"e\":\"$e\"}"))? }) is .Err(_) }
+    }
+}
+
+priv fn rsa_modulus() -> Vec<u8> fails { serotype.jose.JoseError } {
+    serotype.jose.base64url_decode(std.bytes.of_str(text(serotype.jose.json_object(std.bytes.of_str(rsa_key()?.to_public_json()?))?, "n")))?
+}
+
+/// `token` with one bit of part `i` turned over, `at` bytes into it.
+priv fn flipped(token: str, i: u64, at: u64) -> str fails { serotype.jose.JoseError } {
+    let parts = token.split(".").map { p => p.clone() }
+    let bytes = serotype.jose.base64url_decode(std.bytes.of_str(parts[i]))?
+    bytes[at % bytes.len()] = bytes[at % bytes.len()] ^ 1
+    parts[i] = b64(bytes)
+    std.text.join(parts, ".")
+}
+
+/// Why a token was not opened.
+priv fn sealed_verdict(token: str, key: serotype.jose.Jwk) -> str {
+    let policy = serotype.jose.JwePolicy { allowed_algs: serotype.jose.JWE_ALGS.to_vec(), allowed_encs: serotype.jose.JWE_ENCS.to_vec() }
+    let r = try { serotype.jose.jwe_decrypt_compact(token, key, policy)? }
+    match r {
+        .Ok(_) => "opened"
+        .Err(e) => e.message()
+    }
+}
+
+test "attack: encrypted tokens changed anywhere fail in one way" {
+    let failed = serotype.jose.JoseError.DecryptionFailed.message()
+    let plain = std.bytes.of_str("a secret that takes more than two blocks of AES")
+    for enc in serotype.jose.JWE_ENCS {
+        let oct = serotype.jose.Jwk.from_oct(Vec.filled<u8>(enc.key_len(), 7))?
+        for (alg, key) in [(serotype.jose.JweAlg.RsaOaep, rsa_key()?), (.RsaOaep256, rsa_key()?), (.EcdhEsA256KW, serotype.jose.Jwk.generate(.P256, seed(50))?), (.A256KW, serotype.jose.Jwk.from_oct(Vec.filled<u8>(32, 7))?), (.Dir, oct)] {
+            let public = if alg.is_symmetric() { key.clone() } else { key.to_public()? }
+            let token = serotype.jose.jwe_encrypt_compact(serotype.jose.JweHeader { alg, enc }, plain, public, seed(1))?
+            assert sealed_verdict(token, key) == "opened"
+            // The wrapped key, the IV, the text, and the tag. A padding error, a bad tag and an OAEP
+            // error look the same, or they would answer an attacker's questions one bit at a time.
+            for part in 1u64..5 {
+                if part == 1 && alg is .Dir { continue }
+                for at in [0u64, 7, 15] { assert sealed_verdict(flipped(token, part, at)?, key) == failed }
+            }
+            // The header is authenticated as well: the same content under another spelling of it.
+            let parts = token.split(".")
+            let head = std.text.from_utf8_lossy(serotype.jose.base64url_decode(std.bytes.of_str(parts[0]))?)
+            let spaced = token.replace(parts[0], b64(std.bytes.of_str(head.replace("{\"alg\"", "{ \"alg\""))))
+            assert spaced != token && sealed_verdict(spaced, key) == failed
+        }
+    }
+}
+
+test "attack: the MAC is checked before the padding" {
+    // CBC without its last block decrypts to text with nonsense for padding. With the old tag the MAC
+    // says no; with a right tag, which only a holder of the key can make, the padding does.
+    let cek = Vec.filled<u8>(32, 9)
+    let key = serotype.jose.Jwk.from_oct(cek)?
+    let token = serotype.jose.jwe_encrypt_compact(serotype.jose.JweHeader { alg: .Dir, enc: .A128CBC_HS256 }, Vec.filled<u8>(40, 0x41), key, seed(1))?
+    let parts = token.split(".").map { p => p.clone() }
+    let failed = serotype.jose.JoseError.DecryptionFailed.message()
+    let cut = parts.clone()
+    let text_bytes = serotype.jose.base64url_decode(std.bytes.of_str(parts[3]))?
+    cut[3] = b64(text_bytes.view_of()[..32])
+    assert text_bytes.len() == 48 && sealed_verdict(std.text.join(cut, "."), key) == failed
+    // RFC 7518 §5.2.2.1: HMAC over AAD, IV, ciphertext and the length of the AAD in bits.
+    let aad = parts[0].clone()
+    let input = std.bytes.of_str(aad)
+    for b in serotype.jose.base64url_decode(std.bytes.of_str(parts[2]))? { input.push(b) }
+    for b in text_bytes.view_of()[..32] { input.push(b) }
+    input.push_u64_be(aad.len() * 8)
+    let mac = std.crypto.hmac_sha256(cek.view_of()[..16], input)
+    cut[4] = b64(mac[..16])
+    assert sealed_verdict(std.text.join(cut, "."), key) == failed && sealed_verdict(token, key) == "opened"
+}
+
+test "attack: compression in an encrypted token" {
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let key = serotype.jose.Jwk.from_oct(Vec.filled<u8>(32, 7))?
+        let bomb = serotype.jose.jwe_encrypt_compact(serotype.jose.JweHeader { alg: .Dir, enc: .A256GCM, zip: .Some("DEF") }, Vec.filled<u8>(500_000, 0), key, seed(1))?
+        assert bomb.len() < 5000 && sealed_verdict(bomb, key) == serotype.jose.JoseError.CompressionNotAllowed.message()
+        // The same from a client that knows the provider's encryption key.
+        let signer = ec_key(20)?
+        let p = pair(op_config(), with_client_keys(client_metadata(), [signer.clone()])?)?
+        let recipient = p.jwks.find_encryption_key(.EcdhEs, .A256GCM)?
+        let squeezed = serotype.jose.jwt_encrypt(serotype.jose.JweHeader { alg: .EcdhEs, enc: .A256GCM, zip: .Some("DEF") }, request_object(plain_request(), "z-1", [], signer)?, recipient, seed(2))?
+        assert error_of(answered(asked(p.server, changed(plain_request(), "request", squeezed), 3))) == "invalid_request_object"
+    }
+}
+
+// Codes and tokens in the wrong hands.
+
+test "attack: a code used twice takes its tokens with it" {
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let p = pair(op_config(), client_metadata())?
+        let code = approved(p.server, plain_request(), 1)?.get("code") ?? ""
+        let got = json_of(redeemed(p, code, 5)?)?
+        let (access, refresh) = (text(got, "access_token"), text(got, "refresh_token"))
+        let next = json_of(posted(p, "/token", form_of([("grant_type", "refresh_token"), ("refresh_token", refresh.clone())]), NOW, 6)?)?
+        for token in [access.clone(), text(next, "access_token")] { assert userinfo(p, token, 7)?.status == 200 }
+        assert error_of(redeemed(p, code, 8)?) == "invalid_grant"
+        for token in [access, text(next, "access_token")] { assert userinfo(p, token, 9)?.status == 401 && !active(p, std.Redacted.new(token.clone()), 10)? }
+        assert error_of(posted(p, "/token", form_of([("grant_type", "refresh_token"), ("refresh_token", text(next, "refresh_token"))]), NOW, 12)?) == "invalid_grant"
+    }
+}
+
+test "attack: a refresh token used twice ends the whole family" {
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let p = pair(op_config(), client_metadata())?
+        let got = granted(p, plain_request(), 1)?
+        let chain: Vec<std.json.Value> = [got]
+        for i in 0u64..3 { chain.push(json_of(posted(p, "/token", form_of([("grant_type", "refresh_token"), ("refresh_token", text(chain[i], "refresh_token"))]), NOW, 10 + i)?)?) }
+        for t in chain { assert userinfo(p, text(t, "access_token"), 20)?.status == 200 }
+        // Another login of the same user is another family.
+        let bystander = granted(p, plain_request(), 30)?
+        assert error_of(posted(p, "/token", form_of([("grant_type", "refresh_token"), ("refresh_token", text(chain[1], "refresh_token"))]), NOW, 40)?) == "invalid_grant"
+        for t in chain { assert userinfo(p, text(t, "access_token"), 41)?.status == 401 && error_of(posted(p, "/token", form_of([("grant_type", "refresh_token"), ("refresh_token", text(t, "refresh_token"))]), NOW, 42)?) == "invalid_grant" }
+        assert userinfo(p, text(bystander, "access_token"), 43)?.status == 200
+    }
+}
+
+test "attack: client B with everything client A ever got" {
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let a = pair(op_config(), client_metadata())?
+        let b = pair_named(op_config(), client_metadata(), "c2")?
+        // The code, with the right verifier.
+        let code = approved(a.server, plain_request(), 1)?.get("code") ?? ""
+        assert error_of(redeemed(b, code, 5)?) == "invalid_grant"
+        let got = json_of(redeemed(a, code, 6)?)?
+        let (access, refresh) = (text(got, "access_token"), text(got, "refresh_token"))
+        // The refresh token: to use, to look at, to revoke.
+        assert error_of(posted(b, "/token", form_of([("grant_type", "refresh_token"), ("refresh_token", refresh.clone())]), NOW, 7)?) == "invalid_grant"
+        for token in [access.clone(), refresh.clone()] {
+            assert body_text(posted(b, "/introspect", form_of([("token", token.clone())]), NOW, 8)?) == "{\"active\":false}"
+            assert posted(b, "/revoke", form_of([("token", token.clone())]), NOW, 9)?.status == 400
+        }
+        // The pushed request, the device code and the CIBA request.
+        let uri = text(json_of(posted(a, "/par", plain_request(), NOW, 10)?)?, "request_uri")
+        assert error_of(answered(asked(b.server, form_of([("client_id", "c2"), ("request_uri", uri)]), 11))) == "invalid_request_uri"
+        let device = text(json_of(posted(a, "/device_authorization", form_of([("scope", "openid")]), NOW, 12)?)?, "device_code")
+        assert error_of(posted(b, "/token", form_of([("grant_type", "urn:ietf:params:oauth:grant-type:device_code"), ("device_code", device)]), NOW, 13)?) == "invalid_grant"
+        let ciba = text(json_of(posted(a, "/bc-authorize", form_of([("scope", "openid"), ("login_hint", "alice")]), NOW, 14)?)?, "auth_req_id")
+        assert error_of(posted(b, "/token", form_of([("grant_type", "urn:openid:params:grant-type:ciba"), ("auth_req_id", ciba)]), NOW, 15)?) == "invalid_grant"
+        // B's name with A's secret, and B in the body of A's request.
+        let mixed = serotype.core.HttpRequest.post_form("$ISSUER/token", form_of([("grant_type", "refresh_token"), ("refresh_token", refresh.clone()), ("client_id", "c2")]))
+        mixed.add_header("Authorization", serotype.core.client_secret_basic("c1", std.Redacted.new(SECRET.clone())))?
+        assert sent(a.server, mixed, 16).status >= 400
+        // None of it did any harm.
+        assert userinfo(a, access, 17)?.status == 200 && posted(a, "/token", form_of([("grant_type", "refresh_token"), ("refresh_token", refresh)]), NOW, 18)?.status == 200
+    }
+}
+
+test "attack: open redirects" {
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let metadata = client_metadata()
+        metadata.redirect_uris = [REDIRECT.clone(), "https://rp.example/with?a=1"]
+        let p = pair(op_config(), metadata)?
+        for uri in [
+            "https://rp.example/cb/evil", "https://rp.example/cbevil", "https://rp.example/", "https://rp.example.evil.example/cb", "https://evil.rp.example/cb", "https://rp.example@evil.example/cb", "https://rp.example:pw@evil.example/cb", "https://evil.example/https://rp.example/cb",
+            "https://rp.example/cb/..", "https://rp.example/x/../cb", "https://rp.example/%2e%2e/cb", "https://rp.example/cb%00", "https://rp.example/cb#", "https://rp.example/cb#x", "https://rp.example/cb?x=1", "https://rp.example/cb?", "https://rp.example:443/cb", "https://rp.example:8443/cb",
+            "http://rp.example/cb", "HTTPS://RP.EXAMPLE/cb", "https:\\\\rp.example\\cb", "//rp.example/cb", "/cb", "javascript:alert(1)//https://rp.example/cb", "data:text/html,x", " https://rp.example/cb", "https://rp.example/cb ", "https://rp.example/cb\r\nLocation: https://evil.example",
+            // A registered query is part of the address (oidcc-redirect-uri-query-mismatch, -query-added).
+            "https://rp.example/with", "https://rp.example/with?a=2", "https://rp.example/with?a=1&b=2", "https://rp.example/with?b=2&a=1",
+        ] {
+            for mode in ["", "form_post", "fragment"] {
+                let r = answered(asked(p.server, changed(changed(plain_request(), "redirect_uri", uri), "response_mode", mode), 1))
+                assert r.status == 400 && r.header("Location")?.is_none() && !body_text(r).contains("evil.example")
+            }
+        }
+        let q = approved(p.server, changed(plain_request(), "redirect_uri", "https://rp.example/with?a=1"), 2)?
+        assert q.get("a") == .Some("1") && q.has("code")
+    }
+}
+
+test "attack: two ways to authenticate in one request" {
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let p = pair(op_config(), client_metadata())?
+        let grant = form_of([("grant_type", "client_credentials")])
+        assert posted(p, "/token", grant, NOW, 1)?.status == 200
+        for (name, value) in [("client_secret", SECRET.clone()), ("client_secret", "wrong"), ("client_assertion", "x.y.z")] {
+            let both = changed(changed(grant, "client_id", "c1"), name, value)
+            if name == "client_assertion" { both.add("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer") }
+            for path in ["/token", "/par", "/introspect", "/revoke", "/device_authorization"] {
+                let r = posted(p, path, both, NOW, 2)?
+                assert r.status == 400 && error_of(r) == "invalid_request"
+            }
+        }
+        // The right secret in the wrong place, twice in one place, and in the URL.
+        assert error_of(sent(p.server, serotype.core.HttpRequest.post_form("$ISSUER/token", form_of([("grant_type", "client_credentials"), ("client_id", "c1"), ("client_secret", SECRET.clone())])), 3)) == "invalid_client"
+        let twice = form_of([("grant_type", "client_credentials"), ("grant_type", "client_credentials")])
+        assert error_of(posted(p, "/token", twice, NOW, 4)?) == "invalid_request"
+        let in_url = serotype.core.HttpRequest.post_form("$ISSUER/token?client_id=c1&client_secret=${serotype.core.form_encode(SECRET)}", grant)
+        assert sent(p.server, in_url, 5).status >= 400
+    }
+}
+
+priv fn code_grant(code: str, verifier: str) -> serotype.core.Params { changed(form_of([("grant_type", "authorization_code"), ("code", code.clone()), ("redirect_uri", REDIRECT.clone())]), "code_verifier", verifier) }
+
+test "attack: PKCE left out, weakened or guessed" {
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let p = pair(op_config(), client_metadata())?
+        // `plain` puts the verifier itself into the browser. It is refused, asked for or implied.
+        for bad in [changed(plain_request(), "code_challenge_method", "plain"), changed(plain_request(), "code_challenge_method", ""), changed(plain_request(), "code_challenge_method", "s256"), changed(plain_request(), "code_challenge", "")] { assert redirected_error(asked(p.server, bad, 1))? == "invalid_request" }
+        let code = approved(p.server, plain_request(), 2)?.get("code") ?? ""
+        for verifier in ["", CHALLENGE.clone(), "${VERIFIER}A", VERIFIER[..42].clone(), "wrong-wrong-wrong-wrong-wrong-wrong-wrong-wrong"] { assert posted(p, "/token", code_grant(code, verifier), NOW, 5)?.status == 400 }
+        assert posted(p, "/token", code_grant(code, VERIFIER), NOW, 6)?.status == 200
+        // A code asked for without PKCE does not take a verifier: somebody removed the challenge.
+        let bare = changed(changed(plain_request(), "code_challenge", ""), "code_challenge_method", "")
+        let stripped = approved(p.server, bare, 10)?.get("code") ?? ""
+        assert error_of(posted(p, "/token", code_grant(stripped, VERIFIER), NOW, 15)?) == "invalid_grant"
+    }
+}
+
+/// The claim that ties a proof to an access token.
+priv fn ath(token: str) -> (str, str) {
+    let digest = std.crypto.sha256(token)
+    ("ath", quoted(b64(digest)))
+}
+
+test "attack: DPoP proofs that are stolen, bent or borrowed" {
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let p = pair(op_config(), client_metadata())?
+        let key = ec_key(40)?
+        let code = approved(p.server, plain_request(), 1)?.get("code") ?? ""
+        let url = "$ISSUER/token"
+        // At the token endpoint: another method or address, too old, from the future, incomplete.
+        for (name, value) in [("htm", "\"GET\""), ("htm", "\"post\""), ("htm", ""), ("htu", "\"$ISSUER/userinfo\""), ("htu", "\"https://evil.example/token\""), ("htu", "\"$url/\""), ("htu", ""), ("iat", "${NOW - 600}"), ("iat", "${NOW + 600}"), ("iat", ""), ("iat", "\"$NOW\""), ("jti", ""), ("jti", "\"\"")] {
+            assert error_of(redeemed_with(p, code, proof(key, "POST", url, "bad", [(name.clone(), value.clone())])?, 5)?) == "invalid_dpop_proof"
+        }
+        // A private key in the header, whole or by one member, and a proof of another type or none.
+        let public = key.to_public_json()?
+        let claims = "{\"htm\":\"POST\",\"htu\":\"$url\",\"jti\":\"h-1\",\"iat\":$NOW}"
+        let scalar = text(serotype.jose.json_object(std.bytes.of_str(key.to_private_json()))?, "d")
+        for head in ["{\"alg\":\"ES256\",\"typ\":\"dpop+jwt\",\"jwk\":${key.to_private_json()}}", "{\"alg\":\"ES256\",\"typ\":\"dpop+jwt\",\"jwk\":${public.replace("{", "{\"d\":\"AA\",")}}", "{\"alg\":\"ES256\",\"typ\":\"JWT\",\"jwk\":$public}", "{\"alg\":\"ES256\",\"typ\":\"dpop+jwt\"}", "{\"alg\":\"ES256\",\"typ\":\"dpop+jwt\",\"jwk\":${ec_key(41)?.to_public_json()?}}"] {
+            let input = "${b64(std.bytes.of_str(head))}.${b64(std.bytes.of_str(claims))}"
+            let signature = serotype.jose.ecdsa_sign(.P256, serotype.jose.base64url_decode(std.bytes.of_str(scalar))?, input)?
+            assert error_of(redeemed_with(p, code, "$input.${b64(signature)}", 6)?) == "invalid_dpop_proof"
+        }
+        for head in ["{\"alg\":\"none\",\"typ\":\"dpop+jwt\",\"jwk\":$public}", "{\"alg\":\"HS256\",\"typ\":\"dpop+jwt\",\"jwk\":{\"kty\":\"oct\",\"k\":\"${b64(std.bytes.of_str(SECRET))}\"}}"] { assert error_of(redeemed_with(p, code, maced(head, claims, std.bytes.of_str(SECRET))?, 7)?) == "invalid_dpop_proof" }
+
+        // The query and the fragment of `htu` do not count, whichever side they are on (RFC 9449 §4.3).
+        let good = proof(key, "POST", "$url?x=1#y", "good", [])?
+        let token = text(json_of(redeemed_with(p, code, good, 8)?)?, "access_token")
+        assert error_of(posted_with(p, "/token", good, 9)?) == "invalid_dpop_proof"
+
+        // At UserInfo: as a bearer token, without a proof, with a proof for another token or by another
+        // key, and with one that was used.
+        let here = "$ISSUER/userinfo"
+        assert proved(p, "Bearer", token, "", 10)?.status == 401 && proved(p, "Bearer", token, proof(key, "GET", here, "u-1", [ath(token)])?, 11)?.status == 401 && proved(p, "DPoP", token, "", 12)?.status == 401
+        for (i, bad) in [(2u64, proof(key, "GET", here, "u-2", [])?), (3, proof(key, "GET", here, "u-3", [ath("another token")])?), (4, proof(ec_key(41)?, "GET", here, "u-4", [ath(token)])?), (5, proof(key, "POST", here, "u-5", [ath(token)])?), (6, proof(key, "GET", url, "u-6", [ath(token)])?), (7, proof(key, "GET", here, "u-7", [ath(token), ("iat", "${NOW - 600}")])?)] { assert proved(p, "DPoP", token, bad, 20 + i)?.status == 401 }
+        let once = proof(key, "GET", here, "u-8", [ath(token)])?
+        assert proved(p, "DPoP", token, once, 30)?.status == 200 && proved(p, "DPoP", token, once, 31)?.status == 401
+        // The same jti in a proof signed anew is the same proof.
+        assert proved(p, "DPoP", token, proof(key, "GET", here, "u-8", [ath(token), ("iat", "${NOW - 1}")])?, 32)?.status == 401
+    }
+}
+
+/// A client credentials request with a proof.
+priv fn posted_with(p: Pair, path: str, dpop: str, n: u64) -> serotype.core.HttpResponse needs { serotype.op.Ports } fails { serotype.core.OidcError } {
+    let req = serotype.core.HttpRequest.post_form("$ISSUER$path", form_of([("grant_type", "client_credentials")]))
+    req.add_header("Authorization", serotype.core.client_secret_basic("c1", std.Redacted.new(SECRET.clone())))?
+    req.add_header("DPoP", dpop)?
+    sent(p.server, req, n)
+}
+
+// Pages.
+
+priv const XSS: str = "\"><script>alert(1)</script>"
+
+priv fn markup(r: http.Response) -> str { if r.body is .Bytes(b) { std.text.from_utf8_lossy(b) } else { "" } }
+
+test "attack: script in state, error_description and client_name" {
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let server = open_server()?
+        // A stranger registers a client with a hostile name.
+        let wanted = client_metadata()
+        wanted.client_name = .Some(XSS.clone())
+        let body = wanted.to_json()
+        let made = json_of(sent(server, json_request(.Post, "$ISSUER/register", "", body)?, 1))?
+        let id = text(made, "client_id")
+        assert text(made, "client_name") == XSS
+        serotype.op.SessionStore.save_session(alice_session(NOW - 100))?
+        let asking = changed(changed(changed(plain_request(), "client_id", id), "response_mode", "form_post"), "state", XSS)
+        let .NeedsConsent(pending) = asked(server, asking, 2) else { fail stop("no consent page") }
+
+        // The page that asks the user about it.
+        let shown = [
+            markup(serotype.web.consent_page(serotype.web.ConsentPage { styles: "/s.css", action: "/consent", csrf: "c", client_name: text(made, "client_name"), user_name: XSS.clone(), scopes: pending.scopes.clone(), claims: [XSS.clone()] })),
+            markup(serotype.web.login_page(serotype.web.LoginPage { styles: "/s.css", action: "/login", csrf: "c", client_name: .Some(XSS.clone()), login_hint: .Some(XSS.clone()), error: .Some(XSS.clone()) })),
+            markup(serotype.web.message_page(serotype.web.MessagePage { styles: "/s.css", status: 400, title: "Sign-in failed", text: XSS.clone(), detail: .Some(XSS.clone()) })),
+        ]
+        for html in shown { assert !html.contains("<script") && html.contains("&lt;script&gt;alert(1)&lt;/script&gt;") && !html.contains(XSS) }
+
+        // The page that carries the answer, for a yes and for a no.
+        for r in [answered(serotype.op.grant_consent(server, pending, [], .Some("session-alice"), NOW, seed(3))), answered(serotype.op.deny_authorization(server, pending, NOW, seed(4)))] {
+            let html = body_text(r)
+            assert html.split("<script").len() == 2 && !html.contains("alert(1)</script>") && form_fields(html).get("state") == .Some(XSS)
+        }
+        let failed = serotype.core.form_post_html(REDIRECT, form_of([("error", "access_denied"), ("error_description", XSS.clone()), ("state", XSS.clone())]))?
+        assert failed.split("<script").len() == 2 && form_fields(failed).get("error_description") == .Some(XSS)
+        // Neither does a page submit to a script.
+        for target in ["javascript:alert(1)", "data:text/html,<script>alert(1)</script>"] { assert (try { serotype.core.form_post_html(target, form_of([("code", "c")]))? }) is .Err(_) }
+        // Errors shown at once are JSON, never a page made of the request.
+        let odd = answered(asked(server, changed(plain_request(), "client_id", XSS), 5))
+        assert odd.status == 400 && (odd.header("Content-Type")? ?? "").starts_with("application/json") && !body_text(odd).contains("<script")
+    }
+}
+
+test "attack: a host that is a piece of a Content-Security-Policy" {
+    // The logout page lists the clients' hosts in `frame-src`. A `;` in one would start a directive.
+    provide { serotype.op.Ports.Memory(new_state()) } {
+        let server = open_server()?
+        for (host, status) in [("rp.example", 201u16), ("[::1]", 201), ("rp.example;script-src", 400), ("*", 400), ("*.example", 400), ("a,b.example", 400), ("'self'", 400), ("rp.example%3bx", 400), ("rp.example;script-src *", 400)] {
+            let body = "{\"redirect_uris\":[\"https://$host/cb\"],\"frontchannel_logout_uri\":\"https://$host/front\"}"
+            assert sent(server, json_request(.Post, "$ISSUER/register", "", body)?, 1).status == status
+        }
+    }
+}

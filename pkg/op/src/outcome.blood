@@ -1,0 +1,39 @@
+/// What a request led to.
+namespace serotype.op
+
+pub enum Outcome {
+    /// Send this. Nothing else is left to do.
+    Respond { response: serotype.core.HttpResponse }
+    /// Send this, and log `why`: a store or one of the provider's own keys failed. The client is not
+    /// told more than that.
+    Failed { response: serotype.core.HttpResponse, why: str }
+    /// Keep `pending` in the browser's server-side session, let the user sign in, save a `Session`, and
+    /// call `complete_authorization`. `pending.prompt` says whether to offer another account, and
+    /// `login_hint`, `display` and `ui_locales` how to present the page.
+    NeedsLogin { pending: PendingAuthz }
+    /// Show the user what the client asks for, then call `grant_consent` or `deny_authorization`.
+    NeedsConsent { pending: PendingAuthz }
+    /// Ask whether to sign out, because the request does not prove it came from a client of this
+    /// session. Then call `confirm_logout`.
+    NeedsLogoutConfirmation { pending: PendingLogout }
+    /// The session is over. Send `response`, and send every request of `backchannel` to its client; they
+    /// may fail without consequence.
+    LoggedOut { response: serotype.core.HttpResponse, backchannel: Vec<serotype.core.HttpRequest> }
+    /// Send `response`, and ask the user on their own device. Then call `approve_ciba_request` or
+    /// `deny_ciba_request`.
+    BackchannelStarted { response: serotype.core.HttpResponse, request: CibaPrompt }
+    /// A registration refers to these documents. Fetch each, guarding against addresses inside your own
+    /// network, and call `complete_registration`.
+    NeedsDocuments { urls: Vec<str> }
+}
+
+/// The response of an outcome that has one.
+pub fn Outcome.response(o: Outcome) -> Option<serotype.core.HttpResponse> {
+    match o {
+        .Respond(response) => .Some(response.clone())
+        .Failed { response, .. } => .Some(response.clone())
+        .LoggedOut { response, .. } => .Some(response.clone())
+        .BackchannelStarted { response, .. } => .Some(response.clone())
+        _ => .None
+    }
+}

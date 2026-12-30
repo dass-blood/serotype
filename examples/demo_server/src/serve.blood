@@ -1,0 +1,123 @@
+/// Serving both halves from one port.
+namespace serotype.demo
+
+/// Logs events to standard error, one line each. Spans are not kept.
+pub layer StderrLog: std.Log needs { std.sys.Stdio } {
+    fn enabled(level: std.log.Level, _target: str) -> bool { level >= std.log.Level.Info }
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let line = "$level $msg"
+        for f in fields {
+            match f {
+                .Str(name, value) => line.push(" $name=${std.json.encode(value.to_owned())}")
+                .Int(name, value) => line.push(" $name=$value")
+                .Uint(name, value) => line.push(" $name=$value")
+                .Float(name, value) => line.push(" $name=$value")
+                .Bool(name, value) => line.push(" $name=$value")
+            }
+        }
+        std.sys.Stdio.eprintln(line)
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
+}
+
+priv const DISCOVERY: str = "/.well-known/openid-configuration"
+
+priv fn Demo.answer(d: Demo, req: http.Request, body: http.CompletedBody) -> http.Response needs { serotype.op.Ports, std.sys.Clock, std.sys.Random, std.Log, http.Client } {
+    // Some look for the document at the host's root whatever the issuer's path.
+    if std.text.from_utf8_lossy(req.path().to_vec()) == DISCOVERY { return d.op.answer(serotype.core.HttpRequest.get("${d.rp.issuer}$DISCOVERY")) }
+    if d.op.serves(req.path()) { d.op.handle(req, body) } else { d.rp.handle(req, body) }
+}
+
+/// The routes of both. The provider answers on the serving thread, the application on workers: it asks
+/// the provider while it answers.
+priv layer DemoExchange(demo: Demo): http.Exchange needs { serotype.op.Ports, std.sys.Clock, std.sys.Random, std.Log, http.Client } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(.Get, DISCOVERY, 1, .Discard)?
+        let next = demo.op.add_routes(mut b, 2)?
+        demo.rp.add_routes(mut b, next)?
+    }
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(r) { return .Reply(r) }
+        .Reply(demo.answer(req, body))
+    }
+}
+
+priv layer DemoWorker(demo: Demo): http.WorkerHandler needs { serotype.op.Ports, std.sys.Clock, std.sys.Random, std.Log, http.Client } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome { .Reply(demo.answer(req, body)) }
+}
+
+/// An `id_token_hint` travels in a URL, so request heads may be longer than usual.
+pub fn server_config(addr: u32, port: u16) -> http.ServerConfig { http.ServerConfig { addr, port, drain_ms: 2_000, config: http.Config { max_head: 32_768, max_body: 262_144 } } }
+
+/// Serves until a signal arrives or the server's handle shuts it down, then lets everything under way
+/// finish.
+pub fn serve(move srv: http.BoundServer, demo: Demo, signals: std.sys.SignalWatcher) needs { serotype.op.Ports, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks, std.Log, http.Client } fails { std.sys.IoError, http.RouteConflict } {
+    let made: Option<http.WorkerPool> = try { http.WorkerPool.new(http.WorkerConfig { workers: 4 })? }
+    let .Some(pool) = move made else {
+        (move srv).close()
+        return
+    }
+    defer pool.release()
+    scope {
+        let workers = fork { provide { DemoWorker(demo), http.SseHub.None } { pool.run() } }
+        defer std.tasks.Task.join_ok(move workers)
+        // Two, so that one client that hangs does not hold up the others.
+        let post = fork { demo.op.run_outbox() }
+        defer std.tasks.Task.join_ok(move post)
+        let more_post = fork { demo.op.run_outbox() }
+        defer std.tasks.Task.join_ok(move more_post)
+        defer pool.close()
+        defer demo.op.close()
+        provide { DemoExchange(demo), http.Ticker.None, http.SseHub.None, http.PipeLane.None, http.WorkerLane.FromPool(pool) } { (move srv).run_on_signals(signals)? }
+    }
+}
+
+/// A fresh memory with both users in it.
+pub fn new_state(cost: serotype.op.PasswordCost) -> std.sync.Shared<std.sync.Mutex<serotype.op.MemoryState>> needs { std.sys.Random } fails { StartError } {
+    let known = try {
+        let key = std.crypto.SipKey.random()?
+        (key, users(cost, key)?)
+    } catch {
+        std.os.Errno { .. } => fail StartError { why: "the system gives no random bytes" }
+        e => fail StartError { why: e.message() }
+    }
+    let (key, list) = known
+    let state = serotype.op.MemoryState.new(key)
+    for user in list { state.add_user(user) }
+    (move state).shared()
+}
+
+/// What is wrong with the demo's settings, or with the machine.
+pub struct StartError { pub why: str }
+
+/// `build` with one kind of failure. The settings are the likely culprit, the issuer above all.
+pub fn prepare(setup: Setup) -> Demo needs { serotype.op.ClientStore, std.sys.Random } fails { StartError } {
+    if setup.issuer.len() <= setup.base.len() + 1 { fail StartError { why: "the issuer needs a path, such as ${setup.base}/op: the application is at the root" } }
+    try { build(setup)? } catch {
+        std.os.Errno { .. } => fail StartError { why: "the system gives no random bytes" }
+        serotype.op.StoreError { why } => fail StartError { why }
+        serotype.core.OAuthError { code, description, .. } => fail StartError { why: "${code.name()}: ${description ?? ""}" }
+        serotype.rp.RpError.Core { error } => fail StartError { why: error.message() }
+        serotype.rp.RpError.NotAllowed { why } => fail StartError { why }
+        _ => fail StartError { why: "the issuer ${setup.issuer} cannot be used: it must be https, or http on loopback" }
+    }
+}
+
+/// What to print when the server is up.
+pub fn banner(setup: Setup) -> str {
+    """
+    serotype demo
+
+      Application   ${setup.base}/
+      Provider      ${setup.issuer}
+      Discovery     ${setup.issuer}/.well-known/openid-configuration
+      Devices       ${setup.issuer}/device
+
+      Sign in as    alice / alice-pass
+                    bob / bob-pass
+
+    Everything is kept in memory. Press Ctrl-C to stop.
+
+    """
+}

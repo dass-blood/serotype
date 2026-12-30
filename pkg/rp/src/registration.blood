@@ -1,0 +1,42 @@
+/// Registering this client with a provider, and managing the registration (RFC 7591, RFC 7592).
+namespace serotype.rp
+
+/// `initial_access_token` when the provider does not register just anyone.
+pub fn build_registration_request(config: Config, meta: serotype.core.ProviderMetadata, client: serotype.core.ClientMetadata, initial_access_token: Option<std.Redacted<str>>) -> serotype.core.HttpRequest fails { RpError } {
+    client.validate(serotype.core.RegistrationPolicy { profile: config.security_profile, allow_insecure_loopback: config.allow_insecure_loopback }) catch { e => fail local_error(e) }
+    let .Some(url) = meta.registration_endpoint else { fail .NotAllowed("the provider has no registration_endpoint") }
+    json_request(.Post, url, client.to_json(), initial_access_token)?
+}
+
+/// Reads the answer to a registration, a read or an update. The provider may have changed or filled
+/// in values: use the metadata in here, not what was asked for, and keep the credentials safe.
+pub fn accept_registration_response(resp: serotype.core.HttpResponse) -> serotype.core.ClientRegistration fails { RpError } {
+    check_success(resp)?
+    serotype.core.ClientRegistration.parse(resp.body) catch { e => fail core_error(e) }
+}
+
+pub fn build_registration_read_request(current: serotype.core.ClientRegistration) -> serotype.core.HttpRequest fails { RpError } { management_request(.Get, current, "")? }
+
+/// Replaces the whole registration with `current.metadata`. The answer may carry a new
+/// `registration_access_token` and secret.
+pub fn build_registration_update_request(current: serotype.core.ClientRegistration) -> serotype.core.HttpRequest fails { RpError } { management_request(.Put, current, current.update_json())? }
+
+pub fn build_registration_delete_request(current: serotype.core.ClientRegistration) -> serotype.core.HttpRequest fails { RpError } { management_request(.Delete, current, "")? }
+
+pub fn accept_registration_delete_response(resp: serotype.core.HttpResponse) fails { RpError } { check_success(resp)? }
+
+priv fn management_request(method: serotype.core.HttpMethod, current: serotype.core.ClientRegistration, body: str) -> serotype.core.HttpRequest fails { RpError } {
+    let .Some(url) = current.registration_client_uri else { fail missing("registration_client_uri") }
+    if current.registration_access_token.is_none() { fail missing("registration_access_token") }
+    json_request(method, url, body, current.registration_access_token)?
+}
+
+priv fn json_request(method: serotype.core.HttpMethod, url: str, body: str, token: Option<std.Redacted<str>>) -> serotype.core.HttpRequest fails { RpError } {
+    let req = serotype.core.HttpRequest { method, url: url.clone(), body: std.bytes.of_str(body) }
+    try {
+        req.add_header("Accept", "application/json")?
+        if !body.is_empty() { req.add_header("Content-Type", "application/json")? }
+        if token is .Some(t) { req.add_header("Authorization", "Bearer ${t.expose()}")? }
+    } catch { e => fail core_error(e) }
+    req
+}

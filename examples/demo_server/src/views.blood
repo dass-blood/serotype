@@ -1,0 +1,144 @@
+/// The application's pages, in the provider's style.
+namespace serotype.demo
+
+priv fn RpApp.frame(app: RpApp, title: str, status: u16, wide: bool) -> serotype.web.Frame { serotype.web.Frame { title: title.clone(), styles: "${app.issuer}/serotype.css", status, wide } }
+
+priv fn problem_page(app: RpApp, status: u16, why: str) -> http.Response { note_page(app, status, "This did not work", "$why. Go back to the front page and start again.") }
+
+priv fn forbidden_page(app: RpApp) -> http.Response { note_page(app, 403, "This form is not valid", "It was not sent from this application's own page. Nothing was changed.") }
+
+priv fn signed_out_page(app: RpApp) -> http.Response { note_page(app, 200, "You are signed out", "The session is over here and at the provider, and its tokens no longer work.") }
+
+priv fn note_page(app: RpApp, status: u16, title: str, text: str) -> http.Response {
+    serotype.web.render_page(app.frame(title, status, false)) { v =>
+        v.section(class: "card") { v =>
+            v.h1 { v => v.text(title) }
+            v.el("p", class: "soft") { v => v.text(text) }
+            v.div(class: "actions") { v => v.link("/", class: "button") { v => v.text("Front page") } }
+        }
+    }
+}
+
+priv fn row(mut v: web.View<web.Empty>, name: str, value: str) {
+    v.el("dt") { v => v.text(name) }
+    v.el("dd", class: "mono") { v => v.text(value) }
+}
+
+/// Every member of a JSON object, one row each.
+priv fn rows(mut v: web.View<web.Empty>, object: std.json.Value) {
+    if object is .Object { keys, values } {
+        for i in 0..keys.len() { row(mut v, keys[i], if values[i] is .Str(s) { s.clone() } else { values[i].encode() }) }
+    }
+}
+
+priv fn front_page(app: RpApp, turn: Turn) -> http.Response {
+    let session = session_of(app, turn)
+    serotype.web.render_page(app.frame("Serotype demo", 200, true)) { v =>
+        if session is .Some(s) { app.signed_in(mut v, turn, s) } else { app.welcome(mut v) }
+        v.div(class: "columns") { v =>
+            v.section(class: "card") { v =>
+                v.h2 { v => v.text("Provider") }
+                v.el("ul", class: "plain") { v =>
+                    for (label, url) in [("Discovery document", "${app.issuer}/.well-known/openid-configuration"), ("Public keys", "${app.issuer}/jwks"), ("Connect a device", "${app.issuer}/device")] {
+                        v.li { v => v.link(url) { v => v.text(label) } }
+                    }
+                }
+            }
+            v.section(class: "card") { v =>
+                v.h2 { v => v.text("Connect a device") }
+                v.el("p", class: "soft") { v => v.text("Ask for a code in a terminal, then enter it on the device page.") }
+                v.el("pre") { v => v.text("curl ${app.issuer}/device_authorization \\\n  -d client_id=demo-device -d scope=openid") }
+            }
+        }
+    }
+}
+
+priv fn RpApp.welcome(app: RpApp, mut v: web.View<web.Empty>) {
+    v.section(class: "card") { v =>
+        v.h1 { v => v.text("Sign in to the demo") }
+        v.el("p", class: "soft") { v => v.text("This page is an application. It signs you in with the OpenID Connect provider that runs next to it.") }
+        v.el("p") { v =>
+            v.text("Use ")
+            v.el("code") { v => v.text("alice") }
+            v.text(" with ")
+            v.el("code") { v => v.text("alice-pass") }
+            v.text(", or ")
+            v.el("code") { v => v.text("bob") }
+            v.text(" with ")
+            v.el("code") { v => v.text("bob-pass") }
+            v.text(".")
+        }
+        sign_in_buttons(mut v)
+    }
+}
+
+priv fn sign_in_buttons(mut v: web.View<web.Empty>) {
+    v.div(class: "actions") { v =>
+        v.link("/rp/login", class: "button main") { v => v.text("Sign in with Code + PKCE") }
+        v.link("/rp/login/dpop", class: "button") { v => v.text("Sign in with PAR + DPoP (private_key_jwt)") }
+        v.link("/rp/login?prompt=login", class: "button") { v => v.text("Re-authenticate (prompt=login)") }
+    }
+}
+
+priv fn RpApp.signed_in(app: RpApp, mut v: web.View<web.Empty>, turn: Turn, s: SignedIn) {
+    let c = s.claims
+    v.section(class: "card") { v =>
+        v.h1 { v => v.text(c.name ?? s.id_token.sub.clone()) }
+        v.el("p", class: "soft") { v => v.text(if s.flavor == .Dpop { "Signed in through demo-rp-dpop: a pushed request, a signed client assertion and tokens bound to a key." } else { "Signed in through demo-rp: the code flow with PKCE and a client secret." }) }
+        v.div(class: "actions") { v =>
+            serotype.web.post_form(mut v, "/rp/refresh", csrf_of(app, turn, "refresh")) { v => v.submit("Refresh Token", class: "button") }
+            v.link("/rp/introspect", class: "button") { v => v.text("Introspect Access Token") }
+            serotype.web.post_form(mut v, "/rp/logout", csrf_of(app, turn, "logout")) { v => v.submit("Sign Out", class: "button main") }
+        }
+    }
+    v.div(class: "columns") { v =>
+        v.section(class: "card") { v =>
+            v.h2 { v => v.text("ID Token, verified") }
+            v.el("dl") { v =>
+                if (try { serotype.jose.jws_unverified_header(s.id_token.token, serotype.jose.DEFAULT_MAX_TOKEN)? }) is .Ok(h) {
+                    row(mut v, "alg", h.alg.name())
+                    if h.kid is .Some(kid) { row(mut v, "kid", kid) }
+                }
+                rows(mut v, s.id_token.claims.all)
+            }
+        }
+        v.section(class: "card") { v =>
+            v.h2 { v => v.text("UserInfo") }
+            v.el("dl") { v => if (try { std.json.Value.parse(c.to_json())? }) is .Ok(all) { rows(mut v, all) } }
+        }
+        v.section(class: "card") { v =>
+            v.h2 { v => v.text("Access token") }
+            v.el("dl") { v =>
+                row(mut v, "token_type", s.token_type)
+                row(mut v, "scope", s.scope ?? "as requested")
+                if s.expires_in is .Some(n) { row(mut v, "expires_in", "$n") }
+                row(mut v, "refreshed", "${s.refreshed}")
+                row(mut v, "cnf.jkt", s.bound_to ?? "none: whoever holds this token can use it")
+                if s.bound_to.is_some() { row(mut v, "bound to", if s.bound_to_us { "this application's DPoP key" } else { "a key this application does not have" }) }
+            }
+        }
+        v.section(class: "card") { v =>
+            v.h2 { v => v.text("Sign in again") }
+            sign_in_buttons(mut v)
+        }
+    }
+}
+
+priv fn introspection_page(app: RpApp, t: serotype.core.IntrospectionResponse) -> http.Response {
+    serotype.web.render_page(app.frame("Access token", 200, true)) { v =>
+        v.section(class: "card") { v =>
+            v.h1 { v => v.text(if t.active { "The access token is active" } else { "The access token is no longer active" }) }
+            v.el("p", class: "soft") { v => v.text("This is what the provider answers when a resource server asks about it (RFC 7662).") }
+            v.el("dl") { v =>
+                row(mut v, "active", "${t.active}")
+                for (name, value) in [("scope", t.scope.clone()), ("client_id", t.client_id.clone()), ("username", t.username.clone()), ("token_type", t.token_type.clone()), ("sub", t.sub.clone()), ("iss", t.iss.clone()), ("jti", t.jti.clone())] {
+                    if value is .Some(text) { row(mut v, name, text) }
+                }
+                if !t.aud.is_empty() { row(mut v, "aud", std.text.join(t.aud, " ")) }
+                for (name, value) in [("iat", t.iat), ("exp", t.exp)] { if value is .Some(n) { row(mut v, name, "$n") } }
+                if t.cnf is .Some(cnf) { row(mut v, "cnf", cnf.encode()) }
+            }
+            v.div(class: "actions") { v => v.link("/", class: "button") { v => v.text("Back") } }
+        }
+    }
+}

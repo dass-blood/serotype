@@ -1,0 +1,113 @@
+/// Dynamic registration, driven by the client side.
+namespace serotype.op
+
+priv fn open_config() -> Config {
+    let c = op_config()
+    c.allow_dynamic_registration = true
+    c
+}
+
+/// The metadata of a provider that takes registrations.
+priv fn open_provider(config: Config) -> (Server, serotype.rp.Config, serotype.core.ProviderMetadata) fails { serotype.jose.JoseError, serotype.core.OidcError } {
+    let server = op_server(config)?
+    let meta = build_discovery_metadata(server);
+    (server, serotype.rp.Config.new("unregistered", REDIRECT, map_key()), meta)
+}
+
+test "registration: create, use, read, update, delete" {
+    provide { Ports.Memory(new_state()) } {
+        let (server, client, meta) = open_provider(open_config())?
+        let wanted = client_metadata()
+        wanted.scope = .Some("openid email made_up")
+        wanted.client_name = .Some("Example")
+        let resp = sent(server, serotype.rp.build_registration_request(client, meta, wanted, .None)?, 1)
+        assert resp.status == 201 && resp.is_no_store()
+        let made = serotype.rp.accept_registration_response(resp)?
+        assert made.metadata.scope == .Some("openid email") && made.client_secret_expires_at == .Some(0) && made.client_id_issued_at == .Some(NOW) && made.registration_client_uri == .Some("$ISSUER/register/${made.client_id}")
+        assert made.client_secret is .Some(s) && s.expose().len() == 64
+
+        SessionStore.save_session(alice_session(NOW - 100))?
+        client.client_id = made.client_id.clone()
+        client.client_secret = made.client_secret.clone()
+        let p = Pair { server: server.clone(), client: client.clone(), meta: meta.clone(), jwks: server.keys.public_jwks()? }
+        assert login(p, serotype.rp.AuthStartOptions {}, 100)?.tokens.id_token.is_some()
+
+        let read = serotype.rp.accept_registration_response(sent(server, serotype.rp.build_registration_read_request(made)?, 2))?
+        assert read.client_id == made.client_id && read.metadata.client_name == .Some("Example")
+        read.metadata.client_name = .Some("Renamed")
+        let updated = serotype.rp.accept_registration_response(sent(server, serotype.rp.build_registration_update_request(read)?, 3))?
+        assert updated.metadata.client_name == .Some("Renamed") && ClientStore.find_client(made.client_id)? is .Some(c) && c.metadata.client_name == .Some("Renamed") && c.client_secret is .Some(kept) && made.client_secret is .Some(given) && kept.expose() == given.expose()
+
+        let thief = made.clone()
+        thief.registration_access_token = .Some(std.Redacted.new("guessed"))
+        for req in [serotype.rp.build_registration_read_request(thief)?, serotype.rp.build_registration_update_request(thief)?, serotype.rp.build_registration_delete_request(thief)?] {
+            let r = sent(server, req, 4)
+            assert r.status == 401 && r.header("WWW-Authenticate")?.is_some()
+        }
+        serotype.rp.accept_registration_delete_response(sent(server, serotype.rp.build_registration_delete_request(made)?, 5))?
+        assert ClientStore.find_client(made.client_id)?.is_none() && sent(server, serotype.rp.build_registration_read_request(made)?, 6).status == 401
+    }
+}
+
+test "registration: closed, or open to those with an initial access token" {
+    provide { Ports.Memory(new_state()) } {
+        let (closed, client, _) = open_provider(op_config())?
+        let (_, _, meta) = open_provider(open_config())?
+        let req = serotype.rp.build_registration_request(client, meta, client_metadata(), .None)?
+        assert sent(closed, req, 1).status == 404 && build_discovery_metadata(closed).registration_endpoint.is_none()
+        let guarded = open_config()
+        guarded.initial_access_token = .Some(std.Redacted.new("let-me-in"))
+        let (server, _, _) = open_provider(guarded)?
+        assert sent(server, req, 2).status == 401
+        assert sent(server, serotype.rp.build_registration_request(client, meta, client_metadata(), .Some(std.Redacted.new("let-me-out")))?, 3).status == 401
+        assert sent(server, serotype.rp.build_registration_request(client, meta, client_metadata(), .Some(std.Redacted.new("let-me-in")))?, 4).status == 201
+    }
+}
+
+test "registration: what is refused" {
+    provide { Ports.Memory(new_state()) } {
+        let (server, _, _) = open_provider(open_config())?
+        for (body, error) in [
+            ("{", "invalid_client_metadata"), ("{}", "invalid_redirect_uri"), ("{\"redirect_uris\":[\"http://rp.example/cb\"]}", "invalid_redirect_uri"), ("{\"redirect_uris\":[\"https://rp.example/cb#f\"]}", "invalid_redirect_uri"),
+            ("{\"redirect_uris\":[\"https://rp.example/cb\"],\"response_types\":[\"id_token\"]}", "invalid_client_metadata"),
+            ("{\"redirect_uris\":[\"https://one.example/cb\",\"https://two.example/cb\"],\"subject_type\":\"pairwise\"}", "invalid_client_metadata"),
+            ("{\"redirect_uris\":[\"https://rp.example/cb\"],\"id_token_signed_response_alg\":\"none\"}", "invalid_client_metadata"),
+        ] {
+            let r = sent(server, serotype.core.HttpRequest { method: .Post, url: "$ISSUER/register", headers: [serotype.core.Header { name: "Content-Type", value: "application/json" }], body: std.bytes.of_str(body) }, 1)
+            assert r.status == 400 && error_of(r) == error
+        }
+    }
+}
+
+test "registration: documents it refers to are fetched by the caller and checked" {
+    provide { Ports.Memory(new_state()) } {
+        let (server, client, meta) = open_provider(open_config())?
+        let key = ec_key(50)?
+        let wanted = client_metadata()
+        wanted.redirect_uris = ["https://one.example/cb", "https://two.example/cb"]
+        wanted.subject_type = .Some("pairwise")
+        wanted.sector_identifier_uri = .Some("https://one.example/sector.json")
+        wanted.jwks_uri = .Some("https://one.example/jwks.json")
+        wanted.token_endpoint_auth_method = .Some("private_key_jwt")
+        let req = serotype.rp.build_registration_request(client, meta, wanted, .None)?
+        let .NeedsDocuments(urls) = server.handle(req, .None, NOW, seed(1)) else { fail serotype.rp.RpError.StateMismatch }
+        assert urls == ["https://one.example/jwks.json", "https://one.example/sector.json"]
+        let keys = std.bytes.of_str(serotype.jose.Jwks.new([key.clone()]).to_public_jwks()?.to_public_json()?)
+        let documents: Vec<FetchedDocument> = [FetchedDocument { url: urls[0].clone(), body: keys }, FetchedDocument { url: urls[1].clone(), body: std.bytes.of_str("[\"https://one.example/cb\"]") }]
+        assert error_of(answered(complete_registration(server, req, documents, NOW, seed(2)))) == "invalid_client_metadata"
+        documents[1].body = std.bytes.of_str("[\"https://one.example/cb\",\"https://two.example/cb\"]")
+        let made = serotype.rp.accept_registration_response(answered(complete_registration(server, req, documents, NOW, seed(3))))?
+        assert made.client_secret.is_none()
+
+        client.client_id = made.client_id.clone()
+        client.auth_method = .PrivateKeyJwt
+        client.client_signing_key = .Some(key)
+        assert sent(server, serotype.rp.build_client_credentials_request(client, meta, [], .None, NOW, seed(4))?, 5).status == 200
+        // The client rotates its key.
+        let next = ec_key(51)?
+        client.client_signing_key = .Some(next.clone())
+        assert error_of(sent(server, serotype.rp.build_client_credentials_request(client, meta, [], .None, NOW, seed(6))?, 7)) == "invalid_client"
+        update_client_keys(made.client_id, std.bytes.of_str(serotype.jose.Jwks.new([next]).to_public_jwks()?.to_public_json()?))?
+        assert sent(server, serotype.rp.build_client_credentials_request(client, meta, [], .None, NOW, seed(8))?, 9).status == 200
+    }
+}

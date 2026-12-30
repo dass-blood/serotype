@@ -1,0 +1,146 @@
+/// Single-block AES-128 and AES-256 (FIPS 197) for AES Key Wrap and AES-CBC. `std.crypto` exposes
+/// AES only through GCM, so the block cipher is written here.
+///
+/// The S-box is computed, not looked up: eight byte lanes at a time are inverted in GF(2^8) as
+/// x^254 and passed through the affine map. No memory index and no branch depends on the key or
+/// the data, which rules out the cache-timing leak of table-based AES.
+namespace serotype.jose
+
+priv const AES_LSB: u64 = 0x0101010101010101
+priv const AES_LOW7: u64 = 0x7f7f7f7f7f7f7f7f
+
+/// Multiplies each byte lane by x in GF(2^8) modulo x^8 + x^4 + x^3 + x + 1.
+@inline
+priv fn aes_xtime(a: u64) -> u64 {
+    ((a & AES_LOW7) << 1) ^ (((a >> 7) & AES_LSB) * 0x1b)
+}
+
+/// Lane-wise product in GF(2^8).
+priv fn aes_gf_mul(a: u64, b: u64) -> u64 {
+    let x = a
+    let r: u64 = 0
+    for i in 0u64..8 {
+        r = r ^ (x & (((b >> i) & AES_LSB) * 0xff))
+        x = aes_xtime(x)
+    }
+    r
+}
+
+/// Lane-wise inverse as x^254; zero maps to zero, as FIPS 197 §5.1.1 wants.
+priv fn aes_gf_inv(x: u64) -> u64 {
+    let x2 = aes_gf_mul(x, x)
+    let x3 = aes_gf_mul(x2, x)
+    let x6 = aes_gf_mul(x3, x3)
+    let x12 = aes_gf_mul(x6, x6)
+    let x15 = aes_gf_mul(x12, x3)
+    let p = x15
+    for _ in 0u64..4 { p = aes_gf_mul(p, p) }
+    aes_gf_mul(aes_gf_mul(p, x12), x2)
+}
+
+/// Rotates each byte lane left by `n` bits, `1 <= n <= 7`.
+@inline
+priv fn aes_rotl_lanes(x: u64, n: u64) -> u64 {
+    let low: u64 = AES_LSB.wrapping_mul((1u64 << n) - 1)
+    ((x << n) & ~low) | ((x >> (8 - n)) & low)
+}
+
+priv fn aes_sub(x: u64) -> u64 {
+    let b = aes_gf_inv(x)
+    b ^ aes_rotl_lanes(b, 1) ^ aes_rotl_lanes(b, 2) ^ aes_rotl_lanes(b, 3) ^ aes_rotl_lanes(b, 4) ^ 0x6363636363636363
+}
+
+priv fn aes_inv_sub(x: u64) -> u64 {
+    aes_gf_inv(aes_rotl_lanes(x, 1) ^ aes_rotl_lanes(x, 3) ^ aes_rotl_lanes(x, 6) ^ 0x0505050505050505)
+}
+
+/// MixColumns over two columns held in the low and high halves of `w`.
+priv fn aes_mix(w: u64) -> u64 {
+    let r1: u64 = ((w >> 8) & 0x00ffffff00ffffff) | ((w << 24) & 0xff000000ff000000)
+    let r2: u64 = ((w >> 16) & 0x0000ffff0000ffff) | ((w << 16) & 0xffff0000ffff0000)
+    let r3: u64 = ((w >> 24) & 0x000000ff000000ff) | ((w << 8) & 0xffffff00ffffff00)
+    aes_xtime(w ^ r1) ^ r1 ^ r2 ^ r3
+}
+
+/// The MixColumns matrix has order four, so its inverse is its cube.
+priv fn aes_inv_mix(w: u64) -> u64 { aes_mix(aes_mix(aes_mix(w))) }
+
+/// Moves byte `(i + step * (i % 4)) % 16` to byte `i`: ShiftRows for step 4, its inverse for 12.
+priv fn aes_shift_rows(lo: u64, hi: u64, step: u64) -> (u64, u64) {
+    let out_lo: u64 = 0
+    let out_hi: u64 = 0
+    for i in 0u64..8 {
+        let a = (i + step * (i % 4)) % 16
+        let b = (i + 8 + step * (i % 4)) % 16
+        let av = if a < 8 { lo >> (8 * a) } else { hi >> (8 * (a - 8)) }
+        let bv = if b < 8 { lo >> (8 * b) } else { hi >> (8 * (b - 8)) }
+        out_lo = out_lo | ((av & 0xff) << (8 * i))
+        out_hi = out_hi | ((bv & 0xff) << (8 * i))
+    }
+    (out_lo, out_hi)
+}
+
+/// An expanded key: two words per round key, little-endian byte lanes.
+pub struct AesKey { priv round_keys: [u64; 30], priv rounds: u64 }
+
+impl Show for AesKey {
+    fn show(_x: Self, mut s: str) { s.push("<REDACTED>") }
+}
+
+/// Expands a 16- or 32-byte key (FIPS 197 §5.2).
+pub fn AesKey.new(key: [u8]) -> AesKey fails { JoseError } {
+    if key.len() != 16 && key.len() != 32 { fail .InvalidKey("AES keys are 16 or 32 bytes") }
+    let nk = key.len() / 4
+    let rounds = nk + 6
+    let w: [u32; 60] = [0; 60]
+    for i in 0..nk { w[i] = std.bytes.load_u32_le(key, 4 * i) }
+    let rcon: u64 = 1
+    for i in nk..4 * (rounds + 1) {
+        let t: u64 = w[i - 1].to_u64()
+        if i % nk == 0 {
+            t = aes_sub(((t >> 8) | (t << 24)) & 0xffffffff) ^ rcon
+            rcon = aes_xtime(rcon)
+        } else if nk > 6 && i % nk == 4 {
+            t = aes_sub(t)
+        }
+        w[i] = w[i - nk] ^ (t & 0xffffffff).to_u32()
+    }
+    let k = AesKey { round_keys: [0; 30], rounds }
+    for i in 0..2 * (rounds + 1) { k.round_keys[i] = w[2 * i].to_u64() | (w[2 * i + 1].to_u64() << 32) }
+    std.mem.volatile_zero_slice(mut w)
+    k
+}
+
+pub fn AesKey.wipe(mut k: AesKey) { std.mem.volatile_zero_slice(mut k.round_keys) }
+
+/// Encrypts `block[0..16]` in place.
+pub fn AesKey.encrypt_block(k: AesKey, mut block: [u8]) requires block.len == 16 {
+    let lo = std.bytes.load_u64_le(block, 0) ^ k.round_keys[0]
+    let hi = std.bytes.load_u64_le(block, 8) ^ k.round_keys[1]
+    for r in 1..k.rounds + 1 {
+        let (a, b) = aes_shift_rows(aes_sub(lo), aes_sub(hi), 4)
+        let last = r == k.rounds
+        lo = (if last { a } else { aes_mix(a) }) ^ k.round_keys[2 * r]
+        hi = (if last { b } else { aes_mix(b) }) ^ k.round_keys[2 * r + 1]
+    }
+    std.bytes.store_u64_le_slice(mut block, 0, lo)
+    std.bytes.store_u64_le_slice(mut block, 8, hi)
+}
+
+/// Decrypts `block[0..16]` in place.
+pub fn AesKey.decrypt_block(k: AesKey, mut block: [u8]) requires block.len == 16 {
+    let lo = std.bytes.load_u64_le(block, 0) ^ k.round_keys[2 * k.rounds]
+    let hi = std.bytes.load_u64_le(block, 8) ^ k.round_keys[2 * k.rounds + 1]
+    for i in 0..k.rounds {
+        let r = k.rounds - 1 - i
+        let (a, b) = aes_shift_rows(lo, hi, 12)
+        lo = aes_inv_sub(a) ^ k.round_keys[2 * r]
+        hi = aes_inv_sub(b) ^ k.round_keys[2 * r + 1]
+        if r != 0 {
+            lo = aes_inv_mix(lo)
+            hi = aes_inv_mix(hi)
+        }
+    }
+    std.bytes.store_u64_le_slice(mut block, 0, lo)
+    std.bytes.store_u64_le_slice(mut block, 8, hi)
+}

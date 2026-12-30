@@ -1,0 +1,126 @@
+namespace serotype.core
+
+priv fn sample_metadata() -> ProviderMetadata {
+    let m = ProviderMetadata.new("https://op.example/tenant")
+    m.authorization_endpoint = .Some("https://op.example/authorize")
+    m.token_endpoint = .Some("https://op.example/token")
+    m.jwks_uri = .Some("https://op.example/jwks.json")
+    m.response_types_supported = ["code", "code id_token"]
+    m.subject_types_supported = ["public", "pairwise"]
+    m.id_token_signing_alg_values_supported = ["RS256", "ES256"]
+    m
+}
+
+test "issuer: https, no query, no fragment" {
+    for ok in ["https://op.example", "https://op.example/", "https://op.example:8443/a/b"] { assert (try { validate_issuer(ok, false)? }) is .Ok(_) }
+    for bad in ["http://op.example", "https://op.example?x=1", "https://op.example?", "https://op.example#f", "https://op.example/#", "https://u@op.example", "op.example", "", "https://op.example/a b", "http://localhost:3000"] {
+        assert (try { validate_issuer(bad, false)? }) is .Err(.BadUrl(_))
+    }
+    validate_issuer("http://localhost:3000", true)?
+    validate_issuer("http://127.0.0.1:3000/op", true)?
+    for bad in ["http://op.example", "http://localhost?x", "http://localhost.evil.example"] { assert (try { validate_issuer(bad, true)? }) is .Err(_) }
+}
+
+test "issuer: compared byte for byte" {
+    let json = std.bytes.of_str(sample_metadata().to_json())
+    assert ProviderMetadata.accept(json, "https://op.example/tenant", false)?.issuer == "https://op.example/tenant"
+    for other in ["https://op.example/tenant/", "https://OP.example/tenant", "https://op.example:443/tenant", "https://op.example/Tenant", "https://op.example/%74enant", "https://evil.example"] {
+        assert (try { ProviderMetadata.accept(json, other, false)? }) is .Err(.IssuerMismatch)
+    }
+}
+
+test "well-known URLs: OpenID Connect appends, RFC 8414 inserts" {
+    assert discovery_url("https://op.example", false)? == "https://op.example/.well-known/openid-configuration"
+    assert discovery_url("https://op.example/", false)? == "https://op.example/.well-known/openid-configuration"
+    assert discovery_url("https://op.example/issuer1", false)? == "https://op.example/issuer1/.well-known/openid-configuration"
+    assert oauth_metadata_url("https://op.example/issuer1", false)? == "https://op.example/.well-known/oauth-authorization-server/issuer1"
+    assert oauth_metadata_url("https://op.example/", false)? == "https://op.example/.well-known/oauth-authorization-server"
+    assert oauth_metadata_url("https://op.example:8443", false)? == "https://op.example:8443/.well-known/oauth-authorization-server"
+    assert (try { discovery_url("https://op.example?x", false)? }) is .Err(_)
+}
+
+test "metadata: every member round-trips" {
+    let m = sample_metadata()
+    m.userinfo_endpoint = .Some("https://op.example/userinfo")
+    m.pushed_authorization_request_endpoint = .Some("https://op.example/par")
+    m.require_pushed_authorization_requests = .Some(true)
+    m.dpop_signing_alg_values_supported = ["ES256"]
+    m.authorization_signing_alg_values_supported = ["PS256"]
+    m.backchannel_token_delivery_modes_supported = ["poll", "ping"]
+    m.device_authorization_endpoint = .Some("https://op.example/device")
+    m.end_session_endpoint = .Some("https://op.example/logout")
+    m.backchannel_logout_supported = .Some(true)
+    m.tls_client_certificate_bound_access_tokens = .Some(true)
+    m.mtls_endpoint_aliases = [Param { name: "token_endpoint", value: "https://mtls.op.example/token" }]
+    m.extra = [serotype.jose.ExtraParam { name: "x_custom", value: .Bool(false) }]
+    m.validate(false)?
+    let text = m.to_json()
+    let back = ProviderMetadata.parse(std.bytes.of_str(text))?
+    assert back.to_json() == text && back.extra.len() == 1 && back.require_pushed_authorization_requests is .Some(true)
+    assert back.mtls_endpoint("token_endpoint", back.token_endpoint) == .Some("https://mtls.op.example/token")
+    assert back.mtls_endpoint("userinfo_endpoint", back.userinfo_endpoint) == .Some("https://op.example/userinfo")
+    // Every known name is read from its own member: a document of all of them loses nothing.
+    let w = serotype.jose.JsonWriter.new()
+    for name in METADATA_MEMBERS {
+        if name == "mtls_endpoint_aliases" { w.raw(name, "{\"a\":\"b\"}") } else if name.ends_with("_supported") || name.starts_with("require_") || name == "tls_client_certificate_bound_access_tokens" {
+            let flag = name.starts_with("require_") || name == "tls_client_certificate_bound_access_tokens" || name.ends_with("parameter_supported") || name.contains("logout")
+            if flag { w.bool(name, true) } else { w.strs(name, [name.clone()]) }
+        } else { w.str(name, name) }
+    }
+    let every = w.finish()
+    assert ProviderMetadata.parse(std.bytes.of_str(every))?.to_json() == every
+}
+
+test "metadata: required members and endpoint URLs" {
+    let json = sample_metadata().to_json()
+    for name in ["authorization_endpoint", "token_endpoint", "jwks_uri", "response_types_supported", "subject_types_supported", "id_token_signing_alg_values_supported"] {
+        let cut = json.replace("\"$name\"", "\"x_$name\"")
+        assert (try { ProviderMetadata.accept(std.bytes.of_str(cut), "https://op.example/tenant", false)? }) is .Err(.Missing(_))
+    }
+    for (from, to) in [("https://op.example/token", "http://op.example/token"), ("https://op.example/authorize", "https://op.example/authorize#x"), ("https://op.example/jwks.json", "javascript:alert(1)"), ("[\"code\",\"code id_token\"]", "\"code\"")] {
+        assert (try { ProviderMetadata.accept(std.bytes.of_str(json.replace(from, to)), "https://op.example/tenant", false)? }) is .Err(_)
+    }
+    let implicit = sample_metadata()
+    implicit.token_endpoint = .None
+    implicit.response_types_supported = ["id_token"]
+    implicit.validate(false)?
+    implicit.token_endpoint_auth_signing_alg_values_supported = ["none"]
+    assert (try { implicit.validate(false)? }) is .Err(.Invalid(_))
+}
+
+test "metadata: defaults of absent members" {
+    let m = sample_metadata()
+    assert m.supports_grant(.AuthorizationCode) && m.supports_grant(.Implicit) && !m.supports_grant(.RefreshToken)
+    assert m.supports_mode(.Query) && m.supports_mode(.Fragment) && !m.supports_mode(.FormPost)
+    assert m.supports_client_auth(.ClientSecretBasic) && !m.supports_client_auth(.PrivateKeyJwt)
+    assert m.supports_response_type(.CodeIdToken) && !m.supports_response_type(.Token) && !m.supports_pkce_s256()
+    m.code_challenge_methods_supported = ["S256"]
+    assert m.supports_pkce_s256()
+}
+
+test "WebFinger: identifier normalization" {
+    for (input, resource, host) in [
+        ("joe@example.com", "acct:joe@example.com", "example.com"), ("acct:joe@example.com", "acct:joe@example.com", "example.com"), ("acct:juliet%40capulet.example@shopping.example", "acct:juliet%40capulet.example@shopping.example", "shopping.example"),
+        ("example.com", "https://example.com", "example.com"), ("example.com:8080", "https://example.com:8080", "example.com:8080"), ("https://example.com/joe#me", "https://example.com/joe", "example.com"), ("example.com/joe", "https://example.com/joe", "example.com"),
+        ("joe@example.com:8080", "acct:joe@example.com:8080", "example.com:8080"),
+    ] {
+        let t = WebFingerTarget.parse(input)?
+        assert t.resource == resource && t.host == host
+    }
+    for bad in ["", "=example", "xri:x", "@x", "acct:joe", "acct:@example.com", "joe@", "ftp://example.com", "joe@exa mple.com", "acct:joe@evil.example\\@good.example"] { assert (try { WebFingerTarget.parse(bad)? }) is .Err(_) }
+    assert WebFingerTarget.parse("joe@example.com")?.url() == "https://example.com/.well-known/webfinger?resource=acct%3Ajoe%40example.com&rel=http%3A%2F%2Fopenid.net%2Fspecs%2Fconnect%2F1.0%2Fissuer"
+}
+
+test "WebFinger: descriptors and the provider side" {
+    let j = Jrd.for_issuer("acct:joe@example.com", "https://server.example.com")
+    let text = j.to_json()
+    assert text == "{\"subject\":\"acct:joe@example.com\",\"links\":[{\"rel\":\"http://openid.net/specs/connect/1.0/issuer\",\"href\":\"https://server.example.com\"}]}"
+    assert Jrd.parse(std.bytes.of_str(text))?.issuer(false)? == "https://server.example.com"
+    for bad in ["{\"links\":[]}", "{\"links\":[{\"rel\":\"other\",\"href\":\"https://a.example\"}]}", "{\"links\":[{\"rel\":\"$ISSUER_REL\",\"href\":\"http://a.example\"}]}", "{\"links\":{}}", "{\"links\":[{\"href\":\"https://a.example\"}]}"] {
+        assert (try { Jrd.parse(std.bytes.of_str(bad))?.issuer(false)? }) is .Err(_)
+    }
+    let url = WebFingerTarget.parse("joe@example.com")?.url()
+    assert webfinger_resource(url)? == .Some("acct:joe@example.com")
+    assert webfinger_resource("https://e.example/.well-known/webfinger?resource=acct%3Ax%40e.example&rel=a&rel=b")? is .None
+    assert (try { webfinger_resource("https://e.example/.well-known/webfinger")? }) is .Err(_)
+}

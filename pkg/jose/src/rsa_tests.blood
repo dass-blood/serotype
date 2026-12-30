@@ -1,0 +1,119 @@
+namespace serotype.jose
+
+priv const HASHES: [tls.HashAlg; 3] = [tls.HashAlg.Sha256, tls.HashAlg.Sha384, tls.HashAlg.Sha512]
+
+/// Signs and verifies under all six RSA algorithms and refuses every altered input.
+priv fn check_all_six(key: Jwk) fails { JoseError } {
+    let public = key.to_public()?
+    for alg in JWS_ALGS {
+        if !alg.is_rsa() { continue }
+        let sig = jwk_sign(key, alg, "message")?
+        jwk_verify(public, alg, "message", sig)?
+        assert (try { jwk_verify(public, alg, "Message", sig)? }) is .Err(.BadSignature)
+        sig[sig.len() - 1] = sig[sig.len() - 1] ^ 1
+        assert (try { jwk_verify(public, alg, "message", sig)? }) is .Err(.BadSignature)
+        assert (try { jwk_verify(public, alg, "message", sig.view_of()[1..])? }) is .Err(.BadSignature)
+        assert (try { jwk_sign(public, alg, "message")? }) is .Err(.PrivateKeyRequired)
+    }
+}
+
+test "RSA: all six algorithms round-trip on 2048 bits" { check_all_six(Jwk.from_pem(PEM_RSA2048)?)? }
+
+test "RSA: all six algorithms round-trip on 3072 bits" { check_all_six(Jwk.from_pem(PEM_RSA3072)?)? }
+
+test "RSA: all six algorithms round-trip on 4096 bits" { check_all_six(Jwk.parse(K7520_RSA4096)?)? }
+
+test "RSA: a signature is only valid under its own scheme and hash" {
+    let key = Jwk.from_pem(PEM_RSA2048)?
+    for made in JWS_ALGS {
+        if !made.is_rsa() { continue }
+        let sig = jwk_sign(key, made, "m")?
+        for tried in JWS_ALGS {
+            if tried.is_rsa() { assert ((try { jwk_verify(key, tried, "m", sig)? }) is .Ok(_)) == (tried == made) }
+        }
+    }
+}
+
+test "RSA: verifies what openssl signed, and PKCS#1 v1.5 output is identical" {
+    let key = Jwk.from_pem(PEM_RSA2048)?
+    let msg = "signed by openssl"
+    let cases: Vec<(JwsAlg, str)> = [
+        (JwsAlg.RS256, OPENSSL_RS256), (JwsAlg.RS384, OPENSSL_RS384), (JwsAlg.RS512, OPENSSL_RS512),
+        (JwsAlg.PS256, OPENSSL_PS256), (JwsAlg.PS384, OPENSSL_PS384), (JwsAlg.PS512, OPENSSL_PS512),
+    ]
+    for (alg, sig) in cases {
+        jwk_verify(key, alg, msg, base64url_decode(sig)?)?
+        if alg is .RS256 | .RS384 | .RS512 { assert base64url_encode(jwk_sign(key, alg, msg)?) == sig }
+    }
+}
+
+test "RSA-PSS: byte for byte the signature of the tls package for the same salt" {
+    let mine = jwk_rsa_private(Jwk.from_pem(PEM_RSA2048)?)?
+    let got: Vec<Vec<u8>> = []
+    for h in HASHES { got.push(rsa_pss_sign_salted(mine, h, "m", Vec.filled<u8>(h.len(), 0x5a))?) }
+    let theirs = tls.ServerKey.from_pem(PEM_RSA2048)?
+    let want: Vec<Vec<u8>> = []
+    for h in HASHES {
+        want.push(theirs.rsa_pss_sign(h, hash_vec(h, "m"), Vec.filled<u8>(h.len(), 0x5a)) catch { tls.BadSignature {} => [] })
+    }
+    theirs.wipe()
+    assert got == want && got[0].len() == 256
+    assert (try { rsa_pss_sign_salted(mine, .Sha256, "m", "short")? }) is .Err(_)
+}
+
+test "RSA: the plain exponent path agrees with CRT" {
+    let key = jwk_rsa_private(Jwk.from_pem(PEM_RSA2048)?)?
+    let plain = RsaPrivateKey.without_crt(key.public.modulus(), key.public.exponent(), key.d.expose().view_of())?
+    assert rsa_pkcs1_sign(plain, .Sha256, "m")? == rsa_pkcs1_sign(key, .Sha256, "m")?
+}
+
+test "RSA-OAEP: opens openssl ciphertexts and round-trips every key length" {
+    let key = jwk_rsa_private(Jwk.from_pem(PEM_RSA2048)?)?
+    let want = "0123456789abcdef0123456789abcdef"
+    assert std.text.from_utf8(rsa_oaep_decrypt(key, .Sha1, base64url_decode(OPENSSL_OAEP1)?, 32)?)? == want
+    assert std.text.from_utf8(rsa_oaep_decrypt(key, .Sha256, base64url_decode(OPENSSL_OAEP256)?, 32)?)? == want
+    for n in [16u64, 32, 64] {
+        let cek = Vec.filled<u8>(n, 0x77)
+        let c1 = rsa_oaep_encrypt(key.public(), .Sha1, cek, Vec.filled<u8>(20, 3))?
+        let c2 = rsa_oaep_encrypt(key.public(), .Sha256, cek, Vec.filled<u8>(32, 3))?
+        assert rsa_oaep_decrypt(key, .Sha1, c1, n)? == cek && rsa_oaep_decrypt(key, .Sha256, c2, n)? == cek
+    }
+}
+
+test "RSA-OAEP: a bad ciphertext gives a stable substitute key and no error" {
+    let key = jwk_rsa_private(Jwk.from_pem(PEM_RSA2048)?)?
+    let cek = Vec.filled<u8>(32, 0x77)
+    let c = rsa_oaep_encrypt(key.public(), .Sha256, cek, Vec.filled<u8>(32, 3))?
+    c[200] = c[200] ^ 1
+    let got = rsa_oaep_decrypt(key, .Sha256, c, 32)?
+    assert got.len() == 32 && got != cek && rsa_oaep_decrypt(key, .Sha256, c, 32)? == got
+    // The wrong hash and the wrong expected length also fail to decode.
+    c[200] = c[200] ^ 1
+    assert rsa_oaep_decrypt(key, .Sha1, c, 32)? != cek
+    assert rsa_oaep_decrypt(key, .Sha256, c, 16)? != cek.slice(0, 16)
+    // What is visible to anyone, the length and range, is an ordinary error.
+    assert (try { rsa_oaep_decrypt(key, .Sha256, c.view_of()[1..], 32)? }) is .Err(.DecryptionFailed)
+    assert (try { rsa_oaep_decrypt(key, .Sha256, Vec.filled<u8>(256, 0xff), 32)? }) is .Err(.DecryptionFailed)
+}
+
+test "RSA: weak and inconsistent keys are refused" {
+    assert (try { Jwk.from_pem(PEM_RSA1024)? }) is .Err(.WeakKey(_))
+    let key = jwk_rsa_private(Jwk.from_pem(PEM_RSA2048)?)?
+    let n = key.public.modulus().to_vec()
+    let short: Vec<u8> = Vec.filled(128, 0xff)
+    assert (try { RsaPublicKey.new(short, [1u8, 0, 1])? }) is .Err(.WeakKey(_))
+    assert (try { RsaPublicKey.new(n, [1u8, 0, 0])? }) is .Err(_)
+    assert (try { RsaPublicKey.new(n, [1u8])? }) is .Err(_)
+    assert (try { RsaPublicKey.new(n, [3u8])? }) is .Err(_)
+    assert (try { RsaPublicKey.new(n, "")? }) is .Err(_)
+    let even = n.clone()
+    even[255] = 0
+    assert (try { RsaPublicKey.new(even, [1u8, 0, 1])? }) is .Err(_)
+    let d = key.d.expose().to_owned()
+    d[100] = d[100] ^ 1
+    assert (try { RsaPrivateKey.without_crt(n, [1u8, 0, 1], d)? }) is .Err(_)
+    assert Jwk.parse(K7515_RS256)?.is_private()
+    for (from, to) in [("\"dp\":", "\"xx\":"), ("\"qi\":\"I", "\"qi\":\"J"), ("\"d\":\"E", "\"d\":\"F"), ("\"p\":\"4", "\"p\":\"5")] {
+        assert (try { Jwk.parse(K7515_RS256.replace(from, to))? }) is .Err(_)
+    }
+}

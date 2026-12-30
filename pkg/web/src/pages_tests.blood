@@ -1,0 +1,37 @@
+/// What the pages let through and what they do not.
+namespace serotype.web
+
+priv const HOSTILE: str = "\"><script>alert(1)</script><img src=x onerror='x'>"
+
+priv fn markup(r: http.Response) -> str { if r.body is .Bytes(b) { std.text.from_utf8_lossy(b) } else { "" } }
+
+priv fn inert(r: http.Response) -> bool {
+    let text = markup(r)
+    let calm = !text.contains("<script") && !text.contains("<img") && text.contains("&lt;script&gt;")
+    calm && r.headers.contains("Content-Security-Policy: default-src 'none'; style-src 'self'") && r.headers.contains("X-Frame-Options: DENY") && r.headers.contains("no-store")
+}
+
+test "pages: text of clients and users never becomes markup" {
+    let bad = HOSTILE.clone()
+    assert inert(login_page(LoginPage { styles: "/s.css", action: "/login", csrf: bad.clone(), client_name: .Some(bad.clone()), login_hint: .Some(bad.clone()), error: .Some(bad.clone()) }))
+    assert inert(consent_page(ConsentPage { styles: "/s.css", action: "/consent", csrf: "c", client_name: bad.clone(), user_name: bad.clone(), scopes: [bad.clone()], claims: [bad.clone()] }))
+    assert inert(device_page(DevicePage { styles: "/s.css", action: "/device", csrf: "c", user_name: bad.clone(), user_code: bad.clone() }))
+    assert inert(device_consent_page(DeviceConsentPage { styles: "/s.css", action: "/device", csrf: "c", client_name: bad.clone(), user_name: bad.clone(), user_code: bad.clone(), scopes: [bad.clone()] }))
+    assert inert(logout_page(LogoutPage { styles: "/s.css", action: "/logout/confirm", csrf: "c", client_name: .Some(bad.clone()) }))
+    assert inert(message_page(MessagePage { styles: "/s.css", status: 400, title: bad.clone(), text: bad.clone(), detail: .Some(bad.clone()) }))
+}
+
+test "pages: the consent page says what is asked for" {
+    let text = markup(consent_page(ConsentPage { styles: "/s.css", action: "/consent?txn=1", csrf: "token-1", client_name: "Shop", user_name: "Alice", scopes: ["openid", "email"], claims: ["birthdate"] }))
+    for part in ["Allow Shop?", "signed in as Alice", "Your email address", "birthdate", "value=\"token-1\"", "value=\"approve\"", "value=\"deny\"", "action=\"/consent?txn=1\"", "method=\"post\""] { assert text.contains(part) }
+}
+
+test "pages: a form may end at the client, and only there" {
+    let page = LoginPage { styles: "/s.css", action: "/login", csrf: "c", form_target: .Some("https://rp.example:8443/cb?x=1") }
+    assert login_page(page).headers.contains("form-action 'self' https://rp.example:8443;")
+    assert form_source(.Some("http://127.0.0.1:9/cb")) == .Some("http://127.0.0.1:9")
+    assert form_source(.Some("com.example.app:/cb")) == .Some("com.example.app:")
+    assert form_source(.Some("http://[::1]:9/cb")) == .Some("http://*")
+    // Nothing that could end the directive or widen it.
+    for bad in ["https://rp.example;script-src *", "https://*/cb", "https://a b/", "https://user@rp.example/", "no scheme"] { assert form_source(.Some(bad.clone())).is_none() }
+}

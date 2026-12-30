@@ -1,0 +1,13 @@
+// `.Fs` is here for one reason: `tls` declares it, because its `TrustStore.system()` reads the host's
+// root certificates, and a package must hold every capability its dependencies hold. This package
+// uses `tls` only for curve, RSA and DER arithmetic: it never calls `TrustStore.system` or `std.sys.Fs`.
+// `.Random` is for `random_entropy`, the one function here that asks the host for anything. Without it
+// the package checks inside this workspace but is refused wherever it is fetched from Git.
+Package {
+    name: "serotype.jose"
+    version: "0.1.0"
+    caps: [.Fs, .Random]
+    deps: [
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

@@ -1,0 +1,69 @@
+/// State a relying party keeps between requests: the provider's keys, and the tokens it must not
+/// accept twice.
+namespace serotype.rp
+
+/// The provider's public keys and when they were fetched.
+pub struct JwksCache {
+    pub jwks: serotype.jose.Jwks
+    pub fetched_at: Option<i64> = .None
+    /// The last attempt, successful or not. It starts the cooldown.
+    pub attempted_at: Option<i64> = .None
+    /// How long to wait before asking again. It keeps tokens with made-up `kid`s from turning this
+    /// client into a flood of requests to the provider.
+    pub min_refresh_interval_secs: u64 = 60
+    pub max_age_secs: u64 = 86_400
+}
+
+pub fn JwksCache.new() -> JwksCache { JwksCache { jwks: serotype.jose.Jwks.new([]) } }
+
+priv fn elapsed(since: Option<i64>, now: i64) -> Option<u64> {
+    let .Some(then) = since else { return .None }
+    let secs = std.i64.saturating_sub(now, then)
+    .Some(if secs < 0 { 0 } else { secs.to_u64() })
+}
+
+/// Whether to fetch the keys before looking for `kid`: they were never fetched, have expired, or do
+/// not include it, which is how a provider's new key shows up. Never during the cooldown.
+pub fn JwksCache.needs_refresh(c: JwksCache, kid: Option<str>, now: i64) -> bool {
+    if elapsed(c.attempted_at, now) is .Some(n) && n < c.min_refresh_interval_secs { return false }
+    let .Some(age) = elapsed(c.fetched_at, now) else { return true }
+    if age >= c.max_age_secs { return true }
+    let .Some(wanted) = kid else { return false }
+    for k in c.jwks.keys {
+        if k.kid == .Some(wanted.clone()) { return false }
+    }
+    true
+}
+
+/// Whether a failed verification may be due to keys this cache does not have yet: fetch them and
+/// verify the same response again, once. It also covers encrypted tokens, whose `kid` is not visible.
+pub fn JwksCache.needs_refresh_after(c: JwksCache, error: RpError, now: i64) -> bool {
+    if !(error is .Core(.Jose(.NoMatchingKey))) { return false }
+    if elapsed(c.attempted_at, now) is .Some(n) { n >= c.min_refresh_interval_secs } else { true }
+}
+
+/// The `kid` a signed token names, unverified. None for an encrypted one.
+pub fn token_kid(token: str) -> Option<str> {
+    if (try { serotype.jose.jws_unverified_header(token, serotype.jose.DEFAULT_MAX_TOKEN)? }) is .Ok(h) { h.kid.clone() } else { .None }
+}
+
+/// The `jti`s of accepted tokens until those expire.
+pub struct JtiReplayCache { priv seen: std.SecureMap<str, i64>, pub capacity: u64 }
+
+/// `capacity` bounds the memory; when every slot holds a live token, new ones are refused.
+pub fn JtiReplayCache.new(key: std.crypto.SipKey, capacity: u64) -> JtiReplayCache { JtiReplayCache { seen: std.SecureMap.with_key<str, i64>(key), capacity } }
+
+/// Records `jti` until `expires_at`. False when it is already there, or when there is no room left to
+/// remember it: a token that cannot be remembered cannot be accepted either.
+pub fn JtiReplayCache.consume(mut c: JtiReplayCache, jti: str, expires_at: i64, now: i64) -> bool {
+    if c.seen.get_cloned(jti) is .Some(until) && until > now { return false }
+    if c.seen.len() >= c.capacity { c.prune(now) }
+    if c.seen.len() >= c.capacity { return false }
+    c.seen.insert(jti.clone(), expires_at)
+    true
+}
+
+/// Forgets what has expired.
+pub fn JtiReplayCache.prune(mut c: JtiReplayCache, now: i64) { c.seen.retain { _, until => until > now } }
+
+pub fn JtiReplayCache.len(c: JtiReplayCache) -> u64 { c.seen.len() }

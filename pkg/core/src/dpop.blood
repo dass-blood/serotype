@@ -1,0 +1,156 @@
+/// Demonstrating Proof of Possession (RFC 9449).
+namespace serotype.core
+
+pub const DPOP_TYP: str = "dpop+jwt"
+
+/// What a proof is made for.
+pub struct DpopProof {
+    pub method: HttpMethod
+    /// The request URL; its query and fragment are left out of the proof.
+    pub url: str
+    pub now_epoch: i64
+    /// Unique per proof; use at least 96 random bits (RFC 9449 §4.2).
+    pub jti: str
+    /// The access token sent with the request, at a resource server.
+    pub access_token: Option<str> = .None
+    /// The latest `DPoP-Nonce` of that server.
+    pub nonce: Option<str> = .None
+}
+
+/// Signs a proof with `key`, whose public half goes into the header.
+pub fn DpopProof.sign(p: DpopProof, alg: serotype.jose.JwsAlg, key: serotype.jose.Jwk) -> str fails { OidcError } {
+    if !alg.is_asymmetric() { fail .Unsupported("symmetric DPoP proof") }
+    if p.jti.is_empty() { fail .Missing("jti") }
+    let w = serotype.jose.JsonWriter.new()
+    w.str("jti", p.jti)
+    w.str("htm", p.method.name())
+    w.str("htu", normalize_htu(p.url)?)
+    w.int("iat", p.now_epoch)
+    if p.access_token is .Some(t) { w.str("ath", token_hash(t)) }
+    w.opt_str("nonce", p.nonce)
+    try {
+        // Only the key itself: a proof has no use for `kid`, `use` or certificates.
+        let public = key.to_public()?
+        public.kid = .None
+        public.key_use = .None
+        public.key_ops = []
+        public.alg = .None
+        public.x5c = []
+        public.x5t = .None
+        public.x5t_s256 = .None
+        serotype.jose.jwt_sign(serotype.jose.JwsHeader { alg, typ: .Some(DPOP_TYP), jwk: .Some(public) }, w.finish(), key)?
+    } catch { e => fail .Jose(e) }
+}
+
+/// `ath`: base64url of the SHA-256 of the access token (RFC 9449 §4.2).
+pub fn token_hash(access_token: str) -> str { serotype.jose.base64url_encode(std.crypto.sha256(access_token)) }
+
+/// Scheme, host, port and path in normal form (RFC 3986 §6.2.2 and §6.2.3), without query and
+/// fragment: lowercase scheme and host, no default port, no dot segments, `/` for an empty path, and
+/// escapes in uppercase or, for unreserved characters, undone.
+pub fn normalize_htu(url: str) -> str fails { OidcError } {
+    let u = strict_url(url, "htu")?
+    if !(u.scheme == "https" || u.scheme == "http") || u.host.is_empty() || !u.userinfo.is_empty() { fail .BadUrl("htu") }
+    let path = std.bytes.of_str(u.path)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < path.len() {
+        if path[i] == '%' && i + 2 < path.len() {
+            let hi = std.enc.hex_nibble(path[i + 1])
+            let lo = std.enc.hex_nibble(path[i + 2])
+            if hi is .Some(h) && lo is .Some(l) {
+                let c = h * 16 + l
+                if is_alnum(c) || c == '-' || c == '.' || c == '_' || c == '~' { out.push(c) } else {
+                    out.push('%')
+                    out.push(std.enc.hex_digit_upper(h.to_u64()))
+                    out.push(std.enc.hex_digit_upper(l.to_u64()))
+                }
+                i += 3
+                continue
+            }
+        }
+        out.push(path[i])
+        i += 1
+    }
+    let text = try { std.text.from_utf8(out)? } catch { _ => fail .BadUrl("htu") }
+    "${u.origin()}${if text.is_empty() { "/" } else { text }}"
+}
+
+pub struct DpopPolicy {
+    /// The request the proof came with.
+    pub method: HttpMethod
+    pub url: str
+    pub now_epoch: i64
+    /// How old and how far in the future `iat` may be. Their sum is how long a `jti` must be
+    /// remembered.
+    pub max_age_secs: i64 = 60
+    pub future_skew_secs: i64 = 30
+    pub allowed_algs: Vec<serotype.jose.JwsAlg>
+    /// The access token presented with the proof. Set it at every resource server: it makes `ath`
+    /// mandatory.
+    pub access_token: Option<str> = .None
+    /// The key the token, code or refresh token is bound to (`cnf.jkt` or `dpop_jkt`).
+    pub expected_jkt: Option<str> = .None
+    /// The nonces this server currently accepts. Empty means it does not use nonces.
+    pub nonces: Vec<str> = []
+}
+
+/// An accepted proof. The caller must refuse a repeated `(jkt, jti)` within the freshness window.
+pub struct VerifiedDpop { pub jkt: str, pub jti: str, pub issued_at: i64 }
+
+priv fn bad_proof(why: str) -> OAuthError { OAuthError.new(.InvalidDpopProof, why) }
+
+priv fn proof_field(v: std.json.Value, name: str) -> Option<str> fails { OAuthError } {
+    try { str_field(v, name)? } catch { _ => fail bad_proof("malformed $name") }
+}
+
+/// The one `DPoP` header of a request, or none. Two are refused (RFC 9449 §4.3, check 1).
+pub fn dpop_header(req: HttpRequest) -> Option<str> fails { OAuthError } {
+    try { req.header("dpop")? } catch { _ => fail bad_proof("more than one DPoP header") }
+}
+
+/// Runs the twelve checks of RFC 9449 §4.3 except replay, which needs the caller's storage. A
+/// missing or stale nonce is `use_dpop_nonce`; everything else is `invalid_dpop_proof`.
+pub fn verify_dpop_proof(proof: str, p: DpopPolicy) -> VerifiedDpop fails { OAuthError } {
+    let algs: Vec<serotype.jose.JwsAlg> = []
+    for a in p.allowed_algs {
+        if a.is_asymmetric() { algs.push(a) }
+    }
+    let (claims, jkt) = try {
+        let max: u64 = 16_384
+        let header = serotype.jose.jws_unverified_header(proof, max)?
+        // Refused in there already if it holds a private or symmetric key.
+        let .Some(key) = header.jwk else { fail serotype.jose.JoseError.InvalidHeader("jwk") }
+        let bare = key.to_public()?
+        bare.kid = .None
+        let policy = serotype.jose.JwsPolicy { allowed_algs: algs, required_typ: .Some(DPOP_TYP), max_len: max }
+        let v = serotype.jose.jws_verify_compact(proof, bare, policy)?;
+        (serotype.jose.JwtClaims.parse(v.payload)?, bare.thumbprint_sha256())
+    } catch { e => fail bad_proof("DPoP proof: ${e.message()}") }
+    let jti = claims.jti ?? ""
+    if jti.is_empty() || jti.len() > 512 { fail bad_proof("missing jti") }
+    if !(proof_field(claims.all, "htm")? is .Some(m) && m == p.method.name()) { fail bad_proof("htm does not match the request") }
+    let .Some(htu) = proof_field(claims.all, "htu")? else { fail bad_proof("missing htu") }
+    let same = try { normalize_htu(htu)? == normalize_htu(p.url)? } catch { _ => fail bad_proof("htu is not a URL") }
+    if !same { fail bad_proof("htu does not match the request") }
+    let .Some(iat) = claims.iat else { fail bad_proof("missing iat") }
+    if iat > std.i64.saturating_add(p.now_epoch, p.future_skew_secs) { fail bad_proof("DPoP proof is from the future") }
+    if std.i64.saturating_sub(p.now_epoch, iat) > p.max_age_secs { fail bad_proof("DPoP proof is too old") }
+    if p.access_token is .Some(token) {
+        let .Some(ath) = proof_field(claims.all, "ath")? else { fail bad_proof("missing ath") }
+        if !std.crypto.ct_eq(std.bytes.of_str(ath), std.bytes.of_str(token_hash(token))) { fail bad_proof("ath does not match the access token") }
+    }
+    if p.expected_jkt is .Some(want) && want != jkt { fail bad_proof("DPoP key is not the bound key") }
+    if !p.nonces.is_empty() {
+        let fresh = proof_field(claims.all, "nonce")? is .Some(n) && p.nonces.contains(n)
+        if !fresh { fail OAuthError.new(.UseDpopNonce, "use the supplied DPoP nonce") }
+    }
+    VerifiedDpop { jkt, jti, issued_at: iat }
+}
+
+/// The `cnf` claim of a DPoP-bound token: `{"jkt":"..."}` (RFC 9449 §6.1).
+pub fn dpop_confirmation(jkt: str) -> str {
+    let w = serotype.jose.JsonWriter.new()
+    w.str("jkt", jkt)
+    w.finish()
+}

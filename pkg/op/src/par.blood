@@ -1,0 +1,29 @@
+/// Pushed authorization requests (RFC 9126).
+namespace serotype.op
+
+/// Checks the whole request now, so the browser only ever carries a reference to a good one. What was
+/// pushed is checked again when it is used, since the registration may have changed.
+priv fn push_request(server: Server, req: serotype.core.HttpRequest, now: i64, mut rng: serotype.core.Entropy) -> serotype.core.HttpResponse needs { ClientStore, GrantStore } fails { StoreError, serotype.core.OAuthError, serotype.core.OidcError, Refusal } {
+    let c = server.config
+    let client = authenticate_client(server, req, c.paths.par, now)?.client
+    let form = serotype.core.Params.new()
+    for p in req.form()?.items {
+        // Credentials are for this request only and are not kept.
+        if p.name != "client_secret" && p.name != "client_assertion" && p.name != "client_assertion_type" { form.items.push(p.clone()) }
+    }
+    if form.has("request_uri") { fail bad_request("request_uri is not allowed in a pushed request") }
+    if !form.has("client_id") { form.add("client_id", client.client_id) }
+    let signed = form.has("request")
+    let params = if signed { open_request(server, client, form, now)? } else { form.clone() }
+    // A proof sent along binds the code to its key, like `dpop_jkt` (RFC 9449 §10.1).
+    if check_dpop(server, req, c.paths.par, .None, now)? is .Some(jkt) {
+        match params.get("dpop_jkt") {
+            .Some(named) => if named != jkt { fail refuse(.InvalidDpopProof, "dpop_jkt is not the key of the proof") }
+            .None => params.add("dpop_jkt", jkt)
+        }
+    }
+    let _ = check_request(server, client, params, return_path(server, client, params)?, Arrival { pushed: true, signed }, now)?
+    let pushed = serotype.core.ParResponse.new(rng.bytes(), c.par_ttl_secs)?
+    GrantStore.save_pushed(handle_key(pushed.request_uri), PushedRecord { client_id: client.client_id.clone(), params, signed, expires_at: after(now, c.par_ttl_secs) })?
+    pushed.to_response()
+}

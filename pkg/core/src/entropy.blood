@@ -1,0 +1,23 @@
+/// Many independent random values from the one seed a caller passes in, so that no function of this
+/// library draws randomness itself and none has to ask for it more than once.
+namespace serotype.core
+
+/// The seed is secret and serves one call: the same seed gives the same values again.
+pub struct Entropy { priv key: std.Redacted<Vec<u8>>, priv drawn: u64 = 0 }
+
+/// Takes at least 32 fresh random bytes, for example from `serotype.jose.random_entropy`.
+pub fn Entropy.new(seed: [u8]) -> Entropy fails { OidcError } {
+    if seed.len() < serotype.jose.MIN_ENTROPY { fail .Invalid("entropy") }
+    Entropy { key: std.Redacted.new(std.slice.to_vec(std.crypto.hkdf_sha256_extract("serotype.core entropy", seed))) }
+}
+
+/// The next 32 bytes.
+pub fn Entropy.bytes(mut e: Entropy) -> Vec<u8> {
+    e.drawn += 1
+    let input: Vec<u8> = []
+    input.push_u64_be(e.drawn)
+    std.slice.to_vec(std.crypto.hmac_sha256(e.key.expose().view_of(), input))
+}
+
+/// The next 32 bytes as text: an unguessable state, nonce, code, token or `jti` of 43 characters.
+pub fn Entropy.token(mut e: Entropy) -> str { serotype.jose.base64url_encode(e.bytes()) }

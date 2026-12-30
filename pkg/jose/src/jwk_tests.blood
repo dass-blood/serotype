@@ -1,0 +1,215 @@
+namespace serotype.jose
+
+/// One private key of every kind this package generates.
+priv fn sample_keys() -> Vec<Jwk> fails { JoseError } {
+    let e = Vec.filled<u8>(32, 0x31)
+    let kinds: Vec<KeyGen> = [KeyGen.Ed25519, KeyGen.X25519, KeyGen.P256, KeyGen.P384]
+    let out: Vec<Jwk> = []
+    for k in kinds { out.push(Jwk.generate(k, e)?) }
+    out.push(Jwk.from_pem(PEM_RSA2048)?)
+    out
+}
+
+test "thumbprint: RFC 7638 §3.1 and RFC 8037 A.3" {
+    let rsa = Jwk.parse(K7638)?
+    assert rsa.thumbprint_sha256() == "NzbLsXh8uDCcd-6MNwXF4W_7noWXFZAfHkxZsRGC9Xs"
+    let ed = Jwk.from_okp_private(.Ed25519, base64url_decode("nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A")?)?
+    assert ed.thumbprint_sha256() == "kPrK_qmxVWaYVA9wwBF6Iuo3vVzz7TxHCTwXBygrS4k"
+    assert thumbprint_input(ed) == "{\"crv\":\"Ed25519\",\"kty\":\"OKP\",\"x\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\"}"
+    assert ed.thumbprint_sha384().len() == 64
+    let ec = Jwk.parse(K7518_BOB)?
+    assert thumbprint_input(ec).starts_with("{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"") && thumbprint_input(ec).contains("\",\"y\":\"")
+    let oct = Jwk.from_oct("0123456789abcdef")?
+    assert thumbprint_input(oct) == "{\"k\":\"MDEyMzQ1Njc4OWFiY2RlZg\",\"kty\":\"oct\"}"
+}
+
+test "thumbprint: the private and public halves and any metadata agree" {
+    for k in sample_keys()? {
+        let t = k.thumbprint_sha256()
+        assert k.to_public()?.thumbprint_sha256() == t
+        assert k.clone().with_kid("other").with_use(.Sig).thumbprint_sha256() == t
+        assert k.clone().with_thumbprint_kid().kid == .Some(t)
+    }
+}
+
+test "to_public: no private member survives, in the key, its JSON or a set" {
+    for k in sample_keys()? {
+        let public = k.to_public()?
+        assert k.is_private() && !public.is_private()
+        let v = json_object(public.to_public_json()?)?
+        assert !jwk_value_is_private(v)
+        assert k.to_public_json()? == public.to_public_json()?
+        assert jwk_value_is_private(json_object(k.to_private_json())?)
+        assert !jwk_value_is_private(json_object(Jwk.parse(k.to_public_json()?)?.to_private_json())?)
+    }
+    let set = Jwks.new(sample_keys()?)
+    let doc = set.to_public_json()?
+    for name in PRIVATE_MEMBERS { assert !doc.contains("\"$name\":") }
+}
+
+test "to_public: a symmetric key is never exported" {
+    let k = Jwk.from_oct("0123456789abcdef0123456789abcdef")?
+    assert (try { k.to_public()? }) is .Err(.SymmetricKeyExport)
+    assert (try { k.to_public_json()? }) is .Err(.SymmetricKeyExport)
+    let keys = sample_keys()?
+    keys.push(k)
+    assert (try { Jwks.new(move keys).to_public_json()? }) is .Err(.SymmetricKeyExport)
+}
+
+test "Show: key material never appears" {
+    let k = Jwk.from_oct("0123456789abcdef0123456789abcdef")?.with_kid("k1")
+    assert "$k" == "Jwk(oct, kid: \"k1\", private: <REDACTED>)"
+    for key in sample_keys()? {
+        let shown = "$key"
+        assert shown.contains("<REDACTED>") && shown.len() < 60
+    }
+    assert "${jwk_rsa_private(Jwk.from_pem(PEM_RSA2048)?)?}" == "<REDACTED>"
+}
+
+test "to_public: key_ops become their public counterparts" {
+    let k = Jwk.from_pem(PEM_RSA2048)?
+    k.key_ops = ["sign", "verify", "decrypt", "unwrapKey"]
+    assert std.text.join(k.to_public()?.key_ops, " ") == "verify encrypt wrapKey"
+}
+
+test "JSON: every key round-trips with its metadata" {
+    for key in sample_keys()? {
+        let k = key.clone()
+        k.kid = .Some("a \"quoted\" kid")
+        k.key_use = .Some(KeyUse.Sig)
+        k.alg = .Some("X")
+        k.key_ops = ["sign", "verify"]
+        k.x5t_s256 = .Some("abc")
+        let text = k.to_private_json()
+        let back = Jwk.parse(text)?
+        assert back.to_private_json() == text && back.is_private() && back.kid == k.kid
+    }
+    let minimal = Jwk.parse(K7515_RS256)?
+    assert Jwk.parse(minimal.to_private_json())?.thumbprint_sha256() == minimal.thumbprint_sha256()
+}
+
+test "parse: the example keys of RFC 7517 appendix A" {
+    let public = Jwks.parse(K7517_PUBLIC_SET)?
+    assert public.keys.len() == 2 && !public.keys[0].is_private() && public.keys[0].key_use is .Some(.Enc)
+    assert public.keys[1].kid == .Some("2011-04-29") && public.keys[1].alg == .Some("RS256")
+    let private = Jwks.parse(K7517_PRIVATE_SET)?
+    assert private.keys.len() == 2 && private.keys[0].is_private() && private.keys[1].is_private()
+    let symmetric = Jwks.parse(K7517_SYMMETRIC_SET)?
+    assert symmetric.keys.len() == 2 && symmetric.keys[0].kty() is .Oct
+}
+
+test "parse: points, scalars and halves that do not fit are refused" {
+    let good = K7518_BOB
+    assert Jwk.parse(good)?.is_private()
+    for (from, to) in [
+        ("\"x\":\"w", "\"x\":\"x"), ("\"y\":\"e", "\"y\":\"f"), ("\"d\":\"V", "\"d\":\"W"), ("P-256", "P-384"), ("P-256", "P-521"), ("P-256", "secp256k1"),
+        ("\"EC\"", "\"ec\""), ("\"EC\"", "7"), ("\"kty\"", "\"ktx\""), ("\"y\":", "\"z\":"), ("_PxMQ\"", "_PxMQ=\""),
+    ] {
+        assert good.contains(from)
+        assert (try { Jwk.parse(good.replace(from, to))? }) is .Err(_)
+    }
+    // d = 0, d = n and the all-zero point.
+    let zero = base64url_encode(Vec.filled<u8>(32, 0))
+    let n = base64url_encode(unhex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"))
+    let at = good.find("\"d\":\"") ?? 0
+    let head = good[..at].clone()
+    for d in [zero.clone(), n] { assert (try { Jwk.parse("$head\"d\":\"$d\"}")? }) is .Err(.InvalidKey(_)) }
+    assert (try { Jwk.parse("{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"$zero\",\"y\":\"$zero\"}")? }) is .Err(.InvalidKey(_))
+}
+
+test "parse: OKP and oct shapes" {
+    let x = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"
+    assert Jwk.parse("{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"$x\"}")?.crv() == .Some("Ed25519")
+    for bad in [
+        "{\"kty\":\"OKP\",\"crv\":\"Ed448\",\"x\":\"$x\"}", "{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"AAAA\"}",
+        "{\"kty\":\"OKP\",\"crv\":\"Ed25519\"}", "{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"$x\",\"d\":\"$x\"}",
+        "{\"kty\":\"oct\"}", "{\"kty\":\"oct\",\"k\":\"\"}", "{\"kty\":\"oct\",\"k\":5}", "{\"kty\":\"oct\",\"k\":\"AA==\"}",
+        "{\"kty\":\"oct\",\"k\":\"AAAA\",\"k\":\"AAAB\"}", "[]", "", "null", "{}",
+        "{\"kty\":\"oct\",\"k\":\"AAAA\",\"use\":\"both\"}", "{\"kty\":\"oct\",\"k\":\"AAAA\",\"key_ops\":[\"sign\",\"sign\"]}", "{\"kty\":\"oct\",\"k\":\"AAAA\",\"key_ops\":\"sign\"}",
+    ] { assert (try { Jwk.parse(bad)? }) is .Err(_) }
+}
+
+test "parse: a set keeps its usable keys and drops the rest" {
+    let ok = K7518_ALICE
+    let s = Jwks.parse("{\"keys\":[{\"kty\":\"NEW\"},$ok,{\"kty\":\"EC\",\"crv\":\"P-521\"},7]}")?
+    assert s.keys.len() == 1
+    for bad in ["{}", "{\"keys\":{}}", "[]"] { assert (try { Jwks.parse(bad)? }) is .Err(_) }
+    assert Jwks.parse("{\"keys\":[]}")?.keys.is_empty()
+}
+
+test "fits_jws: every key type carries only its own algorithms" {
+    let e = Vec.filled<u8>(32, 1)
+    let cases: Vec<(Jwk, str)> = [
+        (Jwk.generate(.Oct(64), e)?, "HS256 HS384 HS512"), (Jwk.from_pem(PEM_RSA2048)?, "RS256 RS384 RS512 PS256 PS384 PS512"),
+        (Jwk.generate(.P256, e)?, "ES256"), (Jwk.generate(.P384, e)?, "ES384"), (Jwk.generate(.Ed25519, e)?, "EdDSA"), (Jwk.generate(.X25519, e)?, ""),
+    ]
+    for (k, want) in cases {
+        let got: Vec<str> = []
+        for a in JWS_ALGS { if k.fits_jws(a) { got.push(a.name()) } }
+        assert std.text.join(got, " ") == want && !k.fits_jws(.None)
+    }
+}
+
+test "find_verification_keys: kid, alg, use and key_ops all filter" {
+    let e = Vec.filled<u8>(32, 1)
+    let f = Vec.filled<u8>(32, 2)
+    let keys: Vec<Jwk> = [
+        Jwk.generate(.P256, e)?.with_kid("a").with_use(.Sig), Jwk.generate(.P256, f)?.with_kid("b").with_use(.Enc),
+        Jwk.generate(.P256, f)?.with_kid("c").with_alg("ES256"), Jwk.generate(.Ed25519, e)?.with_kid("a"),
+    ]
+    let s = Jwks.new(move keys)
+    assert s.find_verification_keys(.Some("a"), .ES256).len() == 1
+    assert s.find_verification_keys(.Some("b"), .ES256).is_empty()
+    assert s.find_verification_keys(.None, .ES256).len() == 2
+    assert s.find_verification_keys(.Some("a"), .EdDSA).len() == 1
+    assert s.find_verification_keys(.Some("zz"), .ES256).is_empty()
+    assert s.find_verification_keys(.None, .RS256).is_empty() && s.find_verification_keys(.None, .HS256).is_empty()
+    assert s.find_signing_key(.ES256)?.kid == .Some("a")
+    assert (try { s.to_public_jwks()?.find_signing_key(.ES256)? }) is .Err(.NoMatchingKey)
+    assert s.find_encryption_key(.EcdhEs, .A128GCM)?.kid == .Some("b")
+}
+
+test "generate: deterministic, distinct per kind, and bounded" {
+    let e = Vec.filled<u8>(32, 7)
+    assert Jwk.generate(.P256, e)?.to_private_json() == Jwk.generate(.P256, e)?.to_private_json()
+    assert Jwk.generate(.Ed25519, e)?.thumbprint_sha256() != Jwk.generate(.X25519, e)?.thumbprint_sha256()
+    assert (try { Jwk.generate(.P256, Vec.filled<u8>(16, 7))? }) is .Err(.WeakEntropy)
+    assert (try { Jwk.generate(.Oct(8), e)? }) is .Err(.WeakKey(_))
+}
+
+test "x5c: the certificate must hold the key" {
+    Jwk.parse(K7517_X5C)?.verify_x5c()?
+    let k = Jwk.from_pem(PEM_P256)?
+    k.x5c = [CERT_P256.clone()]
+    k.verify_x5c()?
+    let der = std.enc.base64_decode_vec(CERT_P256, .Standard)?
+    k.x5t_s256 = .Some(base64url_encode(std.crypto.sha256(der)))
+    k.x5t = .Some(base64url_encode(std.crypto.sha1(der)))
+    k.verify_x5c()?
+    k.x5t_s256 = .Some("AAAA")
+    assert (try { k.verify_x5c()? }) is .Err(.InvalidKey(_))
+    let other = Jwk.generate(.P256, Vec.filled<u8>(32, 7))?
+    other.x5c = [CERT_P256.clone()]
+    assert (try { other.verify_x5c()? }) is .Err(.InvalidKey(_))
+    other.x5c = ["!"]
+    assert (try { other.verify_x5c()? }) is .Err(.InvalidKey(_))
+}
+
+test "json: duplicates at any depth, deep nesting and non-objects are refused" {
+    for bad in ["{\"a\":1,\"a\":1}", "{\"x\":{\"a\":1,\"a\":2}}", "{\"x\":[{\"a\":1,\"a\":2}]}", "{\"a\":1,\"\\u0061\":2}", "[1]", "1", "{\"a\":1}x", "{\"a\":\"\\ud800\"}"] {
+        assert (try { json_object(bad)? }) is .Err(.MalformedJson)
+    }
+    let deep = "{\"a\":${std.text.repeat("[", 40)}${std.text.repeat("]", 40)}}"
+    assert (try { json_object(deep)? }) is .Err(.MalformedJson)
+    assert json_object("{\"a\":[{\"b\":1},{\"b\":2}]}")?.is_object()
+}
+
+test "json: members are typed, and dates accept fractions but not nonsense" {
+    let v = json_object("{\"s\":\"x\",\"n\":5,\"f\":5.9,\"big\":1e300,\"neg\":-3,\"b\":true,\"l\":[\"a\"],\"m\":[1],\"z\":null}")?
+    assert member_str(v, "s")? == .Some("x") && member_str(v, "none")? is .None
+    assert member_date(v, "n")? is .Some(5) && member_date(v, "f")? is .Some(5) && member_date(v, "neg")? is .Some(-3)
+    assert member_date(v, "big")? is .Some(_)
+    assert (try { member_date(v, "s")? }) is .Err(BadMember { .. })
+    assert (try { member_str(v, "z")? }) is .Err(_) && (try { member_strs(v, "m")? }) is .Err(_) && (try { member_u64(v, "neg")? }) is .Err(_)
+    assert member_str_or_strs(v, "s")?.is_some() && member_str_or_strs(v, "l")?.is_some() && (try { member_str_or_strs(v, "n")? }) is .Err(_)
+}

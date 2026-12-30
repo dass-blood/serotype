@@ -1,0 +1,152 @@
+namespace serotype.core
+
+test "introspection: round trip, and inactive says nothing" {
+    let json = "{\"active\":true,\"scope\":\"read write\",\"client_id\":\"c1\",\"username\":\"joe\",\"token_type\":\"DPoP\",\"exp\":${NOW + 60},\"iat\":$NOW,\"nbf\":$NOW,\"sub\":\"u\",\"aud\":\"https://api.example\",\"iss\":\"$OP\",\"jti\":\"j\",\"cnf\":{\"jkt\":\"abc\"},\"acr\":\"high\"}"
+    let r = IntrospectionResponse.parse(std.bytes.of_str(json))?
+    assert r.to_json() == json && r.extra.len() == 1
+    assert r.is_usable(NOW, "https://api.example") && !r.is_usable(NOW, "https://other.example") && !r.is_usable(NOW + 60, "https://api.example") && !r.is_usable(NOW - 1, "https://api.example")
+    r.active = false
+    assert r.to_json() == "{\"active\":false}" && !r.is_usable(NOW, "https://api.example")
+    // A careless server's details about a dead token are dropped.
+    assert IntrospectionResponse.parse(std.bytes.of_str("{\"active\":false,\"sub\":\"u\"}"))?.sub.is_none()
+    for bad in ["{}", "{\"active\":\"true\"}", "{\"active\":1}", "{\"active\":true,\"exp\":\"soon\"}", "{\"active\":true,\"aud\":7}", "{\"active\":true,\"cnf\":\"x\"}", "{\"active\":true,\"active\":false}"] { assert (try { IntrospectionResponse.parse(std.bytes.of_str(bad))? }) is .Err(_) }
+    let many = IntrospectionResponse { active: true, aud: ["a", "b"] }
+    assert many.to_json() == "{\"active\":true,\"aud\":[\"a\",\"b\"]}"
+}
+
+test "token references and revocation" {
+    let r = TokenReference { token: secret("t&k"), token_type_hint: .Some("refresh_token") }
+    let back = TokenReference.parse(Params.parse(r.to_params().to_form())?)?
+    assert back.token.expose() == "t&k" && back.token_type_hint == .Some("refresh_token") && !"${back.token}".contains("t&k")
+    assert (try { TokenReference.parse(outer([param("token_type_hint", "x")]))? }) is .Err(OAuthError { code: .InvalidRequest, .. })
+    let done = revocation_response()
+    assert done.status == 200 && done.body.is_empty() && done.is_no_store()
+}
+
+test "polling: server side" {
+    let g = PendingGrant { expires_at: NOW + 600 }
+    assert (try { g.poll(NOW)? }) is .Err(OAuthError { code: .AuthorizationPending, .. })
+    assert (try { g.poll(NOW + 5)? }) is .Err(OAuthError { code: .AuthorizationPending, .. })
+    assert (try { g.poll(NOW + 9)? }) is .Err(OAuthError { code: .SlowDown, .. })
+    assert g.interval == 10
+    assert (try { g.poll(NOW + 18)? }) is .Err(OAuthError { code: .SlowDown, .. })
+    assert g.interval == 15
+    g.decision = .Approved
+    g.poll(NOW + 33)?
+    g.decision = .Denied
+    assert (try { g.poll(NOW + 60)? }) is .Err(OAuthError { code: .AccessDenied, .. })
+    g.decision = .Approved
+    assert (try { g.poll(NOW + 600)? }) is .Err(OAuthError { code: .ExpiredToken, .. })
+}
+
+test "polling: client side" {
+    let s = PollSchedule.new(0, 30, NOW)
+    assert s.interval == 5 && s.next_at == NOW + 5
+    s.wait(OAuthError.new(.AuthorizationPending, ""), NOW + 5)?
+    assert s.next_at == NOW + 10
+    s.wait(OAuthError.new(.SlowDown, ""), NOW + 10)?
+    assert s.interval == 10 && s.next_at == NOW + 20
+    assert (try { s.wait(OAuthError.new(.AuthorizationPending, ""), NOW + 20)? }) is .Err(OAuthError { code: .ExpiredToken, .. })
+    assert (try { s.wait(OAuthError.new(.AccessDenied, ""), NOW + 11)? }) is .Err(OAuthError { code: .AccessDenied, .. })
+    // A hostile interval cannot overflow.
+    let huge = PollSchedule.new(18446744073709551615, 18446744073709551615, NOW)
+    assert huge.next_at > NOW && (try { huge.wait(OAuthError.new(.SlowDown, ""), NOW)? }) is .Err(OAuthError { code: .ExpiredToken, .. })
+}
+
+test "device flow: user codes" {
+    let code = new_user_code([0, 1, 2, 3, 255, 240, 19, 20, 239, 5])?
+    assert code == "BCDF-ZBZH" && normalize_user_code(code) == "BCDFZBZH" && normalize_user_code(" bcdf zbzh.") == "BCDFZBZH" && normalize_user_code("é-b") == "B"
+    assert (try { new_user_code([1, 2, 3, 4, 5, 6, 7])? }) is .Err(_)
+    assert (try { new_user_code(Vec.filled<u8>(64, 250))? }) is .Err(_)
+}
+
+test "device flow: response and token request" {
+    let r = DeviceAuthorizationResponse { device_code: secret("dev"), user_code: "WDJB-MJHT", verification_uri: "https://op.example/device", verification_uri_complete: .Some(verification_uri_complete("https://op.example/device", "WDJB-MJHT")), expires_in: 1800 }
+    assert r.verification_uri_complete == .Some("https://op.example/device?user_code=WDJB-MJHT")
+    assert DeviceAuthorizationResponse.parse(std.bytes.of_str(r.to_json()))?.to_json() == r.to_json()
+    let base = "\"device_code\":\"d\",\"user_code\":\"u\",\"expires_in\":9"
+    assert DeviceAuthorizationResponse.parse(std.bytes.of_str("{$base,\"verification_uri\":\"https://op.example/d\"}"))?.interval == 5
+    for bad in ["{$base}", "{$base,\"verification_uri\":\"javascript:alert(1)\"}", "{$base,\"verification_uri\":\"http://op.example/d\"}", "{$base,\"verification_uri\":\"https://op.example/d\",\"verification_uri_complete\":\"file:///etc\"}", "{\"verification_uri\":\"https://op.example/d\"}"] { assert (try { DeviceAuthorizationResponse.parse(std.bytes.of_str(bad))? }) is .Err(_) }
+    assert device_token_request(secret("dev"), "c1").to_form() == "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&device_code=dev&client_id=c1"
+}
+
+test "CIBA: request round trip" {
+    let r = BackchannelAuthRequest { scope: "openid email", hint: .LoginHint("joe@op.example"), client_notification_token: .Some(secret("abc-._~+/==")), acr_values: ["high", "low"], binding_message: .Some("W4SCT é"), user_code: .Some(secret("1234")), requested_expiry: .Some(120) }
+    let back = BackchannelAuthRequest.parse(Params.parse(r.to_params().to_form())?, .Ping)?
+    assert back.to_params().to_form() == r.to_params().to_form() && back.hint is .LoginHint(h) && h == "joe@op.example" && back.requested_expiry == .Some(120)
+}
+
+test "CIBA: request checks" {
+    let scope = param("scope", "openid")
+    let hint = param("login_hint", "joe")
+    let _ = BackchannelAuthRequest.parse(outer([scope.clone(), hint.clone()]), .Poll)?
+    for bad in [
+        outer([scope.clone()]), outer([scope.clone(), hint.clone(), param("id_token_hint", "x")]), outer([scope.clone(), hint.clone(), param("login_hint_token", "x")]), outer([hint.clone()]),
+        outer([scope.clone(), hint.clone(), param("requested_expiry", "0")]), outer([scope.clone(), hint.clone(), param("requested_expiry", "-5")]), outer([scope.clone(), hint.clone(), param("requested_expiry", "5s")]),
+        outer([scope.clone(), hint.clone(), param("client_notification_token", "a b")]), outer([scope.clone(), hint.clone(), param("client_notification_token", "a\r\nX: y")]), outer([scope.clone(), hint.clone(), param("client_notification_token", "=a")]),
+    ] { assert (try { BackchannelAuthRequest.parse(bad, .Poll)? }) is .Err(OAuthError { code: .InvalidRequest, .. }) }
+    for mode in [CibaDeliveryMode.Ping, .Push] { assert (try { BackchannelAuthRequest.parse(outer([scope.clone(), hint.clone()]), mode)? }) is .Err(OAuthError { code: .InvalidRequest, .. }) }
+    assert (try { BackchannelAuthRequest.parse(outer([param("scope", "email"), hint.clone()]), .Poll)? }) is .Err(OAuthError { code: .InvalidScope, .. })
+    assert (try { BackchannelAuthRequest.parse(outer([scope.clone(), hint.clone(), param("binding_message", "a\nb")]), .Poll)? }) is .Err(OAuthError { code: .InvalidBindingMessage, .. })
+}
+
+test "CIBA: signed request" {
+    let key = ec_key(1)?
+    let r = RequestObject { client_id: "c1", audience: OP, params: outer([param("scope", "openid"), param("login_hint", "joe")]), now_epoch: NOW, jti: .Some("j") }
+    let token = sign_backchannel_request(r, .ES256, key)?
+    let inner = verify_signed_backchannel_request(outer([param("request", token)]), key, request_policy())?
+    assert BackchannelAuthRequest.parse(inner, .Poll)?.hint is .LoginHint(_)
+    assert (try { verify_signed_backchannel_request(outer([param("request", token), param("login_hint", "eve")]), key, request_policy())? }) is .Err(OAuthError { code: .InvalidRequest, .. })
+    let wrong_key = ec_key(2)?
+    assert (try { verify_signed_backchannel_request(outer([param("request", token)]), wrong_key, request_policy())? }) is .Err(_)
+    // An authorization request signed with the same key is not a backchannel one.
+    r.params.add("response_type", "code")
+    let front = r.sign(.ES256, key)?
+    assert (try { verify_signed_backchannel_request(outer([param("request", front)]), key, request_policy())? }) is .Err(_)
+    r.jti = .None
+    assert (try { sign_backchannel_request(r, .ES256, key)? }) is .Err(.Missing(_))
+    let no_jti = forged("{\"iss\":\"c1\",\"aud\":\"$OP\",\"iat\":$NOW,\"nbf\":$NOW,\"exp\":${NOW + 60},\"scope\":\"openid\",\"login_hint\":\"joe\"}", "JWT", key)?
+    assert (try { verify_signed_backchannel_request(outer([param("request", no_jti)]), key, request_policy())? }) is .Err(_)
+}
+
+test "CIBA: acknowledgement and token request" {
+    let r = BackchannelAuthResponse { auth_req_id: secret("1c266114"), expires_in: 120, interval: .Some(2) }
+    assert r.to_json() == "{\"auth_req_id\":\"1c266114\",\"expires_in\":120,\"interval\":2}" && BackchannelAuthResponse.parse(std.bytes.of_str(r.to_json()))?.interval == .Some(2)
+    for bad in ["{}", "{\"auth_req_id\":\"\",\"expires_in\":1}", "{\"auth_req_id\":\"a\"}", "{\"auth_req_id\":\"a\",\"expires_in\":0}"] { assert (try { BackchannelAuthResponse.parse(std.bytes.of_str(bad))? }) is .Err(_) }
+    assert ciba_token_request(secret("x")).to_form() == "grant_type=urn%3Aopenid%3Aparams%3Agrant-type%3Aciba&auth_req_id=x"
+}
+
+test "CIBA: notifications" {
+    let token = secret("8d67dc78")
+    let endpoint = "https://rp.example/n"
+    let ping = CibaNotification.Ping("id1").to_request(endpoint, token)?
+    assert ping.header("Authorization")? == .Some("Bearer 8d67dc78") && CibaNotification.receive(ping, token)? is .Ping(id) && id == "id1"
+    let failed = CibaNotification.Failed { auth_req_id: "id1", error: OAuthError.new(.AccessDenied, "no") }.to_request(endpoint, token)?
+    assert CibaNotification.receive(failed, token)? is .Failed { error, .. } && error.code is .AccessDenied
+    assert (try { CibaNotification.receive(ping, secret("other"))? }) is .Err(OAuthError { code: .InvalidToken, .. })
+    for header in ["", "Bearer", "Bearer ", "Basic 8d67dc78", "Bearer8d67dc78", "Bearer 8d67dc78 "] {
+        let r = HttpRequest { method: .Post, url: endpoint.clone(), body: ping.body.clone() }
+        if !header.is_empty() { r.headers.push(Header { name: "Authorization", value: header.clone() }) }
+        assert (try { CibaNotification.receive(r, token)? }) is .Err(OAuthError { code: .InvalidToken, .. })
+    }
+    // Half a token response is not a ping.
+    let half = HttpRequest { method: .Post, url: endpoint.clone(), body: std.bytes.of_str("{\"auth_req_id\":\"id1\",\"access_token\":\"a\"}") }
+    half.add_header("Authorization", "bearer 8d67dc78")?
+    assert (try { CibaNotification.receive(half, token)? }) is .Err(OAuthError { code: .InvalidRequest, .. })
+}
+
+test "CIBA: pushed tokens are bound to their ID Token" {
+    let sent = PushedTokens { auth_req_id: "id1", access_token: secret("at"), token_type: "Bearer", refresh_token: .Some(secret("rt")), expires_in: .Some(60), id_token: "a.b.c" }
+    let request = CibaNotification.Tokens(sent).to_request("https://rp.example/n", secret("n"))?
+    let got = CibaNotification.receive(request, secret("n"))?
+    let at = compute_oidc_hash("at", .ES256)?
+    let rt = compute_oidc_hash("rt", .ES256)?
+    if got is .Tokens(t) {
+        let good = "{\"$CIBA_AUTH_REQ_ID_CLAIM\":\"id1\",\"at_hash\":\"$at\",\"$CIBA_RT_HASH_CLAIM\":\"$rt\"}"
+        t.check_id_token(serotype.jose.JwtClaims.parse(std.bytes.of_str(good))?, .ES256)?
+        for bad in ["{\"$CIBA_AUTH_REQ_ID_CLAIM\":\"id2\",\"at_hash\":\"$at\",\"$CIBA_RT_HASH_CLAIM\":\"$rt\"}", "{\"$CIBA_AUTH_REQ_ID_CLAIM\":\"id1\",\"at_hash\":\"$rt\",\"$CIBA_RT_HASH_CLAIM\":\"$rt\"}", "{\"$CIBA_AUTH_REQ_ID_CLAIM\":\"id1\",\"at_hash\":\"$at\"}", "{\"$CIBA_AUTH_REQ_ID_CLAIM\":\"id1\",\"$CIBA_RT_HASH_CLAIM\":\"$rt\"}", "{\"at_hash\":\"$at\",\"$CIBA_RT_HASH_CLAIM\":\"$rt\"}"] {
+            let claims = serotype.jose.JwtClaims.parse(std.bytes.of_str(bad))?
+            assert (try { t.check_id_token(claims, .ES256)? }) is .Err(_)
+        }
+    } else { assert false }
+}

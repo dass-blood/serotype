@@ -1,0 +1,141 @@
+/// The token endpoint, UserInfo, and the extensions around them.
+namespace serotype.rp
+
+test "every way to authenticate" {
+    let c = client()
+    c.client_signing_key = .Some(ec_key(3)?)
+    let meta = provider()
+    meta.mtls_endpoint_aliases = serotype.core.ProviderMetadata.accept(std.bytes.of_str("{\"issuer\":\"$ISSUER\",\"authorization_endpoint\":\"$ISSUER/a\",\"token_endpoint\":\"$ISSUER/token\",\"jwks_uri\":\"$ISSUER/j\",\"response_types_supported\":[\"code\"],\"subject_types_supported\":[\"public\"],\"id_token_signing_alg_values_supported\":[\"RS256\"],\"mtls_endpoint_aliases\":{\"token_endpoint\":\"https://mtls.op.example/token\"}}"), ISSUER, false)?.mtls_endpoint_aliases
+    for method in serotype.core.CLIENT_AUTH_METHODS {
+        c.auth_method = method
+        let r = try { build_token_exchange_request(c, meta, started_tx(AuthStartOptions {})?, "code-1", .None, NOW, seed(1))? }
+        let .Ok(req) = r else { fail RpError.NotAllowed(method.name()) }
+        let form = req.form()?
+        assert form.get("grant_type") == .Some("authorization_code") && form.get("code") == .Some("code-1") && form.has("code_verifier") && form.get("redirect_uri") == .Some(REDIRECT)
+        let mtls = method is .TlsClientAuth | .SelfSignedTlsClientAuth
+        assert req.url == if mtls { "https://mtls.op.example/token" } else { "$ISSUER/token" }
+        assert req.header("Authorization")?.is_some() == (method is .ClientSecretBasic) && form.has("client_secret") == (method is .ClientSecretPost) && form.has("client_assertion") == (method is .ClientSecretJwt | .PrivateKeyJwt)
+        assert form.has("client_id") == !(method is .ClientSecretBasic)
+    }
+    c.auth_method = .None
+    assert (try { build_client_credentials_request(c, meta, [], .None, NOW, seed(1))? }) is .Err(.NotAllowed(_))
+    c.auth_method = .ClientSecretPost
+    c.client_secret = .None
+    assert (try { build_client_credentials_request(c, meta, [], .None, NOW, seed(1))? }) is .Err(.Core(.Missing(_)))
+}
+
+test "a code goes only to the provider it came from" {
+    let tx = started_tx(AuthStartOptions {})?
+    tx.issuer = "https://other.example"
+    assert (try { build_token_exchange_request(client(), provider(), tx, "c", .None, NOW, seed(1))? }) is .Err(.Core(.IssuerMismatch))
+}
+
+test "a token response" {
+    let tx = started_tx(AuthStartOptions {})?
+    let nonce = quoted(tx.nonce.clone() ?? "")
+    let keys = op_jwks()?
+    let good = tokens_with(id_token([("nonce", nonce.clone())])?)
+    let t = verify_token_response(client(), provider(), keys, tx, good, .None, NOW)?
+    assert t.access_token.expose() == ACCESS && t.expires_in == .Some(60) && t.refresh_token.is_none() && t.id_token is .Some(i) && i.sub == "alice"
+    assert verify_token_response(client(), provider(), keys, tx, good, .Some("alice"), NOW)?.id_token.is_some() && (try { verify_token_response(client(), provider(), keys, tx, good, .Some("bob"), NOW)? }) is .Err(.SubjectMismatch)
+    let swapped = tokens_with(id_token([("nonce", nonce.clone()), ("at_hash", hash_of("other")?)])?)
+    assert (try { verify_token_response(client(), provider(), keys, tx, swapped, .None, NOW)? }) is .Err(.Core(.HashMismatch))
+    assert (try { verify_token_response(client(), provider(), keys, tx, tokens_with(""), .None, NOW)? }) is .Err(.Core(.Missing(_)))
+    for body in ["", "[]", "{}", "{\"access_token\":\"a\"}", "{\"access_token\":\"\",\"token_type\":\"Bearer\"}", "{\"access_token\":\"a\",\"token_type\":\"mac\"}", "{\"access_token\":\"a\",\"token_type\":\"Bearer\",\"expires_in\":\"60\"}", "{\"access_token\":\"a\",\"access_token\":\"b\",\"token_type\":\"Bearer\"}"] { assert (try { accept_client_credentials_response(client(), json(200, body))? }) is .Err(_) }
+    let bound = client()
+    bound.dpop_key = .Some(ec_key(4)?)
+    assert (try { accept_client_credentials_response(bound, tokens_with(""))? }) is .Err(.KeyBindingMismatch)
+}
+
+test "errors: from the body, from the challenge, or only a status" {
+    assert (try { check_success(json(400, "{\"error\":\"invalid_grant\",\"error_description\":\"gone\"}"))? }) is .Err(.Provider(e)) && e.code is .InvalidGrant && e.description == .Some("gone")
+    let resp = serotype.core.HttpResponse { status: 401 }
+    assert (try { check_success(resp)? }) is .Err(.Http(401))
+    resp.add_header("WWW-Authenticate", "Bearer realm=\"x\", my_error=\"no\", error=\"invalid_token\", error_description=\"expired\"")?
+    assert (try { check_success(resp)? }) is .Err(.Provider(e)) && e.code is .InvalidToken && e.description == .Some("expired")
+    let nonce = json(400, "{\"error\":\"use_dpop_nonce\"}")
+    assert (try { check_success(nonce)? }) is .Err(.Core(.Missing(_)))
+    nonce.add_header("DPoP-Nonce", "n-1")?
+    assert (try { check_success(nonce)? }) is .Err(.UseDpopNonce(n)) && n == "n-1"
+    assert (try { check_success(json(302, ""))? }) is .Err(.Http(302)) && (try { check_success(json(204, ""))? }) is .Ok(_)
+    assert why<()>(.Err(.Http(500))) == "unexpected HTTP status 500" && "${RpError.StateMismatch}" == "state mismatch"
+}
+
+test "a refreshed ID Token must continue the first one" {
+    let keys = op_jwks()?
+    let first = verify_id_token(client(), provider(), keys, id_token([("nonce", "\"n\""), ("auth_time", "${NOW - 9}")])?, IdTokenRules { nonce: .Some("n") }, NOW)?
+    for (changes, ok) in [
+        ([("x", "1")], true), ([("nonce", "\"n\"")], true), ([("auth_time", "${NOW - 9}")], true), ([("nonce", "\"m\"")], false), ([("auth_time", "$NOW")], false), ([("sub", "\"bob\"")], false), ([("iat", "${NOW - 1}")], false), ([("azp", "\"c1\"")], false),
+    ] {
+        let resp = tokens_with(id_token(changes.to_vec())?)
+        let r = try { verify_refresh_token_response(client(), provider(), keys, first, resp, NOW)? }
+        assert (r is .Ok(_)) == ok
+    }
+    assert verify_refresh_token_response(client(), provider(), keys, first, tokens_with(""), NOW)?.id_token.is_none()
+}
+
+test "a DPoP proof fits its request and the server's nonce" {
+    let c = client()
+    let key = ec_key(4)?
+    c.dpop_key = .Some(key.clone())
+    let token = std.Redacted.new(ACCESS.clone())
+    let req = build_userinfo_request(c, provider(), token, .Some("n-1"), NOW, seed(1))?
+    assert req.header("Authorization")? == .Some("DPoP $ACCESS") && req.method is .Get
+    let policy = serotype.core.DpopPolicy { method: .Get, url: "$ISSUER/userinfo", now_epoch: NOW, allowed_algs: [.ES256], access_token: .Some(ACCESS), nonces: ["n-1"] }
+    let proof = serotype.core.verify_dpop_proof(req.header("DPoP")? ?? "", policy)?
+    assert proof.jkt == key.thumbprint_sha256()
+    let again = build_userinfo_request(c, provider(), token, .Some("n-1"), NOW, seed(2))?
+    assert again.header("DPoP")? != req.header("DPoP")?
+    c.dpop_key = .None
+    assert build_userinfo_request(c, provider(), token, .None, NOW, seed(1))?.header("Authorization")? == .Some("Bearer $ACCESS")
+}
+
+test "UserInfo in its three forms" {
+    let keys = op_jwks()?
+    let plain = json(200, "{\"sub\":\"alice\",\"email\":\"a@example.com\"}")
+    assert verify_userinfo_response(client(), provider(), keys, "alice", plain, NOW)?.email == .Some("a@example.com")
+    assert (try { verify_userinfo_response(client(), provider(), keys, "bob", plain, NOW)? }) is .Err(.SubjectMismatch)
+    let jwt = serotype.core.HttpResponse { status: 200, headers: [serotype.core.Header { name: "content-type", value: "application/jwt; charset=utf-8" }] }
+    // Only what must be there: a signed UserInfo response needs no `exp`.
+    jwt.body = std.bytes.of_str(id_token([("exp", ""), ("iat", "")])?)
+    assert verify_userinfo_response(client(), provider(), keys, "alice", jwt, NOW)?.sub == "alice"
+    for changes in [[("iss", "\"https://evil.example\"")], [("aud", "\"c2\"")], [("exp", "${NOW - 100}")], [("sub", "\"bob\"")]] {
+        jwt.body = std.bytes.of_str(id_token(changes.to_vec())?)
+        assert (try { verify_userinfo_response(client(), provider(), keys, "alice", jwt, NOW)? }) is .Err(_)
+    }
+    for body in ["{}", "[]", "{\"sub\":7}", "nonsense"] { assert (try { verify_userinfo_response(client(), provider(), keys, "alice", json(200, body), NOW)? }) is .Err(_) }
+    plain.headers = [serotype.core.Header { name: "Content-Type", value: "text/html" }]
+    assert (try { verify_userinfo_response(client(), provider(), keys, "alice", plain, NOW)? }) is .Err(.Core(.Invalid(_)))
+}
+
+test "polling: what each answer means" {
+    let keys = op_jwks()?
+    for (code, name) in [("authorization_pending", "pending"), ("slow_down", "slow"), ("expired_token", "expired"), ("access_denied", "denied")] {
+        let got = match verify_device_token_response(client(), provider(), keys, json(400, "{\"error\":\"$code\"}"), NOW)? {
+            .AuthorizationPending => "pending"
+            .SlowDown => "slow"
+            .ExpiredToken => "expired"
+            .AccessDenied => "denied"
+            .Authorized(_) => "authorized"
+        }
+        assert got == name
+    }
+    assert (try { verify_device_token_response(client(), provider(), keys, json(400, "{\"error\":\"invalid_grant\"}"), NOW)? }) is .Err(.Provider(_))
+    assert verify_device_token_response(client(), provider(), keys, tokens_with(""), NOW)? is .Authorized(t) && t.id_token.is_none()
+    assert (try { verify_ciba_token_response(client(), provider(), keys, tokens_with(""), NOW)? }) is .Err(.Core(.Missing(_)))
+    // No nonce was sent, so none may come back.
+    let stray = tokens_with(id_token([("nonce", "\"n\"")])?)
+    assert (try { verify_device_token_response(client(), provider(), keys, stray, NOW)? }) is .Err(.NonceMismatch)
+}
+
+test "registration requests" {
+    let metadata = serotype.core.ClientMetadata { redirect_uris: [REDIRECT.clone()] }
+    let req = build_registration_request(client(), provider(), metadata, .Some(std.Redacted.new("iat")))?
+    assert req.method is .Post && req.url == "$ISSUER/register" && req.header("Content-Type")? == .Some("application/json") && req.header("Authorization")? == .Some("Bearer iat")
+    metadata.redirect_uris = ["http://rp.example/cb"]
+    assert (try { build_registration_request(client(), provider(), metadata, .None)? }) is .Err(_)
+    let bare = accept_registration_response(json(201, "{\"client_id\":\"c9\",\"redirect_uris\":[\"$REDIRECT\"]}"))?
+    assert bare.client_id == "c9" && (try { build_registration_read_request(bare)? }) is .Err(.Core(.Missing(_)))
+    assert (try { accept_registration_response(json(201, "{\"redirect_uris\":[]}"))? }) is .Err(_)
+    assert (try { accept_registration_delete_response(json(204, ""))? }) is .Ok(_) && (try { accept_registration_delete_response(json(401, ""))? }) is .Err(.Http(401))
+}

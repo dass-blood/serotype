@@ -1,0 +1,41 @@
+namespace serotype.core
+
+test "entropy: draws differ, repeat for one seed, and need 32 bytes" {
+    let a = Entropy.new(Vec.filled<u8>(32, 1))?
+    let b = Entropy.new(Vec.filled<u8>(32, 1))?
+    let first = a.token()
+    assert first.len() == 43 && first == b.token() && a.token() != first && a.bytes() != a.bytes()
+    let c = Entropy.new(Vec.filled<u8>(32, 2))?
+    assert c.token() != first
+    assert (try { Entropy.new(Vec.filled<u8>(31, 1))? }) is .Err(.Invalid(_))
+}
+
+test "client secret encryption key: OpenID Connect Core §10.2 lengths" {
+    let s = secret("a client secret that is long enough")
+    let digest = std.slice.to_vec(std.crypto.sha256("a client secret that is long enough"))
+    let wrap = client_secret_encryption_key(s, .A128KW, .A256GCM)?
+    assert wrap.thumbprint_sha256() == serotype.jose.Jwk.from_oct(digest.view_of()[..16])?.thumbprint_sha256()
+    for enc in serotype.jose.JWE_ENCS {
+        let key = client_secret_encryption_key(s, .Dir, enc)?
+        let jwe = serotype.jose.jwe_encrypt_compact(serotype.jose.JweHeader { alg: .Dir, enc }, b"hi", key, Vec.filled<u8>(32, 9))?
+        assert serotype.jose.jwe_decrypt_compact(jwe, key, serotype.jose.JwePolicy { allowed_algs: [.Dir], allowed_encs: [enc] })?.plaintext.to_str()? == "hi"
+    }
+    assert (try { client_secret_encryption_key(s, .EcdhEs, .A256GCM)? }) is .Err(.Unsupported(_))
+}
+
+test "signed requests report jti and exp for replay checks" {
+    let key = ec_key(1)?
+    let r = request_object(auth_params())
+    r.jti = .Some("once")
+    let v = open_request_object(r.sign(.ES256, key)?, key, outer([param("client_id", "c1")]), request_policy(), .None)?
+    assert v.jti == .Some("once") && v.expires_at == .Some(NOW + 300) && v.params.get("state") == .Some("s&1")
+}
+
+test "JARM: an error response is readable before it is raised" {
+    let key = ec_key(1)?
+    let params = OAuthError.new(.AccessDenied, "no").to_params(.Some("st"), .None)
+    let token = JarmResponse { issuer: OP, client_id: "c1", params, now_epoch: NOW }.sign(.ES256, key)?
+    let policy = JarmPolicy { issuer: OP, client_id: "c1", allowed_algs: [.ES256], now_epoch: NOW }
+    assert open_jarm(token, key, policy, .None)?.get("state") == .Some("st")
+    assert (try { verify_jarm(token, key, policy, .None)? }) is .Err(.OAuth(_))
+}

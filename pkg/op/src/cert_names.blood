@@ -1,0 +1,124 @@
+/// The names in a client certificate, for `tls_client_auth` (RFC 8705 §2.1). The TLS layer has
+/// already validated the certificate's chain; this only says whose it is.
+namespace serotype.op
+
+/// Whether the certificate carries the one name the client registered. Several registered names, or
+/// none, match nothing: §2.1.2 allows exactly one.
+priv fn has_registered_name(der: [u8], m: serotype.core.ClientMetadata) -> bool {
+    let registered: u64 = 0
+    for name in [m.tls_client_auth_subject_dn.clone(), m.tls_client_auth_san_dns.clone(), m.tls_client_auth_san_uri.clone(), m.tls_client_auth_san_ip.clone(), m.tls_client_auth_san_email.clone()] {
+        if name.is_some() { registered += 1 }
+    }
+    if registered != 1 { return false }
+    let .Ok(cert) = (try { tls.Cert.parse(der)? }) else { return false }
+    if m.tls_client_auth_subject_dn is .Some(wanted) {
+        return (try { subject_dn(cert, der)? }) is .Ok(dn) && !dn.is_empty() && normal_dn(wanted) == normal_dn(dn)
+    }
+    let .Ok(sans) = (try { tls.Cert.sans(cert, der)? }) else { return false }
+    for san in sans {
+        let found = match san {
+            .Dns(name) => m.tls_client_auth_san_dns is .Some(w) && std.text.eq_ignore_ascii_case(w, name)
+            .Uri(uri) => m.tls_client_auth_san_uri is .Some(w) && w == uri
+            .Email(address) => m.tls_client_auth_san_email is .Some(w) && w == address
+            .Ip(ip) => m.tls_client_auth_san_ip is .Some(w) && (try { std.sys.IpAddr.parse(w)? }) is .Ok(known) && known == ip
+        }
+        if found { return true }
+    }
+    false
+}
+
+/// The attribute types with a short name in RFC 4514 §3, and the two others certificates use.
+priv const DN_TYPES: [(str, str); 11] = [
+    ("2.5.4.3", "CN"), ("2.5.4.7", "L"), ("2.5.4.8", "ST"), ("2.5.4.10", "O"), ("2.5.4.11", "OU"), ("2.5.4.6", "C"),
+    ("2.5.4.9", "STREET"), ("0.9.2342.19200300.100.1.25", "DC"), ("0.9.2342.19200300.100.1.1", "UID"),
+    ("1.2.840.113549.1.9.1", "EMAILADDRESS"), ("2.5.4.5", "SERIALNUMBER"),
+]
+
+/// The subject as RFC 4514 writes it: most specific name first.
+priv fn subject_dn(cert: tls.Cert, der: [u8]) -> str fails { tls.BadDer } {
+    let top = tls.DerReader.new(der).over(cert.subject)?
+    let rdns = top.enter(top.expect(der, 0x30)?)?
+    let names: Vec<str> = []
+    while !rdns.done() {
+        let set = rdns.enter(rdns.expect(der, 0x31)?)?
+        let parts: Vec<str> = []
+        while !set.done() {
+            let pair = set.enter(set.expect(der, 0x30)?)?
+            let kind = oid_text(der, tls.der_oid(der, pair.expect(der, 0x06)?)?)
+            let value = pair.next(der)?
+            pair.finish()?
+            for (oid, short) in DN_TYPES {
+                if kind == oid { kind = short.clone() }
+            }
+            parts.push("$kind=${dn_escape(dn_value(der, value)?)}")
+        }
+        names.push(std.text.join(parts, "+"))
+    }
+    names.reverse()
+    std.text.join(names, ",")
+}
+
+/// The dotted form of an object identifier.
+priv fn oid_text(der: [u8], span: std.bytes.Span) -> str {
+    let out = ""
+    let n: u64 = 0
+    for b in span_of(der, span) {
+        n = (n & 0x00ff_ffff_ffff_ffff) * 128 + (b & 0x7f).to_u64()
+        if b & 0x80 != 0 { continue }
+        if out.is_empty() {
+            let first: u64 = if n < 40 { 0 } else if n < 80 { 1 } else { 2 }
+            out.push("$first.${n - first * 40}")
+        } else { out.push(".$n") }
+        n = 0
+    }
+    out
+}
+
+priv fn span_of(der: [u8], span: std.bytes.Span) -> Vec<u8> {
+    let from = span.off.to_u64()
+    std.slice.to_vec(der[from..from + span.len.to_u64()])
+}
+
+/// UTF8String, PrintableString and IA5String are text already. The others are obsolete and refused.
+priv fn dn_value(der: [u8], item: tls.DerItem) -> str fails { tls.BadDer } {
+    if item.tag != 0x0c && item.tag != 0x13 && item.tag != 0x16 { fail tls.BadDer { at: item.whole.off.to_u64() } }
+    std.text.from_utf8(span_of(der, item.body)) catch { _ => fail tls.BadDer { at: item.whole.off.to_u64() } }
+}
+
+/// RFC 4514 §2.4.
+priv fn dn_escape(value: str) -> str {
+    let out = value.replace("\\", "\\\\")
+    for c in [",", "+", "\"", "<", ">", ";"] { out = out.replace(c, "\\$c") }
+    if out.starts_with(" ") || out.starts_with("#") { out = "\\$out" }
+    if out.len() > 1 && out.ends_with(" ") && !out.ends_with("\\ ") { out = "${out[..out.len() - 1]}\\ " }
+    out
+}
+
+/// A distinguished name for comparison: no optional spaces, attribute types in capitals. Values
+/// keep their case.
+priv fn normal_dn(text: str) -> str {
+    let parts: Vec<str> = []
+    let from: u64 = 0
+    let escaped = false
+    let bytes = std.bytes.of_str(text)
+    for i in 0..bytes.len() {
+        if escaped {
+            escaped = false
+            continue
+        }
+        if bytes[i] == '\\' { escaped = true }
+        if bytes[i] == ',' {
+            parts.push(normal_rdn(text[from..i]))
+            from = i + 1
+        }
+    }
+    parts.push(normal_rdn(text[from..]))
+    std.text.join(parts, ",")
+}
+
+priv fn normal_rdn(text: str) -> str {
+    let part = text.trim().clone()
+    let at = part.find("=") ?? part.len()
+    if at == part.len() { return part }
+    "${std.text.ascii_upper_str(part[..at].trim())}=${part[at + 1..].trim()}"
+}

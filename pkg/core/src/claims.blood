@@ -1,0 +1,338 @@
+/// Claims about the end user (OpenID Connect Core §5): the standard set, the `claims` request
+/// parameter, what each scope asks for, and claims held by other providers.
+namespace serotype.core
+
+/// OpenID Connect Core §5.1.1.
+@derive(Eq)
+pub struct AddressClaim {
+    pub formatted: Option<str> = .None
+    pub street_address: Option<str> = .None
+    pub locality: Option<str> = .None
+    /// The state, province or prefecture; spelled `region` in JSON.
+    pub r#region: Option<str> = .None
+    pub postal_code: Option<str> = .None
+    pub country: Option<str> = .None
+}
+
+pub fn AddressClaim.to_json(a: AddressClaim) -> str {
+    let w = serotype.jose.JsonWriter.new()
+    w.opt_str("formatted", a.formatted)
+    w.opt_str("street_address", a.street_address)
+    w.opt_str("locality", a.locality)
+    w.opt_str("region", a.r#region)
+    w.opt_str("postal_code", a.postal_code)
+    w.opt_str("country", a.country)
+    w.finish()
+}
+
+priv fn address_field(v: std.json.Value) -> Option<AddressClaim> fails { OidcError } {
+    let .Some(m) = v.get_view("address") else { return .None }
+    if !m.is_object() { fail .Invalid("address") }
+    .Some(AddressClaim {
+        formatted: str_field(m, "formatted")?, street_address: str_field(m, "street_address")?, locality: str_field(m, "locality")?,
+        r#region: str_field(m, "region")?, postal_code: str_field(m, "postal_code")?, country: str_field(m, "country")?,
+    })
+}
+
+/// The standard claims of OpenID Connect Core §5.1, with every other claim in `extra`.
+pub struct StandardClaims {
+    pub sub: str
+    pub name: Option<str> = .None
+    pub given_name: Option<str> = .None
+    pub family_name: Option<str> = .None
+    pub middle_name: Option<str> = .None
+    pub nickname: Option<str> = .None
+    pub preferred_username: Option<str> = .None
+    pub profile: Option<str> = .None
+    pub picture: Option<str> = .None
+    pub website: Option<str> = .None
+    pub email: Option<str> = .None
+    pub email_verified: Option<bool> = .None
+    pub gender: Option<str> = .None
+    pub birthdate: Option<str> = .None
+    pub zoneinfo: Option<str> = .None
+    pub locale: Option<str> = .None
+    pub phone_number: Option<str> = .None
+    pub phone_number_verified: Option<bool> = .None
+    pub address: Option<AddressClaim> = .None
+    pub updated_at: Option<i64> = .None
+    pub extra: std.SecureMap<str, std.json.Value>
+}
+
+priv const STANDARD_CLAIMS: [str; 20] = [
+    "sub", "name", "given_name", "family_name", "middle_name", "nickname",
+    "preferred_username", "profile", "picture", "website", "email", "email_verified",
+    "gender", "birthdate", "zoneinfo", "locale", "phone_number", "phone_number_verified",
+    "address", "updated_at",
+]
+
+/// Claims holding only a subject. `key` keys the hash table of `extra`, whose names the other party
+/// chooses; draw it once per process with `std.crypto.SipKey.random()`.
+pub fn StandardClaims.new(sub: str, key: std.crypto.SipKey) -> StandardClaims {
+    StandardClaims { sub: sub.clone(), extra: std.SecureMap.with_key<str, std.json.Value>(key) }
+}
+
+/// Reads a UserInfo response or the user's part of an ID Token. `sub` is required, a member of the
+/// wrong type is an error, and a JSON `null` is treated as an error too: §5.3.2 says to omit it.
+pub fn StandardClaims.from_value(v: std.json.Value, key: std.crypto.SipKey) -> StandardClaims fails { OidcError } {
+    let .Some(sub) = str_field(v, "sub")? else { fail .Missing("sub") }
+    if sub.is_empty() || sub.len() > 255 { fail .Invalid("sub") }
+    let c = StandardClaims.new(sub, key)
+    c.name = str_field(v, "name")?
+    c.given_name = str_field(v, "given_name")?
+    c.family_name = str_field(v, "family_name")?
+    c.middle_name = str_field(v, "middle_name")?
+    c.nickname = str_field(v, "nickname")?
+    c.preferred_username = str_field(v, "preferred_username")?
+    c.profile = str_field(v, "profile")?
+    c.picture = str_field(v, "picture")?
+    c.website = str_field(v, "website")?
+    c.email = str_field(v, "email")?
+    c.email_verified = bool_field(v, "email_verified")?
+    c.gender = str_field(v, "gender")?
+    c.birthdate = str_field(v, "birthdate")?
+    c.zoneinfo = str_field(v, "zoneinfo")?
+    c.locale = str_field(v, "locale")?
+    c.phone_number = str_field(v, "phone_number")?
+    c.phone_number_verified = bool_field(v, "phone_number_verified")?
+    c.address = address_field(v)?
+    c.updated_at = date_field(v, "updated_at")?
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !is_standard_claim(keys[i]) { c.extra.insert(keys[i].clone(), values[i].clone()) }
+        }
+    }
+    c
+}
+
+pub fn StandardClaims.parse(json: [u8], key: std.crypto.SipKey) -> StandardClaims fails { OidcError } {
+    StandardClaims.from_value(json_doc(json)?, key)?
+}
+
+/// The claims as one JSON object; `extra` follows in insertion order and cannot replace a standard
+/// claim.
+pub fn StandardClaims.to_json(c: StandardClaims) -> str {
+    let w = serotype.jose.JsonWriter.new()
+    w.str("sub", c.sub)
+    w.opt_str("name", c.name)
+    w.opt_str("given_name", c.given_name)
+    w.opt_str("family_name", c.family_name)
+    w.opt_str("middle_name", c.middle_name)
+    w.opt_str("nickname", c.nickname)
+    w.opt_str("preferred_username", c.preferred_username)
+    w.opt_str("profile", c.profile)
+    w.opt_str("picture", c.picture)
+    w.opt_str("website", c.website)
+    w.opt_str("email", c.email)
+    w.opt_bool("email_verified", c.email_verified)
+    w.opt_str("gender", c.gender)
+    w.opt_str("birthdate", c.birthdate)
+    w.opt_str("zoneinfo", c.zoneinfo)
+    w.opt_str("locale", c.locale)
+    w.opt_str("phone_number", c.phone_number)
+    w.opt_bool("phone_number_verified", c.phone_number_verified)
+    if c.address is .Some(a) { w.raw("address", a.to_json()) }
+    w.opt_int("updated_at", c.updated_at)
+    let keys = c.extra.keys()
+    let values = c.extra.values()
+    for i in 0..keys.len() {
+        if !is_standard_claim(keys[i]) { w.value(keys[i], values[i]) }
+    }
+    w.finish()
+}
+
+priv fn is_standard_claim(name: str) -> bool {
+    for s in STANDARD_CLAIMS {
+        if s == name { return true }
+    }
+    false
+}
+
+/// The claims a scope value asks for (OpenID Connect Core §5.4). Unknown scopes ask for none.
+pub fn claims_for_scope(scope: str) -> Vec<str> {
+    match scope {
+        "openid" => ["sub"]
+        "profile" => ["name", "family_name", "given_name", "middle_name", "nickname", "preferred_username", "profile", "picture", "website", "gender", "birthdate", "zoneinfo", "locale", "updated_at"]
+        "email" => ["email", "email_verified"]
+        "address" => ["address"]
+        "phone" => ["phone_number", "phone_number_verified"]
+        _ => []
+    }
+}
+
+/// The claims as JSON, limited to what `scopes` and the named `requested` claims release. `sub` is
+/// always present.
+pub fn StandardClaims.release(c: StandardClaims, scopes: Vec<str>, requested: Vec<str>) -> str fails { OidcError } {
+    let allowed: Vec<str> = ["sub"]
+    for s in scopes {
+        for name in claims_for_scope(s) { allowed.push(name.clone()) }
+    }
+    for name in requested { allowed.push(name.clone()) }
+    let w = serotype.jose.JsonWriter.new()
+    if json_doc(std.bytes.of_str(c.to_json()))? is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if allowed.contains(keys[i]) { w.value(keys[i], values[i]) }
+        }
+    }
+    w.finish()
+}
+
+// The `claims` request parameter (OpenID Connect Core §5.5).
+
+/// How one claim is asked for. All defaults is the JSON `null` form: a voluntary claim.
+pub struct ClaimSpec {
+    pub essential: bool = false
+    pub value: Option<str> = .None
+    pub values: Vec<str> = []
+    /// The request as received, kept when it holds something the fields above cannot: a value that is
+    /// not a string, or a member this package does not know.
+    pub raw: Option<std.json.Value> = .None
+}
+
+pub struct ClaimEntry { pub name: str, pub spec: ClaimSpec }
+
+pub struct ClaimsRequest { pub userinfo: Vec<ClaimEntry> = [], pub id_token: Vec<ClaimEntry> = [] }
+
+pub fn ClaimsRequest.parse(json: str) -> ClaimsRequest fails { OAuthError } {
+    try {
+        let v = json_doc(std.bytes.of_str(json))?
+        ClaimsRequest { userinfo: claim_entries(v, "userinfo")?, id_token: claim_entries(v, "id_token")? }
+    } catch {
+        e => fail OAuthError.new(.InvalidRequest, "claims parameter: ${e.message()}")
+    }
+}
+
+priv fn claim_entries(v: std.json.Value, name: str) -> Vec<ClaimEntry> fails { OidcError } {
+    let out: Vec<ClaimEntry> = []
+    let .Some(m) = v.get_view(name) else { return out }
+    if !m.is_object() { fail .Invalid(name.clone()) }
+    if m is .Object { keys, values } {
+        for i in 0..keys.len() { out.push(ClaimEntry { name: keys[i].clone(), spec: claim_spec(values[i], keys[i])? }) }
+    }
+    out
+}
+
+priv fn claim_spec(v: std.json.Value, name: str) -> ClaimSpec fails { OidcError } {
+    if v.is_null() { return ClaimSpec {} }
+    if !v.is_object() { fail .Invalid(name.clone()) }
+    let spec = ClaimSpec { essential: bool_field(v, "essential")? ?? false }
+    let exact = true
+    if v.get_view("value") is .Some(one) {
+        spec.value = one.as_str()
+        if spec.value.is_none() { exact = false }
+    }
+    if v.get_view("values") is .Some(many) {
+        if !many.is_array() { fail .Invalid(name.clone()) }
+        for i in 0..many.len() {
+            if many.at_view(i) is .Some(item) && item.as_str() is .Some(s) { spec.values.push(s) } else { exact = false }
+        }
+    }
+    if v is .Object { keys, .. } {
+        for k in keys.view_of() {
+            if k != "essential" && k != "value" && k != "values" { exact = false }
+        }
+    }
+    if !exact { spec.raw = .Some(v.clone()) }
+    spec
+}
+
+pub fn ClaimsRequest.to_json(r: ClaimsRequest) -> str {
+    let w = serotype.jose.JsonWriter.new()
+    if !r.userinfo.is_empty() { w.raw("userinfo", entries_json(r.userinfo)) }
+    if !r.id_token.is_empty() { w.raw("id_token", entries_json(r.id_token)) }
+    w.finish()
+}
+
+priv fn entries_json(entries: Vec<ClaimEntry>) -> str {
+    let w = serotype.jose.JsonWriter.new()
+    for e in entries { w.raw(e.name, e.spec.to_json()) }
+    w.finish()
+}
+
+pub fn ClaimSpec.to_json(s: ClaimSpec) -> str {
+    if s.raw is .Some(v) { return v.encode() }
+    if !s.essential && s.value.is_none() && s.values.is_empty() { return "null" }
+    let w = serotype.jose.JsonWriter.new()
+    if s.essential { w.bool("essential", true) }
+    w.opt_str("value", s.value)
+    w.some_strs("values", s.values)
+    w.finish()
+}
+
+/// Whether a claim value satisfies `value` and `values` (OpenID Connect Core §5.5.1).
+pub fn ClaimSpec.accepts(s: ClaimSpec, value: str) -> bool {
+    if s.value is .Some(want) && want != value { return false }
+    s.values.is_empty() || s.values.contains(value)
+}
+
+// Aggregated and distributed claims (OpenID Connect Core §5.6.2).
+
+pub enum ClaimSource {
+    /// A JWT holding the claims, signed by whoever issued them. Verify it before use.
+    Aggregated { jwt: str }
+    /// Where to fetch such a JWT.
+    Distributed { endpoint: str, access_token: Option<std.Redacted<str>> }
+}
+
+pub struct NamedSource { pub name: str, pub source: ClaimSource }
+
+/// A claim and the source that has it.
+pub struct ClaimPointer { pub claim: str, pub source: str }
+
+pub struct ExternalClaims { pub names: Vec<ClaimPointer> = [], pub sources: Vec<NamedSource> = [] }
+
+/// Reads `_claim_names` and `_claim_sources`. Every name must point at a source that is present, and
+/// a claim that also appears directly in the same object is refused as ambiguous.
+pub fn ExternalClaims.from_value(v: std.json.Value) -> ExternalClaims fails { OidcError } {
+    let out = ExternalClaims {}
+    let .Some(names) = v.get_view("_claim_names") else { return out }
+    let .Some(sources) = v.get_view("_claim_sources") else { fail .Missing("_claim_sources") }
+    if sources is .Object { keys, values } {
+        for i in 0..keys.len() { out.sources.push(NamedSource { name: keys[i].clone(), source: claim_source(values[i])? }) }
+    } else { fail .Invalid("_claim_sources") }
+    if names is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let .Some(source) = values[i].as_str() else { fail .Invalid("_claim_names") }
+            if sources.get_view(source) is .None || v.get_view(keys[i]) is .Some(_) { fail .Invalid("_claim_names") }
+            out.names.push(ClaimPointer { claim: keys[i].clone(), source })
+        }
+    } else { fail .Invalid("_claim_names") }
+    out
+}
+
+priv fn claim_source(v: std.json.Value) -> ClaimSource fails { OidcError } {
+    let jwt = str_field(v, "JWT")?
+    let endpoint = str_field(v, "endpoint")?
+    if jwt is .Some(j) && endpoint.is_none() { return .Aggregated(j.clone()) }
+    if endpoint is .Some(url) && jwt.is_none() {
+        let _ = secure_url(url, "claims endpoint", false)?
+        let token: Option<std.Redacted<str>> = match str_field(v, "access_token")? {
+            .None => .None
+            .Some(t) => .Some(std.Redacted.new(t))
+        }
+        return .Distributed { endpoint: url.clone(), access_token: token }
+    }
+    fail .Invalid("_claim_sources")
+}
+
+/// Appends both members to an object being written, access tokens included. Nothing is written when
+/// there are no external claims.
+pub fn ExternalClaims.write(e: ExternalClaims, mut w: serotype.jose.JsonWriter) {
+    if e.names.is_empty() { return }
+    let names = serotype.jose.JsonWriter.new()
+    for p in e.names { names.str(p.claim, p.source) }
+    let sources = serotype.jose.JsonWriter.new()
+    for s in e.sources {
+        let one = serotype.jose.JsonWriter.new()
+        match s.source {
+            .Aggregated(jwt) => one.str("JWT", jwt)
+            .Distributed { endpoint, access_token } => {
+                one.str("endpoint", endpoint)
+                if access_token is .Some(t) { one.str("access_token", t.expose()) }
+            }
+        }
+        sources.raw(s.name, one.finish())
+    }
+    w.raw("_claim_names", names.finish())
+    w.raw("_claim_sources", sources.finish())
+}

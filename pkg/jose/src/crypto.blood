@@ -1,0 +1,363 @@
+/// The primitives behind the JWS and JWE algorithms (RFC 7518, RFC 8037), except RSA (rsa.blood) and
+/// the AES block (aes.blood). Hashes, HMAC, Ed25519, X25519 and AES-GCM are `std.crypto`; the NIST
+/// curves are `tls`.
+namespace serotype.jose
+
+priv fn array48(src: [u8]) -> [u8; 48] requires src.len == 48 {
+    let out: [u8; 48] = [0; 48]
+    let _ = std.slice.copy_bytes(mut out, src)
+    out
+}
+
+// HMAC (RFC 7518 §3.2).
+
+/// HMAC with the key-size floor of RFC 7518 §3.2: a key at least as long as the hash output.
+pub fn hmac_sign(hash: tls.HashAlg, key: [u8], msg: [u8]) -> Vec<u8> fails { JoseError } {
+    if key.len() < hash.len() { fail .WeakKey("HMAC key is shorter than its hash") }
+    let out = Vec.filled<u8>(hash.len(), 0)
+    tls.hmac_into(hash, key, msg, mut out)
+    out
+}
+
+/// Compares in constant time. The key-size floor applies here too.
+pub fn hmac_verify(hash: tls.HashAlg, key: [u8], msg: [u8], tag: [u8]) fails { JoseError } {
+    let want = hmac_sign(hash, key, msg)?
+    if !std.crypto.ct_eq(want, tag) { fail .BadSignature }
+}
+
+// Ed25519 (RFC 8037 §3.1).
+
+pub fn ed25519_sign(seed: [u8], msg: [u8]) -> Vec<u8> fails { JoseError } {
+    if seed.len() != 32 { fail .InvalidKey("Ed25519 seeds are 32 bytes") }
+    std.slice.to_vec(std.crypto.ed25519_sign_slice(seed, msg))
+}
+
+pub fn ed25519_verify(public: [u8], msg: [u8], sig: [u8]) fails { JoseError } {
+    if public.len() != 32 || sig.len() != 64 { fail .BadSignature }
+    if !(std.crypto.ed25519_verify_bytes(tls.array32(public), msg, sig) is .Valid) { fail .BadSignature }
+}
+
+// ECDSA (RFC 7518 §3.4). JOSE signatures are R || S, each as wide as the curve order; `tls` speaks DER.
+
+priv fn curve_hash(curve: tls.Curve) -> tls.HashAlg {
+    match curve {
+        .P256 => .Sha256
+        .P384 => .Sha384
+    }
+}
+
+/// Converts a DER `SEQUENCE { INTEGER r, INTEGER s }` to fixed-width `R || S`.
+pub fn ecdsa_raw_from_der(der: [u8], width: u64) -> Vec<u8> fails { JoseError } {
+    try {
+        let top = tls.DerReader.new(der)
+        let fields = top.enter(top.expect(der, 0x30)?)?
+        let r = tls.der_uint(der, fields.expect(der, 0x02)?)?
+        let s = tls.der_uint(der, fields.expect(der, 0x02)?)?
+        fields.finish()?
+        top.finish()?
+        let out: Vec<u8> = Vec.with_capacity(2 * width)
+        for part in [r, s] {
+            if part.len > width { fail JoseError.BadSignature }
+            for _ in part.len.to_u64()..width { out.push(0) }
+            let from = part.off.to_u64()
+            out.push_bytes(der[from..from + part.len.to_u64()])
+        }
+        out
+    } catch {
+        tls.BadDer { .. } => fail .BadSignature
+        e => fail e
+    }
+}
+
+priv fn push_der_integer(mut out: Vec<u8>, magnitude: [u8]) {
+    let at: u64 = 0
+    while at + 1 < magnitude.len() && magnitude[at] == 0 { at += 1 }
+    let pad = magnitude[at] >= 0x80
+    out.push(0x02)
+    out.push((magnitude.len() - at + if pad { 1 } else { 0 }).to_u8())
+    if pad { out.push(0) }
+    out.push_bytes(magnitude[at..])
+}
+
+/// Converts `R || S` of exactly `2 * width` bytes to minimal DER. Refuses `r == 0` and `s == 0`
+/// (the "psychic signature" of CVE-2022-21449).
+pub fn ecdsa_der_from_raw(sig: [u8], width: u64) -> Vec<u8> fails { JoseError } {
+    if sig.len() != 2 * width || width == 0 || width > 48 { fail .BadSignature }
+    let zero = Vec.filled<u8>(width, 0)
+    if sig[..width].eq(zero) || sig[width..].eq(zero) { fail .BadSignature }
+    let body: Vec<u8> = []
+    push_der_integer(mut body, sig[..width])
+    push_der_integer(mut body, sig[width..])
+    let out: Vec<u8> = [0x30, body.len().to_u8()]
+    out.push_bytes(body)
+    out
+}
+
+/// Deterministic ECDSA (RFC 6979) with the curve's hash, as `R || S`.
+pub fn ecdsa_sign(curve: tls.Curve, d: [u8], msg: [u8]) -> Vec<u8> fails { JoseError } {
+    if !ec_scalar_valid(curve, d) { fail .InvalidKey("EC private scalar out of range") }
+    let digest = hash_vec(curve_hash(curve), msg)
+    let der = match curve {
+        .P256 => tls.ecdsa_p256_sign(tls.array32(d), digest)
+        .P384 => tls.ecdsa_p384_sign(array48(d), digest)
+    }
+    ecdsa_raw_from_der(der, curve.len())?
+}
+
+/// Verifies `R || S` under the uncompressed point `point`.
+pub fn ecdsa_verify(curve: tls.Curve, point: [u8], msg: [u8], sig: [u8]) fails { JoseError } {
+    let der = ecdsa_der_from_raw(sig, curve.len())?
+    try { tls.ecdsa_verify(curve, point, hash_vec(curve_hash(curve), msg), der)? } catch { tls.BadSignature {} => fail .BadSignature }
+}
+
+priv fn ec_scalar_valid(curve: tls.Curve, d: [u8]) -> bool {
+    d.len() == curve.len() && match curve {
+        .P256 => tls.p256_scalar_valid(tls.array32(d))
+        .P384 => tls.p384_scalar_valid(array48(d))
+    }
+}
+
+/// The uncompressed public point of a scalar `ec_scalar_valid` accepts.
+priv fn ec_public_point(curve: tls.Curve, d: [u8]) -> Vec<u8> {
+    let out = Vec.filled<u8>(1 + 2 * curve.len(), 0)
+    match curve {
+        .P256 => tls.p256_public_into(tls.array32(d), mut out)
+        .P384 => tls.p384_public_into(array48(d), mut out)
+    }
+    out
+}
+
+// Key agreement (RFC 7518 §4.6).
+
+@derive(Copy, Eq)
+pub enum EcdhCurve { P256, P384, X25519 }
+
+/// The raw shared secret Z. `peer` is an uncompressed point, or 32 bytes for X25519. Points off the
+/// curve and X25519 points of low order are refused.
+pub fn ecdh_shared(curve: EcdhCurve, d: [u8], peer: [u8]) -> Vec<u8> fails { JoseError } {
+    try {
+        match curve {
+            .P256 => {
+                if !ec_scalar_valid(.P256, d) { fail JoseError.InvalidKey("EC private scalar out of range") }
+                let z = tls.p256_shared(tls.array32(d), peer)?
+                let out = std.slice.to_vec(z.expose())
+                z.wipe()
+                out
+            }
+            .P384 => {
+                if !ec_scalar_valid(.P384, d) { fail JoseError.InvalidKey("EC private scalar out of range") }
+                let z = tls.p384_shared(array48(d), peer)?
+                let out = std.slice.to_vec(z.expose())
+                z.wipe()
+                out
+            }
+            .X25519 => {
+                if d.len() != 32 || peer.len() != 32 { fail JoseError.InvalidKey("X25519 keys are 32 bytes") }
+                std.slice.to_vec(std.crypto.x25519_shared(tls.array32(d), tls.array32(peer))?)
+            }
+        }
+    } catch {
+        tls.BadKeyShare { .. } => fail .InvalidKey("peer point is not on the curve")
+        std.crypto.X25519Error.LowOrderPoint => fail .InvalidKey("peer point has low order")
+        e => fail e
+    }
+}
+
+/// Concat KDF with SHA-256 (RFC 7518 §4.6.2, NIST SP 800-56A §5.8.1), `len` bytes of output.
+/// `alg_id` is the `enc` name for ECDH-ES and the `alg` name for the key-wrapping modes.
+pub fn concat_kdf(z: [u8], len: u64, alg_id: str, apu: [u8], apv: [u8]) -> Vec<u8> {
+    let info = std.bytes.Bytes.new()
+    for part in [std.bytes.of_str(alg_id), apu.to_vec(), apv.to_vec()] {
+        info.push_u32_be(part.len().to_u32())
+        info.push_bytes(part)
+    }
+    info.push_u32_be((8 * len).to_u32())
+    let out: Vec<u8> = Vec.with_capacity(len + 32)
+    let counter: u32 = 1
+    while out.len() < len {
+        let h = std.crypto.Sha256.new()
+        let head: Vec<u8> = []
+        head.push_u32_be(counter)
+        h.update(head)
+        h.update(z)
+        h.update(info)
+        out.push_bytes(h.finish())
+        counter += 1
+    }
+    out.truncate(len)
+    out
+}
+
+// AES Key Wrap (RFC 3394).
+
+/// Wraps `key` (a multiple of 8 bytes, at least 16) under a 16- or 32-byte `kek`.
+pub fn aes_kw_wrap(kek: [u8], key: [u8]) -> Vec<u8> fails { JoseError } {
+    if key.len() < 16 || key.len() % 8 != 0 { fail .InvalidKey("wrapped keys are a multiple of 8 bytes, at least 16") }
+    let aes = AesKey.new(kek)?
+    let n = key.len() / 8
+    let out = Vec.filled<u8>(8, 0xa6)
+    out.push_bytes(key)
+    let block: [u8; 16] = [0; 16]
+    for j in 0u64..6 {
+        for i in 1..n + 1 {
+            let _ = std.slice.copy_bytes(mut block[0..8], out.view_of()[0..8])
+            let _ = std.slice.copy_bytes(mut block[8..16], out.view_of()[8 * i..8 * i + 8])
+            aes.encrypt_block(mut block)
+            let a = std.bytes.load_u64_be(block, 0) ^ (n * j + i)
+            std.bytes.store_u64_be_slice(mut out, 0, a)
+            for b in 0u64..8 { out[8 * i + b] = block[8 + b] }
+        }
+    }
+    std.mem.volatile_zero(mut block)
+    aes.wipe()
+    out
+}
+
+/// Unwraps and checks the RFC 3394 §2.2.3.1 initial value in constant time.
+pub fn aes_kw_unwrap(kek: [u8], wrapped: [u8]) -> Vec<u8> fails { JoseError } {
+    if wrapped.len() < 24 || wrapped.len() % 8 != 0 { fail .DecryptionFailed }
+    let aes = AesKey.new(kek)?
+    let n = wrapped.len() / 8 - 1
+    let r = wrapped.to_vec()
+    let block: [u8; 16] = [0; 16]
+    for jj in 0u64..6 {
+        let j = 5 - jj
+        for ii in 0..n {
+            let i = n - ii
+            std.bytes.store_u64_be_slice(mut block, 0, std.bytes.load_u64_be(r, 0) ^ (n * j + i))
+            let _ = std.slice.copy_bytes(mut block[8..16], r.view_of()[8 * i..8 * i + 8])
+            aes.decrypt_block(mut block)
+            for b in 0u64..8 {
+                r[b] = block[b]
+                r[8 * i + b] = block[8 + b]
+            }
+        }
+    }
+    std.mem.volatile_zero(mut block)
+    aes.wipe()
+    let ok = std.crypto.ct_eq(r.view_of()[..8], Vec.filled<u8>(8, 0xa6))
+    let out = r.slice(8, r.len())
+    std.mem.volatile_zero(mut r)
+    if !ok {
+        std.mem.volatile_zero(mut out)
+        fail .DecryptionFailed
+    }
+    out
+}
+
+// Content encryption (RFC 7518 §5).
+
+pub struct Sealed { pub ciphertext: Vec<u8>, pub tag: Vec<u8> }
+
+/// The authentication tag of AES-CBC-HMAC-SHA2 (RFC 7518 §5.2.2.1): HMAC over
+/// AAD || IV || ciphertext || AL, where AL is the AAD's length in bits as a big-endian u64.
+priv fn cbc_hmac_tag(enc: JweEnc, mac_key: [u8], iv: [u8], aad: [u8], ciphertext: [u8]) -> Vec<u8> {
+    let input = std.bytes.Bytes.with_capacity(aad.len() + ciphertext.len() + 24)
+    input.push_bytes(aad)
+    input.push_bytes(iv)
+    input.push_bytes(ciphertext)
+    input.push_u64_be(8 * aad.len())
+    let hash: tls.HashAlg = if enc is .A256CBC_HS512 { .Sha512 } else { .Sha256 }
+    let out = Vec.filled<u8>(hash.len(), 0)
+    tls.hmac_into(hash, mac_key, input, mut out)
+    out.truncate(enc.tag_len())
+    out
+}
+
+/// Encrypts and authenticates. The (key, IV) pair must never repeat.
+pub fn content_encrypt(enc: JweEnc, cek: [u8], iv: [u8], aad: [u8], plain: [u8]) -> Sealed fails { JoseError } {
+    if cek.len() != enc.key_len() { fail .InvalidKey("content encryption key has the wrong length") }
+    if iv.len() != enc.iv_len() { fail .InvalidKey("initialization vector has the wrong length") }
+    if enc is .A128GCM | .A256GCM {
+        let out = std.bytes.Bytes.new()
+        try { std.crypto.aes_gcm_seal(cek, iv, aad, plain, mut out)? } catch { _ => fail .TokenTooLarge }
+        let at = out.len() - 16
+        return Sealed { ciphertext: out.view_range(0, at).to_vec(), tag: out.view_range(at, at + 16).to_vec() }
+    }
+    let half = cek.len() / 2
+    let aes = AesKey.new(cek[half..])?
+    let pad = 16 - plain.len() % 16
+    let ct = plain.to_vec()
+    for _ in 0..pad { ct.push(pad.to_u8()) }
+    let prev: [u8; 16] = [0; 16]
+    let _ = std.slice.copy_bytes(mut prev, iv)
+    for b in 0..ct.len() / 16 {
+        for i in 0u64..16 { prev[i] = prev[i] ^ ct[16 * b + i] }
+        aes.encrypt_block(mut prev)
+        for i in 0u64..16 { ct[16 * b + i] = prev[i] }
+    }
+    aes.wipe()
+    let tag = cbc_hmac_tag(enc, cek[..half], iv, aad, ct)
+    Sealed { ciphertext: ct, tag }
+}
+
+/// Authenticates, then decrypts. Every failure is `DecryptionFailed`, and the CBC tag is checked
+/// before any block is decrypted, so there is no padding oracle.
+pub fn content_decrypt(enc: JweEnc, cek: [u8], iv: [u8], aad: [u8], ciphertext: [u8], tag: [u8]) -> Vec<u8> fails { JoseError } {
+    if cek.len() != enc.key_len() || iv.len() != enc.iv_len() || tag.len() != enc.tag_len() { fail .DecryptionFailed }
+    if enc is .A128GCM | .A256GCM {
+        let sealed = ciphertext.to_vec()
+        sealed.push_bytes(tag)
+        let out = std.bytes.Bytes.new()
+        try { std.crypto.aes_gcm_open(cek, iv, aad, sealed, mut out)? } catch { _ => fail .DecryptionFailed }
+        return out.into_vec()
+    }
+    let half = cek.len() / 2
+    let want = cbc_hmac_tag(enc, cek[..half], iv, aad, ciphertext)
+    if !std.crypto.ct_eq(want, tag) { fail .DecryptionFailed }
+    if ciphertext.len() == 0 || ciphertext.len() % 16 != 0 { fail .DecryptionFailed }
+    let aes = AesKey.new(cek[half..])?
+    let out = ciphertext.to_vec()
+    let block: [u8; 16] = [0; 16]
+    for b in 0..out.len() / 16 {
+        let at = 16 * b
+        let _ = std.slice.copy_bytes(mut block, ciphertext[at..at + 16])
+        aes.decrypt_block(mut block)
+        for i in 0u64..16 {
+            let before = if b == 0 { iv[i] } else { ciphertext[at - 16 + i] }
+            out[at + i] = block[i] ^ before
+        }
+    }
+    aes.wipe()
+    std.mem.volatile_zero(mut block)
+    let .Some(len) = pkcs7_unpadded_len(out) else {
+        std.mem.volatile_zero(mut out)
+        fail .DecryptionFailed
+    }
+    out.truncate(len)
+    out
+}
+
+/// The length without PKCS#7 padding, examining all 16 trailing bytes whatever the padding says.
+@overflow(wrap)
+priv fn pkcs7_unpadded_len(data: [u8]) -> Option<u64> requires data.len >= 16 {
+    let n = data.len()
+    let pad = data[n - 1].to_u64()
+    let bad: u64 = std.crypto.ct_is_zero_u64(pad) | ((16 - pad) >> 63)
+    for i in 0u64..16 {
+        // All ones when byte `i` from the end belongs to the padding.
+        let inside = std.crypto.ct_mask_u64((i - pad) >> 63)
+        bad = bad | ((data[n - 1 - i].to_u64() ^ pad) & inside)
+    }
+    if bad == 0 { .Some(n - pad) } else { .None }
+}
+
+// Entropy.
+
+/// The least entropy any randomized operation in this package accepts.
+pub const MIN_ENTROPY: u64 = 32
+
+/// Draws 32 bytes from the host. Pass them to `jwe_encrypt_compact` or `Jwk.generate`.
+pub fn random_entropy() -> Vec<u8> needs { std.sys.Random } fails { std.os.Errno } {
+    std.sys.Random.bytes(MIN_ENTROPY)?
+}
+
+/// Expands caller entropy into `len` independent bytes for one named purpose (HKDF-SHA-512), so a
+/// single 32-byte seed safely supplies a content key, an IV and an ephemeral key.
+priv fn derive_bytes(entropy: [u8], purpose: str, len: u64) -> Vec<u8> fails { JoseError } {
+    if entropy.len() < MIN_ENTROPY { fail .WeakEntropy }
+    let prk = std.crypto.hkdf_sha512_extract("serotype.jose", entropy)
+    let out = try { std.crypto.hkdf_sha512_expand(prk, purpose, len)? } catch { _ => fail .WeakEntropy }
+    std.mem.volatile_zero(mut prk)
+    out
+}

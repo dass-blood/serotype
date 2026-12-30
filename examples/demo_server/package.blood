@@ -1,0 +1,17 @@
+// The provider and a client of it in one program: `blood run serotype.demo.main`. `.Fs` is for
+// `--port-file`, `.Env` and `.Stdio` for the command line and the banner.
+Package {
+    name: "serotype.demo"
+    version: "0.1.0"
+    entry: "serotype.demo.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "serotype.jose", caps: [.Fs, .Random] }
+        Dep { name: "serotype.core", caps: [.Fs, .Random] }
+        Dep { name: "serotype.rp", caps: [.Fs, .Random] }
+        Dep { name: "serotype.op", caps: [.Fs, .Random] }
+        Dep { name: "serotype.web", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "web", source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "84b98590412bd3a321cf437b4eb7f6838eec04ff", path: "pkg/web" } }
+    ]
+}

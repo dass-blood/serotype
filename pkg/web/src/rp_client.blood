@@ -1,0 +1,187 @@
+/// `serotype.rp` over a real network: each function sends what the package builds and checks what comes
+/// back with it. Provide `http.Client` with a layer that refuses private addresses and plain `http`, as
+/// `http.Client.Host` does; only a client with `allow_insecure_loopback` needs anything looser.
+///
+/// `now` is the time in seconds and `entropy` at least 32 fresh random bytes, used for one call only.
+/// Neither redirects nor retries happen, with two exceptions that the protocol asks for: a request is
+/// repeated once with the DPoP nonce the server demands, and the provider's keys are fetched once more
+/// when a token names one that is not in the cache.
+namespace serotype.web
+
+priv fn core_failure(e: serotype.core.OidcError) -> serotype.rp.RpError { .Core(e.clone()) }
+
+/// Sends one request. A client that has to show a certificate is refused: `http.Client` cannot, and the
+/// provider would see an unauthenticated one.
+priv fn send(config: serotype.rp.Config, req: serotype.core.HttpRequest) -> serotype.core.HttpResponse needs { http.Client } fails { serotype.rp.RpError, http.ClientError } {
+    if config.uses_mtls() { fail .NotAllowed("this HTTP client cannot present a client certificate") }
+    exchange(req)?
+}
+
+priv fn exchange(req: serotype.core.HttpRequest) -> serotype.core.HttpResponse needs { http.Client } fails { serotype.rp.RpError, http.ClientError } {
+    let out = client_request(req) catch { e => fail core_failure(e) }
+    let resp = http.Client.execute(out)?
+    core_response(resp) catch { e => fail core_failure(e) }
+}
+
+/// Independent entropy for a first and a second attempt: a proof or assertion must not repeat its `jti`.
+priv fn two_seeds(entropy: [u8]) -> (Vec<u8>, Vec<u8>) fails { serotype.rp.RpError } {
+    let rng = serotype.core.Entropy.new(entropy) catch { e => fail core_failure(e) }
+    let first = rng.bytes();
+    (first, rng.bytes())
+}
+
+/// Sends `first` and checks the answer. When the server wants a DPoP nonce, sends what `again` builds
+/// with it, once. When the keys are to blame, fetches them and checks the same answer again, once.
+priv fn checked<T>(config: serotype.rp.Config, meta: serotype.core.ProviderMetadata, mut cache: serotype.rp.JwksCache, now: i64, first: serotype.core.HttpRequest, again: |str| -> Result<serotype.core.HttpRequest, serotype.rp.RpError>, check: |serotype.jose.Jwks, serotype.core.HttpResponse| -> Result<T, serotype.rp.RpError>) -> T needs { http.Client } fails { serotype.rp.RpError, http.ClientError } {
+    let resp = send(config, first)?
+    let outcome: Result<T, serotype.rp.RpError> = check(cache.jwks, resp)
+    if outcome is .Err(.UseDpopNonce(nonce)) {
+        resp = send(config, settled(again(nonce))?)?
+        outcome = check(cache.jwks, resp)
+    }
+    if outcome is .Err(e) && cache.needs_refresh_after(e, now) {
+        fetch_jwks(config, meta, mut cache, now)?
+        outcome = check(cache.jwks, resp)
+    }
+    settled(move outcome)?
+}
+
+priv fn settled<T>(move outcome: Result<T, serotype.rp.RpError>) -> T fails { serotype.rp.RpError } {
+    match move outcome {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}
+
+// Metadata and keys.
+
+/// The provider's metadata, checked to be about `issuer`.
+pub fn fetch_discovery(config: serotype.rp.Config, issuer: str) -> serotype.core.ProviderMetadata needs { http.Client } fails { serotype.rp.RpError, http.ClientError } {
+    let resp = exchange(serotype.rp.build_discovery_request(config, issuer)?)?
+    serotype.rp.accept_discovery_response(config, issuer, resp)?
+}
+
+/// The issuer responsible for what a user typed: an email address or a URL.
+pub fn fetch_webfinger(config: serotype.rp.Config, resource: str) -> str needs { http.Client } fails { serotype.rp.RpError, http.ClientError } {
+    let resp = exchange(serotype.rp.build_webfinger_request(config, resource)?)?
+    serotype.rp.accept_webfinger_response(config, resp)?
+}
+
+/// Fetches the provider's keys into `cache`. The other functions do this when they have to; calling it
+/// at startup only saves the first user the wait. A failure leaves the old keys in place.
+pub fn fetch_jwks(config: serotype.rp.Config, meta: serotype.core.ProviderMetadata, mut cache: serotype.rp.JwksCache, now: i64) needs { http.Client } fails { serotype.rp.RpError, http.ClientError } {
+    cache.note_failure(now)
+    let resp = exchange(serotype.rp.build_jwks_request(meta)?)?
+    cache.accept_response(resp, now)?
+}
+
+// Signing in.
+
+/// Where to send the browser, and what to keep in its session until it comes back. Pushes the request
+/// first when the configuration, the options or the provider ask for that.
+pub fn start_authorization(config: serotype.rp.Config, meta: serotype.core.ProviderMetadata, options: serotype.rp.AuthStartOptions, now: i64, entropy: [u8]) -> (str, serotype.rp.AuthTransaction) needs { http.Client } fails { serotype.rp.RpError, http.ClientError } {
+    let (plan, tx) = serotype.rp.build_authorization_request(config, meta, options, now, entropy)?
+    let url = match plan {
+        .Redirect(target) => target.clone()
+        .Push(request) => serotype.rp.finish_par_response(config, meta, send(config, request)?)?
+    };
+    (url, tx)
+}
+
+/// `start_authorization` with the request pushed whatever the configuration says (RFC 9126).
+pub fn push_authorization_request(config: serotype.rp.Config, meta: serotype.core.ProviderMetadata, options: serotype.rp.AuthStartOptions, now: i64, entropy: [u8]) -> (str, serotype.rp.AuthTransaction) needs { http.Client } fails { serotype.rp.RpError, http.ClientError } {
+    let pushed = options.clone()
+    pushed.use_par = .Some(true)
+    start_authorization(config, meta, pushed, now, entropy)?
+}
+
+/// Checks the authorization response, with fresh keys if a token in it needs them.
+pub fn accept_callback(config: serotype.rp.Config, meta: serotype.core.ProviderMetadata, mut cache: serotype.rp.JwksCache, tx: serotype.rp.AuthTransaction, callback: serotype.rp.AuthCallback, now: i64) -> serotype.rp.CallbackResult needs { http.Client } fails { serotype.rp.RpError, http.ClientError } {
+    let outcome = try { serotype.rp.verify_authorization_callback(config, meta, cache.jwks, tx, callback, now)? }
+    if outcome is .Err(e) && cache.needs_refresh_after(e, now) {
+        fetch_jwks(config, meta, mut cache, now)?
+        outcome = try { serotype.rp.verify_authorization_callback(config, meta, cache.jwks, tx, callback, now)? }
+    }
+    settled(move outcome)?
+}
+
+/// Exchanges the code for tokens and checks them. `front_channel_sub` is the subject of the ID Token the
+/// callback carried, if any.
+pub fn exchange_code(config: serotype.rp.Config, meta: serotype.core.ProviderMetadata, mut cache: serotype.rp.JwksCache, tx: serotype.rp.AuthTransaction, code: str, front_channel_sub: Option<str>, now: i64, entropy: [u8]) -> serotype.rp.TokenExchangeResult needs { http.Client } fails { serotype.rp.RpError, http.ClientError } {
+    let (seed, spare) = two_seeds(entropy)?
+    let first = serotype.rp.build_token_exchange_request(config, meta, tx, code, .None, now, seed)?
+    checked(config, meta, mut cache, now, first, |nonce| try { serotype.rp.build_token_exchange_request(config, meta, tx, code, .Some(nonce.clone()), now, spare)? }, |jwks, resp| try { serotype.rp.verify_token_response(config, meta, jwks, tx, resp, front_channel_sub, now)? })?
+}
+
+/// New tokens for a refresh token. `original` is the ID Token of the sign-in: a new one must be about
+/// the same user. Store the refresh token of the result, if there is one, before anything else; the old
+/// one is spent. `scopes` narrows the grant and is empty to keep it. `dpop_nonce` is the last one this
+/// server sent.
+pub fn refresh_tokens(config: serotype.rp.Config, meta: serotype.core.ProviderMetadata, mut cache: serotype.rp.JwksCache, original: serotype.rp.VerifiedIdToken, refresh_token: std.Redacted<str>, scopes: Vec<str>, dpop_nonce: Option<str>, now: i64, entropy: [u8]) -> serotype.rp.TokenExchangeResult needs { http.Client } fails { serotype.rp.RpError, http.ClientError } {
+    let (seed, spare) = two_seeds(entropy)?
+    let first = serotype.rp.build_refresh_token_request(config, meta, refresh_token, scopes, dpop_nonce, now, seed)?
+    checked(config, meta, mut cache, now, first, |nonce| try { serotype.rp.build_refresh_token_request(config, meta, refresh_token, scopes, .Some(nonce.clone()), now, spare)? }, |jwks, resp| try { serotype.rp.verify_refresh_token_response(config, meta, jwks, original, resp, now)? })?
+}
+
+/// The user's claims. `expected_sub` is the subject of the ID Token; an answer about anyone else fails.
+pub fn fetch_userinfo(config: serotype.rp.Config, meta: serotype.core.ProviderMetadata, mut cache: serotype.rp.JwksCache, access_token: std.Redacted<str>, expected_sub: str, dpop_nonce: Option<str>, now: i64, entropy: [u8]) -> serotype.core.StandardClaims needs { http.Client } fails { serotype.rp.RpError, http.ClientError } {
+    let (seed, spare) = two_seeds(entropy)?
+    let first = serotype.rp.build_userinfo_request(config, meta, access_token, dpop_nonce, now, seed)?
+    checked(config, meta, mut cache, now, first, |nonce| try { serotype.rp.build_userinfo_request(config, meta, access_token, .Some(nonce.clone()), now, spare)? }, |jwks, resp| try { serotype.rp.verify_userinfo_response(config, meta, jwks, expected_sub, resp, now)? })?
+}
+
+// Tokens.
+
+/// What the provider knows about a token (RFC 7662).
+pub fn introspect_token(config: serotype.rp.Config, meta: serotype.core.ProviderMetadata, token: serotype.core.TokenReference, now: i64, entropy: [u8]) -> serotype.core.IntrospectionResponse needs { http.Client } fails { serotype.rp.RpError, http.ClientError } {
+    serotype.rp.accept_introspection_response(send(config, serotype.rp.build_introspection_request(config, meta, token, now, entropy)?)?)?
+}
+
+/// Ends a token and, for a refresh token, its whole grant (RFC 7009). A token the provider does not know
+/// is no error.
+pub fn revoke_token(config: serotype.rp.Config, meta: serotype.core.ProviderMetadata, token: serotype.core.TokenReference, now: i64, entropy: [u8]) needs { http.Client } fails { serotype.rp.RpError, http.ClientError } {
+    serotype.rp.accept_revocation_response(send(config, serotype.rp.build_revocation_request(config, meta, token, now, entropy)?)?)?
+}
+
+// Devices and CIBA.
+
+/// Starts the device flow. Show the user code and the address, then poll (RFC 8628).
+pub fn start_device_authorization(config: serotype.rp.Config, meta: serotype.core.ProviderMetadata, scopes: Vec<str>, now: i64, entropy: [u8]) -> serotype.core.DeviceAuthorizationResponse needs { http.Client } fails { serotype.rp.RpError, http.ClientError } {
+    serotype.rp.accept_device_authorization_response(send(config, serotype.rp.build_device_authorization_request(config, meta, scopes, now, entropy)?)?)?
+}
+
+/// One poll. Waiting between polls is up to the caller, who knows the interval.
+pub fn poll_device_token(config: serotype.rp.Config, meta: serotype.core.ProviderMetadata, mut cache: serotype.rp.JwksCache, device_code: std.Redacted<str>, now: i64, entropy: [u8]) -> serotype.rp.PollOutcome needs { http.Client } fails { serotype.rp.RpError, http.ClientError } {
+    let (seed, spare) = two_seeds(entropy)?
+    let first = serotype.rp.build_device_token_request(config, meta, device_code, .None, now, seed)?
+    checked(config, meta, mut cache, now, first, |nonce| try { serotype.rp.build_device_token_request(config, meta, device_code, .Some(nonce.clone()), now, spare)? }, |jwks, resp| try { serotype.rp.verify_device_token_response(config, meta, jwks, resp, now)? })?
+}
+
+/// Asks the provider to reach the user on their own device (CIBA).
+pub fn start_ciba(config: serotype.rp.Config, meta: serotype.core.ProviderMetadata, request: serotype.core.BackchannelAuthRequest, now: i64, entropy: [u8]) -> serotype.core.BackchannelAuthResponse needs { http.Client } fails { serotype.rp.RpError, http.ClientError } {
+    serotype.rp.accept_ciba_response(send(config, serotype.rp.build_ciba_request(config, meta, request, now, entropy)?)?)?
+}
+
+/// One poll, or the one request after a ping.
+pub fn poll_ciba_token(config: serotype.rp.Config, meta: serotype.core.ProviderMetadata, mut cache: serotype.rp.JwksCache, auth_req_id: std.Redacted<str>, now: i64, entropy: [u8]) -> serotype.rp.PollOutcome needs { http.Client } fails { serotype.rp.RpError, http.ClientError } {
+    let (seed, spare) = two_seeds(entropy)?
+    let first = serotype.rp.build_ciba_token_request(config, meta, auth_req_id, .None, now, seed)?
+    checked(config, meta, mut cache, now, first, |nonce| try { serotype.rp.build_ciba_token_request(config, meta, auth_req_id, .Some(nonce.clone()), now, spare)? }, |jwks, resp| try { serotype.rp.verify_ciba_token_response(config, meta, jwks, resp, now)? })?
+}
+
+// Registration.
+
+/// Registers a client with the provider (RFC 7591). `config` only says which URLs are acceptable.
+pub fn register_client(config: serotype.rp.Config, meta: serotype.core.ProviderMetadata, client: serotype.core.ClientMetadata, initial_access_token: Option<std.Redacted<str>>) -> serotype.core.ClientRegistration needs { http.Client } fails { serotype.rp.RpError, http.ClientError } {
+    serotype.rp.accept_registration_response(exchange(serotype.rp.build_registration_request(config, meta, client, initial_access_token)?)?)?
+}
+
+// The provider's side.
+
+/// Delivers a logout token, or a CIBA notification, that `serotype.op` addressed to a client. False when
+/// the client answered with anything but success. Nothing is to be done about that: the session is over
+/// either way.
+pub fn post_backchannel_logout(request: serotype.core.HttpRequest) -> bool needs { http.Client } fails { serotype.rp.RpError, http.ClientError } {
+    let resp = exchange(request)?
+    resp.status >= 200 && resp.status < 300
+}

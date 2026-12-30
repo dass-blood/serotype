@@ -1,0 +1,98 @@
+/// Messages in both directions, cookies and CSRF tokens.
+namespace serotype.web
+
+priv fn received(raw: str) -> http.Request fails { std.NotFound } {
+    let rx = std.bytes.Bytes.with_capacity(raw.len())
+    rx.push_str(raw)
+    let scan: u64 = 0
+    match http.next_request(rx.view_of(), mut scan, 4096) {
+        .Whole { req } => http.Request.from_wire(req, move rx)
+        _ => fail std.NotFound {}
+    }
+}
+
+test "bridge: a request keeps its method, URL, headers and body" {
+    let req = received("POST /op/token?a=1&b=%2F HTTP/1.1\r\nHost: evil.example\r\nContent-Type: application/x-www-form-urlencoded\r\nX-Twice: one\r\nx-twice:  two \r\nContent-Length: 7\r\n\r\nc=3&d=4")?
+    let out = core_request(req, .Buffered, "https://op.example", .Some([1, 2, 3]))?
+    assert out.method is .Post
+    // The origin is ours, whatever the client calls us.
+    assert out.url == "https://op.example/op/token?a=1&b=%2F"
+    assert out.header("content-type")? == .Some("application/x-www-form-urlencoded")
+    assert out.form()?.get("d") == .Some("4")
+    assert out.client_cert == .Some([1, 2, 3])
+    // Both copies arrive, so whoever needs exactly one can refuse.
+    assert (try { out.header("X-Twice")? }) is .Err(_)
+    let twice: Vec<str> = []
+    for h in out.headers { if std.text.eq_ignore_ascii_case(h.name, "x-twice") { twice.push(h.value.clone()) } }
+    assert twice == ["one", "two"]
+}
+
+test "bridge: a request without query or body" {
+    let out = core_request(received("GET /jwks HTTP/1.1\r\nHost: op.example\r\n\r\n")?, .Empty, "https://op.example", .None)?
+    assert out.url == "https://op.example/jwks" && out.body.is_empty() && out.client_cert.is_none()
+    let plain = received("GET / HTTP/1.1\r\nHost: a\r\n\r\n")?
+    assert (try { core_request(plain, .Spooled { path: "/tmp/x", len: 1 }, "https://op.example", .None)? }) is .Err(.Unsupported(_))
+}
+
+test "bridge: a response keeps every header" {
+    let r = serotype.core.HttpResponse.json(401, "{}")
+    r.add_header("DPoP-Nonce", "n-1")?
+    r.add_header("WWW-Authenticate", "DPoP error=\"use_dpop_nonce\"")?
+    r.add_header("Set-Cookie", "a=1")?
+    r.add_header("Set-Cookie", "b=2")?
+    let out = http_response(r)
+    assert out.status == 401 && out.content_type == "application/json"
+    for line in ["Cache-Control: no-store\r\n", "Pragma: no-cache\r\n", "DPoP-Nonce: n-1\r\n", "WWW-Authenticate: DPoP error=\"use_dpop_nonce\"\r\n", "Set-Cookie: a=1\r\n", "Set-Cookie: b=2\r\n"] { assert out.headers.contains(line) }
+    assert out.body == .Bytes(std.bytes.of_str("{}"))
+    let away = http_response(serotype.core.HttpResponse.redirect("https://rp.example/cb?code=1")?)
+    assert away.status == 303 && away.headers.contains("Location: https://rp.example/cb?code=1\r\n") && away.body == .Empty
+}
+
+test "bridge: a request to another server, and its answer" {
+    let form = serotype.core.Params.new()
+    form.add("code", "a b")
+    let req = serotype.core.HttpRequest.post_form("https://op.example/token", form)
+    req.add_header("DPoP", "proof")?
+    let out = client_request(req)?
+    assert out.method == .Post && out.url == "https://op.example/token" && out.headers.get("dpop") == .Some("proof")
+    // Without the certificate the provider would take the client for somebody else.
+    req.client_cert = .Some([1])
+    assert (try { client_request(req)? }) is .Err(.Unsupported(_))
+    let headers = http.ClientHeaders.new()
+    headers.append("DPoP-Nonce", "n-2")?
+    let back = core_response(http.ClientResponse { status: 200, headers, body: [123, 125] })?
+    assert back.status == 200 && back.header("dpop-nonce")? == .Some("n-2") && back.body == [123, 125]
+}
+
+test "cookies: HttpOnly, SameSite and Secure are always there" {
+    let line = set_cookie("sid", "abc", CookieScope.new("https://op.example", "/op"), .None) ?? ""
+    assert line.starts_with("sid=abc;") && line.contains("; HttpOnly") && line.contains("; SameSite=Lax") && line.contains("; Secure") && line.contains("; Path=/op")
+    // Loopback without TLS is the only exception.
+    assert !(set_cookie("sid", "abc", CookieScope.new("http://127.0.0.1:80", ""), .None) ?? "Secure").contains("Secure")
+    assert (clear_cookie("sid", CookieScope.new("https://op.example", "")) ?? "").contains("Max-Age=0")
+    assert set_cookie("sid", "a; Domain=example", CookieScope.new("https://op.example", ""), .None).is_none()
+    assert set_cookie("sid", "a\r\nX: y", CookieScope.new("https://op.example", ""), .None).is_none()
+}
+
+test "cookies: reading one" {
+    let req = serotype.core.HttpRequest.get("https://op.example/")
+    req.add_header("Cookie", "other=1; sid=abc=def ; sid2=no")?
+    assert read_cookie(req, "sid") == .Some("abc=def") && read_cookie(req, "missing").is_none()
+    // A second one was planted by somebody. Neither can be trusted.
+    req.add_header("Cookie", "sid=planted")?
+    assert read_cookie(req, "sid").is_none()
+}
+
+test "CSRF: a token fits one key, one browser and one action" {
+    let key = std.Redacted.new(seed(1))
+    let token = csrf_token(key, "browser-1", "login:1")
+    assert check_csrf_token(key, "browser-1", "login:1", .Some(token.clone()))
+    assert !check_csrf_token(key, "browser-2", "login:1", .Some(token.clone()))
+    assert !check_csrf_token(key, "browser-1", "login:2", .Some(token.clone()))
+    assert !check_csrf_token(std.Redacted.new(seed(2)), "browser-1", "login:1", .Some(token.clone()))
+    assert !check_csrf_token(key, "browser-1", "login:1", .None) && !check_csrf_token(key, "browser-1", "login:1", .Some(""))
+    // Without a cookie there is no browser to belong to.
+    assert !check_csrf_token(key, "", "login:1", .Some(csrf_token(key, "", "login:1")))
+    // The border between the parts is part of what is signed.
+    assert csrf_token(key, "a:b", "c") != csrf_token(key, "a", "b:c")
+}

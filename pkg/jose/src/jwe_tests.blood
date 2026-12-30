@@ -1,0 +1,238 @@
+namespace serotype.jose
+
+priv fn jwe_allow_all() -> JwePolicy { JwePolicy { allowed_algs: JWE_ALGS.to_vec(), allowed_encs: JWE_ENCS.to_vec() } }
+
+priv const ENTROPY: str = "an entropy value of 32 bytes...."
+
+/// Every recipient key that fits `alg` under `enc`.
+priv fn recipients(alg: JweAlg, enc: JweEnc) -> Vec<Jwk> fails { JoseError } {
+    let e = Vec.filled<u8>(32, 0x21)
+    match alg {
+        .Dir => [Jwk.generate(.Oct(enc.key_len()), e)?]
+        .A128KW => [Jwk.generate(.Oct(16), e)?]
+        .A256KW => [Jwk.generate(.Oct(32), e)?]
+        .RsaOaep | .RsaOaep256 => [Jwk.from_pem(PEM_RSA2048)?]
+        _ => [Jwk.generate(.P256, e)?, Jwk.generate(.P384, e)?, Jwk.generate(.X25519, e)?]
+    }
+}
+
+/// `token` with the lowest bit of the first byte of part `at` flipped.
+priv fn flip(token: str, at: u64) -> str fails { JoseError } {
+    let parts = split_compact(token, 5, 100_000)?
+    let raw = base64url_decode(parts[at])?
+    raw[0] = raw[0] ^ 1
+    parts[at] = base64url_encode(raw)
+    std.text.join(parts, ".")
+}
+
+test "JWE: RFC 7516 A.1 and A.3 decrypt, and A.3 reproduces" {
+    let v = jwe_decrypt_compact(T7516_OAEP, Jwk.parse(K7516_OAEP)?, jwe_allow_all())?
+    assert std.text.from_utf8(v.plaintext)? == "The true sign of intelligence is not knowledge but imagination."
+    let kw = Jwk.parse(K7516_KW)?
+    assert std.text.from_utf8(jwe_decrypt_compact(T7516_KW, kw, jwe_allow_all())?.plaintext)? == "Live long and prosper."
+    let parts = split_compact(T7516_KW, 5, 10_000)?
+    let random = JweRandom { cek: aes_kw_unwrap(jwk_oct_bytes(kw)?, base64url_decode(parts[1])?)?, iv: base64url_decode(parts[2])?, oaep_seed: [], ephemeral: .None }
+    assert jwe_encrypt_with(JweHeader { alg: .A128KW, enc: .A128CBC_HS256 }, "Live long and prosper.", kw, random)? == T7516_KW
+}
+
+test "JWE: RFC 7520 §5.2 decrypts" {
+    assert std.text.from_utf8(jwe_decrypt_compact(T7520_OAEP_A256GCM, Jwk.parse(K7520_RSA4096)?, jwe_allow_all())?.plaintext)? == P7520_JWE
+}
+
+test "JWE: RFC 7520 §5.4, §5.5, §5.6, §5.8 and §5.9 decrypt" {
+    for (token, key) in [
+        (T7520_ES_A128KW, K7520_P384), (T7520_ES_DIR, K7520_P256), (T7520_DIR, K7520_DIR), (T7520_KW, K7520_KW),
+    ] {
+        assert std.text.from_utf8(jwe_decrypt_compact(token, Jwk.parse(key)?, jwe_allow_all())?.plaintext)? == P7520_JWE
+        assert std.text.from_utf8(jwe_decrypt_compact(token, Jwks.of(Jwk.parse(key)?), jwe_allow_all())?.plaintext)? == P7520_JWE
+    }
+    let kw = Jwk.parse(K7520_KW)?
+    assert (try { jwe_decrypt_compact(T7520_DEFLATE, kw, jwe_allow_all())? }) is .Err(.CompressionNotAllowed)
+    let p = jwe_allow_all()
+    p.allow_deflate = true
+    assert std.text.from_utf8(jwe_decrypt_compact(T7520_DEFLATE, kw, p)?.plaintext)? == P7520_JWE
+}
+
+test "JWE: the RFC 7520 inputs give its keys and ciphertexts" {
+    // The figures order their headers differently, so what must match is everything but the AAD.
+    let cases: Vec<(str, str, JweEnc, str, str)> = [
+        (T7520_OAEP_A256GCM, K7520_RSA4096, JweEnc.A256GCM, CEK7520_OAEP, IV7520_OAEP), (T7520_KW, K7520_KW, JweEnc.A128GCM, CEK7520_KW, IV7520_KW),
+    ]
+    for (token, key, enc, cek, iv) in cases {
+        let parts = split_compact(token, 5, 10_000)?
+        assert parts[2] == iv
+        let s = content_encrypt(enc, base64url_decode(cek)?, base64url_decode(iv)?, parts[0], P7520_JWE)?
+        assert base64url_encode(s.ciphertext) == parts[3] && base64url_encode(s.tag) == parts[4]
+        let k = Jwk.parse(key)?
+        let raw = base64url_decode(parts[1])?
+        let got = if enc is .A256GCM { rsa_oaep_decrypt(jwk_rsa_private(k)?, .Sha1, raw, 32)? } else { aes_kw_unwrap(jwk_oct_bytes(k)?, raw)? }
+        assert base64url_encode(got) == cek
+    }
+    let random = JweRandom { cek: base64url_decode(CEK7520_ES)?, iv: base64url_decode(IV7520_ES)?, oaep_seed: [], ephemeral: .Some(Jwk.parse(K7520_EPK384)?) }
+    let made = jwe_encrypt_with(JweHeader { alg: .EcdhEsA128KW, enc: .A128GCM }, P7520_JWE, Jwk.parse(K7520_P384)?, random)?
+    let want = split_compact(T7520_ES_A128KW, 5, 10_000)?
+    let have = split_compact(made, 5, 10_000)?
+    assert have[1] == want[1] && have[2] == want[2] && have[3] == want[3]
+    assert split_compact(T7520_ES_DIR, 5, 10_000)?[2] == IV7520_ES_DIR && split_compact(T7520_DIR, 5, 10_000)?[2] == IV7520_DIR
+}
+
+/// Round-trips every algorithm and recipient curve under `enc`, refuses tampering in every part, and
+/// answers how many combinations it covered.
+priv fn check_every_alg(enc: JweEnc) -> u64 fails { JoseError, std.Malformed } {
+    let count: u64 = 0
+    for alg in JWE_ALGS {
+        for key in recipients(alg, enc)? {
+            let to = if key.is_symmetric() { key.clone() } else { key.to_public()? }
+            let header = JweHeader { alg, enc, kid: .Some("r1"), typ: .Some("secret") }
+            let token = jwe_encrypt_compact(header, "attack at dawn", to, ENTROPY)?
+            let v = jwe_decrypt_compact(token, key, jwe_allow_all())?
+            assert v.plaintext == std.bytes.of_str("attack at dawn")
+            assert v.header.alg == alg && v.header.enc == enc && v.header.kid == .Some("r1") && v.header.epk.is_some() == alg.is_ecdh()
+            for at in 1u64..5 {
+                if at == 1 && (alg is .Dir | .EcdhEs) { continue }
+                assert (try { jwe_decrypt_compact(flip(token, at)?, key, jwe_allow_all())? }) is .Err(.DecryptionFailed)
+            }
+            // Another valid header for the same content is a different AAD.
+            let parts = split_compact(token, 5, 10_000)?
+            let head = std.text.from_utf8(base64url_decode(parts[0])?)?.replace("secret", "secreT")
+            parts[0] = base64url_encode(std.bytes.of_str(head))
+            assert (try { jwe_decrypt_compact(std.text.join(parts, "."), key, jwe_allow_all())? }) is .Err(.DecryptionFailed)
+            count += 1
+        }
+    }
+    count
+}
+
+test "JWE: every algorithm under A128GCM round-trips and rejects tampering" { assert check_every_alg(.A128GCM)? == 14 }
+
+test "JWE: every algorithm under A256GCM round-trips and rejects tampering" { assert check_every_alg(.A256GCM)? == 14 }
+
+test "JWE: every algorithm under A128CBC-HS256 round-trips and rejects tampering" { assert check_every_alg(.A128CBC_HS256)? == 14 }
+
+test "JWE: every algorithm under A256CBC-HS512 round-trips and rejects tampering" { assert check_every_alg(.A256CBC_HS512)? == 14 }
+
+test "JWE: part 2 is empty exactly for dir and ECDH-ES" {
+    for alg in JWE_ALGS {
+        let key = recipients(alg, .A128GCM)?[0].clone()
+        let token = jwe_encrypt_compact(JweHeader { alg, enc: .A128GCM }, "x", key, ENTROPY)?
+        let parts = split_compact(token, 5, 10_000)?
+        assert parts[1].is_empty() == (alg is .Dir | .EcdhEs)
+        parts[1] = if parts[1].is_empty() { "AAAA" } else { "" }
+        assert (try { jwe_decrypt_compact(std.text.join(parts, "."), key, jwe_allow_all())? }) is .Err(.MalformedToken(_))
+    }
+}
+
+test "JWE: malformed tokens, IVs, tags and wrapped keys" {
+    let key = Jwk.from_oct("0123456789abcdef")?
+    let good = jwe_encrypt_compact(JweHeader { alg: .A128KW, enc: .A128CBC_HS256 }, "hello", key, ENTROPY)?
+    for bad in ["", "....", "a.b.c.d.e", "$good.", "$good=", " $good", T7515_HS256] { assert (try { jwe_decrypt_compact(bad, key, jwe_allow_all())? }) is .Err(_) }
+    let parts = split_compact(good, 5, 10_000)?
+    let short_iv = parts.clone()
+    short_iv[2] = base64url_encode(Vec.filled<u8>(12, 0))
+    assert (try { jwe_decrypt_compact(std.text.join(short_iv, "."), key, jwe_allow_all())? }) is .Err(.MalformedToken(_))
+    let short_tag = parts.clone()
+    short_tag[4] = base64url_encode(base64url_decode(parts[4])?.slice(0, 12))
+    assert (try { jwe_decrypt_compact(std.text.join(short_tag, "."), key, jwe_allow_all())? }) is .Err(.MalformedToken(_))
+    // A wrapped key of the wrong size for `enc`, correctly wrapped.
+    let short_cek = parts.clone()
+    short_cek[1] = base64url_encode(aes_kw_wrap("0123456789abcdef", Vec.filled<u8>(16, 1))?)
+    assert (try { jwe_decrypt_compact(std.text.join(short_cek, "."), key, jwe_allow_all())? }) is .Err(.DecryptionFailed)
+    let p = jwe_allow_all()
+    p.max_len = good.len() - 1
+    assert (try { jwe_decrypt_compact(good, key, p)? }) is .Err(.TokenTooLarge)
+}
+
+test "JWE: a CBC token with forged padding fails like any other" {
+    // The attacker knows the MAC key here, the strongest case: only the padding is wrong.
+    let cek = Vec.filled<u8>(32, 9)
+    let key = Jwk.from_oct(cek)?
+    let iv = Vec.filled<u8>(16, 3)
+    let head = base64url_encode("{\"alg\":\"dir\",\"enc\":\"A128CBC-HS256\"}")
+    let s = content_encrypt(.A128CBC_HS256, cek, iv, head, "hello")?
+    // Without its last block the ciphertext still decrypts, to bytes with no valid padding.
+    let ct = Vec.filled<u8>(16, 0x5c)
+    let tag = cbc_hmac_tag(.A128CBC_HS256, cek.view_of()[..16], iv, head, ct)
+    let forged_token = "$head..${base64url_encode(iv)}.${base64url_encode(ct)}.${base64url_encode(tag)}"
+    assert (try { jwe_decrypt_compact(forged_token, key, jwe_allow_all())? }) is .Err(.DecryptionFailed)
+    let odd = cbc_hmac_tag(.A128CBC_HS256, cek.view_of()[..16], iv, head, ct.view_of()[..15])
+    assert (try { jwe_decrypt_compact("$head..${base64url_encode(iv)}.${base64url_encode(ct.view_of()[..15])}.${base64url_encode(odd)}", key, jwe_allow_all())? }) is .Err(.DecryptionFailed)
+    assert jwe_decrypt_compact("$head..${base64url_encode(iv)}.${base64url_encode(s.ciphertext)}.${base64url_encode(s.tag)}", key, jwe_allow_all())?.plaintext == std.bytes.of_str("hello")
+}
+
+test "JWE: the policy closes the algorithm lists" {
+    let key = Jwk.generate(.P256, ENTROPY)?
+    let token = jwe_encrypt_compact(JweHeader { alg: .EcdhEs, enc: .A256GCM }, "x", key, ENTROPY)?
+    assert (try { jwe_decrypt_compact(token, key, JwePolicy { allowed_algs: [.EcdhEsA128KW], allowed_encs: JWE_ENCS.to_vec() })? }) is .Err(.AlgNotAllowed("ECDH-ES"))
+    assert (try { jwe_decrypt_compact(token, key, JwePolicy { allowed_algs: JWE_ALGS.to_vec(), allowed_encs: [.A128GCM] })? }) is .Err(.AlgNotAllowed("A256GCM"))
+    for h in ["{\"alg\":\"RSA1_5\",\"enc\":\"A128GCM\"}", "{\"alg\":\"dir\",\"enc\":\"A192GCM\"}", "{\"alg\":\"dir\"}", "{\"enc\":\"A128GCM\"}", "{\"alg\":\"dir\",\"enc\":\"A128GCM\",\"zip\":\"GZ\"}", "{\"alg\":\"ECDH-ES\",\"enc\":\"A128GCM\"}", "{\"alg\":\"dir\",\"enc\":\"A128GCM\",\"crit\":[\"x\"],\"x\":1}"] {
+        assert (try { jwe_decrypt_compact("${base64url_encode(std.bytes.of_str(h))}..AAAAAAAAAAAAAAAA.AA.AAAAAAAAAAAAAAAAAAAAAA", Jwk.from_oct("0123456789abcdef")?, jwe_allow_all())? }) is .Err(.UnsupportedAlg(_) | .InvalidHeader(_) | .UnknownCrit(_))
+    }
+}
+
+test "JWE: keys must fit, be private, and be meant for encryption" {
+    let ec = Jwk.generate(.P256, ENTROPY)?
+    let token = jwe_encrypt_compact(JweHeader { alg: .EcdhEs, enc: .A128GCM }, "x", ec, ENTROPY)?
+    assert (try { jwe_decrypt_compact(token, ec.to_public()?, jwe_allow_all())? }) is .Err(.PrivateKeyRequired)
+    assert (try { jwe_decrypt_compact(token, Jwk.from_oct("0123456789abcdef")?, jwe_allow_all())? }) is .Err(.KeyMismatch(_))
+    assert (try { jwe_decrypt_compact(token, Jwk.generate(.P384, ENTROPY)?, jwe_allow_all())? }) is .Err(.DecryptionFailed)
+    assert (try { jwe_decrypt_compact(token, ec.clone().with_use(.Sig), jwe_allow_all())? }) is .Err(.KeyMismatch(_))
+    assert (try { jwe_encrypt_compact(JweHeader { alg: .EcdhEs, enc: .A128GCM }, "x", Jwk.generate(.Ed25519, ENTROPY)?, ENTROPY)? }) is .Err(.KeyMismatch(_))
+    assert (try { jwe_encrypt_compact(JweHeader { alg: .RsaOaep, enc: .A128GCM }, "x", ec, ENTROPY)? }) is .Err(.KeyMismatch(_))
+    assert (try { jwe_encrypt_compact(JweHeader { alg: .Dir, enc: .A256GCM }, "x", Jwk.from_oct("0123456789abcdef")?, ENTROPY)? }) is .Err(.InvalidKey(_))
+    assert (try { jwe_encrypt_compact(JweHeader { alg: .A256KW, enc: .A256GCM }, "x", Jwk.from_oct("0123456789abcdef")?, ENTROPY)? }) is .Err(.InvalidKey(_))
+    // A set tries every compatible key when the token names none.
+    let set = Jwks.new([Jwk.generate(.P256, Vec.filled<u8>(32, 1))?, Jwk.from_oct("0123456789abcdef")?, ec.clone()])
+    assert jwe_decrypt_compact(token, set, jwe_allow_all())?.plaintext == std.bytes.of_str("x")
+    assert (try { jwe_decrypt_compact(token, Jwks.new([Jwk.generate(.P256, Vec.filled<u8>(32, 1))?]), jwe_allow_all())? }) is .Err(.DecryptionFailed)
+    assert (try { jwe_decrypt_compact(token, Jwks.new([]), jwe_allow_all())? }) is .Err(.NoMatchingKey)
+}
+
+test "JWE: an ephemeral key off the curve, or private, is refused" {
+    let ec = Jwk.generate(.P256, ENTROPY)?
+    let token = jwe_encrypt_compact(JweHeader { alg: .EcdhEs, enc: .A128GCM }, "x", ec, ENTROPY)?
+    let parts = split_compact(token, 5, 10_000)?
+    let head = std.text.from_utf8(base64url_decode(parts[0])?)?
+    let zero = base64url_encode(Vec.filled<u8>(32, 1))
+    let at = head.find("\"x\":\"") ?? 0
+    parts[0] = base64url_encode(std.bytes.of_str("${head[..at]}\"x\":\"$zero\",\"y\":\"$zero\"}}"))
+    assert (try { jwe_decrypt_compact(std.text.join(parts, "."), ec, jwe_allow_all())? }) is .Err(.InvalidKey(_))
+    parts[0] = base64url_encode(std.bytes.of_str("{\"alg\":\"ECDH-ES\",\"enc\":\"A128GCM\",\"epk\":${ec.to_private_json()}}"))
+    assert (try { jwe_decrypt_compact(std.text.join(parts, "."), ec, jwe_allow_all())? }) is .Err(.InvalidHeader("epk"))
+    assert (try { jwe_encrypt_compact(JweHeader { alg: .EcdhEs, enc: .A128GCM, epk: .Some(ec.to_public()?) }, "x", ec, ENTROPY)? }) is .Err(.InvalidHeader("epk"))
+}
+
+test "JWE: apu and apv reach the KDF" {
+    let ec = Jwk.generate(.X25519, ENTROPY)?
+    let token = jwe_encrypt_compact(JweHeader { alg: .EcdhEsA256KW, enc: .A256GCM, apu: .Some(std.bytes.of_str("Alice")), apv: .Some(std.bytes.of_str("Bob")) }, "x", ec, ENTROPY)?
+    assert jwe_decrypt_compact(token, ec, jwe_allow_all())?.header.apu == .Some(std.bytes.of_str("Alice"))
+    assert jwe_unverified_header(token, 10_000)?.apv == .Some(std.bytes.of_str("Bob"))
+}
+
+test "JWE: deflate is opt-in and bounded" {
+    let key = Jwk.from_oct("0123456789abcdef")?
+    let bomb = jwe_encrypt_compact(JweHeader { alg: .A128KW, enc: .A128GCM, zip: .Some("DEF") }, Vec.filled<u8>(200_000, 0), key, ENTROPY)?
+    assert bomb.len() < 2_000
+    assert (try { jwe_decrypt_compact(bomb, key, jwe_allow_all())? }) is .Err(.CompressionNotAllowed)
+    let p = jwe_allow_all()
+    p.allow_deflate = true
+    p.max_inflated = 199_999
+    assert (try { jwe_decrypt_compact(bomb, key, p)? }) is .Err(.CompressionFailed)
+    p.max_inflated = 200_000
+    assert jwe_decrypt_compact(bomb, key, p)?.plaintext.len() == 200_000
+}
+
+test "JWE: entropy has a floor, and repeating it does not repeat a key and IV" {
+    let key = Jwk.from_oct("0123456789abcdef")?
+    let h = JweHeader { alg: .Dir, enc: .A128GCM }
+    assert (try { jwe_encrypt_compact(h, "a", key, "too short")? }) is .Err(.WeakEntropy)
+    let a = split_compact(jwe_encrypt_compact(h, "a", key, ENTROPY)?, 5, 10_000)?
+    let b = split_compact(jwe_encrypt_compact(h, "b", key, ENTROPY)?, 5, 10_000)?
+    assert a[2] != b[2]
+}
+
+test "JWE: the empty plaintext" {
+    for enc in JWE_ENCS {
+        let key = recipients(.A256KW, enc)?[0].clone()
+        assert jwe_decrypt_compact(jwe_encrypt_compact(JweHeader { alg: .A256KW, enc }, "", key, ENTROPY)?, key, jwe_allow_all())?.plaintext.is_empty()
+    }
+}

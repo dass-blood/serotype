@@ -1,0 +1,17 @@
+// `.Fs` is inherited from `tls` through `serotype.jose`, and `.Random` from `serotype.jose` itself; see
+// that package. This package uses `tls` itself only to read the names in a client certificate. It does
+// no I/O: requests come in and responses go out as values, and everything it has to remember goes
+// through the ports in `ports.blood`. `serotype.rp` is the other end of the wire in the tests.
+Package {
+    name: "serotype.op"
+    version: "0.1.0"
+    caps: [.Fs, .Random]
+    deps: [
+        Dep { name: "serotype.jose", caps: [.Fs, .Random] }
+        Dep { name: "serotype.core", caps: [.Fs, .Random] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+    test_deps: [
+        Dep { name: "serotype.rp", caps: [.Fs, .Random] }
+    ]
+}

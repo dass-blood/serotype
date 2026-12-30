@@ -1,0 +1,147 @@
+/// The token endpoint: every grant that ends in an access token.
+namespace serotype.op
+
+priv fn exchange_token(server: Server, req: serotype.core.HttpRequest, now: i64, mut rng: serotype.core.Entropy) -> serotype.core.HttpResponse needs { Ports } fails { StoreError, serotype.core.OAuthError, serotype.core.OidcError, Refusal } {
+    let c = server.config
+    let caller = authenticate_client(server, req, c.paths.token, now)?
+    let form = req.form()?
+    let kind = serotype.core.GrantType.parse(form.require("grant_type")?)?
+    if kind is .Implicit || !c.security_profile.allows_grant(kind) { fail refuse(.UnsupportedGrantType, "unsupported grant_type") }
+    if !has_grant(caller.client, kind) { fail refuse(.UnauthorizedClient, "grant_type ${kind.name()} is not registered for this client") }
+    // The proof comes first: one without the right nonce must not cost the client its code.
+    let jkt = check_dpop(server, req, c.paths.token, .None, now)?
+    let binding = token_binding(server, caller, jkt)?
+    let tokens = match kind {
+        .AuthorizationCode => redeem_code(server, caller, form, binding, now, mut rng)?
+        .RefreshToken => refresh(server, caller, form, binding, now, mut rng)?
+        .ClientCredentials => client_credentials(server, caller, form, binding, now, mut rng)?
+        .DeviceCode => redeem_pending(server, caller, .Device, form.require("device_code")?, binding, now, mut rng)?
+        .Ciba => redeem_pending(server, caller, .Ciba, form.require("auth_req_id")?, binding, now, mut rng)?
+        .Implicit => fail refuse(.UnsupportedGrantType, "unsupported grant_type")
+    }
+    let out = token_response(tokens)
+    add_next_nonce(c, mut out, now)
+    out
+}
+
+/// Hands out the current nonce, so the client's next proof need not be sent twice (RFC 9449 §8.2).
+priv fn add_next_nonce(config: Config, mut out: serotype.core.HttpResponse, now: i64) {
+    if config.require_dpop_nonce { out.headers.push(serotype.core.Header { name: "DPoP-Nonce", value: dpop_nonces(config, now)[0].clone() }) }
+}
+
+/// The access token of a user's grant, with a refresh token when the client registered for those and an
+/// ID Token when `openid` was granted.
+priv fn issue_tokens(server: Server, client: RegisteredClient, grant: GrantContext, binding: TokenBinding, parts: IdTokenParts, now: i64, mut rng: serotype.core.Entropy) -> IssuedTokens needs { GrantStore, UserStore } fails { StoreError, serotype.core.OAuthError, serotype.core.OidcError } {
+    let c = server.config
+    let _ = user_of(grant)?
+    let access_token = issue_access_token(c, grant, binding, now, mut rng)?
+    let refresh_token: Option<str> = if has_grant(client, .RefreshToken) { .Some(issue_refresh_token(grant, binding, now, after(now, c.refresh_token_ttl_secs), mut rng)?) } else { .None }
+    let all = parts.clone()
+    all.access_token = .Some(access_token.clone())
+    // Only a pushed ID Token vouches for the refresh token (CIBA Core §10.3.1).
+    if parts.auth_req_id.is_some() { all.refresh_token = refresh_token.clone() }
+    let id_token: Option<str> = if grant.scopes.contains("openid") { .Some(issue_id_token(server, client, grant, all, now, mut rng)?) } else { .None }
+    IssuedTokens { access_token, binding: binding.clone(), expires_in: c.access_token_ttl_secs, refresh_token, id_token, scopes: grant.scopes.clone() }
+}
+
+/// RFC 6749 §4.1.3. A second use of a code revokes everything the first one gave out (§4.1.2). A
+/// request that fails any other check leaves the code usable by its rightful owner.
+priv fn redeem_code(server: Server, caller: Caller, form: serotype.core.Params, binding: TokenBinding, now: i64, mut rng: serotype.core.Entropy) -> IssuedTokens needs { GrantStore, UserStore } fails { StoreError, serotype.core.OAuthError, serotype.core.OidcError } {
+    let key = handle_key(form.require("code")?)
+    let .Some(code) = GrantStore.find_code(key)? else { fail bad_grant("the code is unknown or expired") }
+    if code.used {
+        GrantStore.revoke_grant(code.grant.grant_id, grant_horizon(server.config, now))?
+        fail bad_grant("the code was used before")
+    }
+    if code.grant.client_id != caller.client.client_id { fail bad_grant("the code was issued to another client") }
+    if now >= code.expires_at { fail bad_grant("the code is unknown or expired") }
+    if form.require("redirect_uri")? != code.redirect_uri { fail bad_grant("redirect_uri does not match the authorization request") }
+    match code.code_challenge {
+        .Some(challenge) => {
+            let .Some(verifier) = form.get("code_verifier") else { fail bad_grant("missing code_verifier") }
+            serotype.core.verify_pkce(verifier, challenge, .S256)?
+        }
+        // Someone took the challenge out of the request (RFC 9700 §4.8.2).
+        .None => if form.has("code_verifier") { fail bad_grant("the authorization request had no code_challenge") }
+    }
+    if code.dpop_jkt is .Some(jkt) && binding.jkt != .Some(jkt.clone()) { fail bad_grant("the code is bound to another DPoP key") }
+    if !GrantStore.use_code(key)? {
+        GrantStore.revoke_grant(code.grant.grant_id, grant_horizon(server.config, now))?
+        fail bad_grant("the code was used before")
+    }
+    issue_tokens(server, caller.client, code.grant, binding, IdTokenParts { nonce: code.nonce.clone() }, now, mut rng)?
+}
+
+/// RFC 6749 §6 with rotation (RFC 9700 §4.14.2): each refresh token works once, and using one again
+/// revokes the whole family.
+priv fn refresh(server: Server, caller: Caller, form: serotype.core.Params, binding: TokenBinding, now: i64, mut rng: serotype.core.Entropy) -> IssuedTokens needs { GrantStore, UserStore } fails { StoreError, serotype.core.OAuthError, serotype.core.OidcError } {
+    let c = server.config
+    let key = handle_key(form.require("refresh_token")?)
+    let .Some(old) = GrantStore.find_refresh(key)? else { fail bad_grant("the refresh token is unknown, revoked or expired") }
+    if old.grant.client_id != caller.client.client_id { fail bad_grant("the refresh token was issued to another client") }
+    if old.used {
+        GrantStore.revoke_grant(old.grant.grant_id, grant_horizon(c, now))?
+        fail bad_grant("the refresh token was used before")
+    }
+    if now >= old.expires_at { fail bad_grant("the refresh token is unknown, revoked or expired") }
+    check_refresh_binding(caller, old.binding, binding)?
+    let scopes = old.grant.scopes.clone()
+    if form.get("scope") is .Some(text) {
+        scopes = serotype.core.parse_scope(text)?
+        for s in scopes {
+            if !old.grant.scopes.contains(s) { fail refuse(.InvalidScope, "a refresh cannot widen the scope") }
+        }
+    }
+    let _ = user_of(old.grant)?
+    if !GrantStore.use_refresh(key)? {
+        GrantStore.revoke_grant(old.grant.grant_id, grant_horizon(c, now))?
+        fail bad_grant("the refresh token was used before")
+    }
+    let narrowed = GrantContext { scopes: scopes.clone(), ..old.grant.clone() }
+    let access_token = issue_access_token(c, narrowed, binding, now, mut rng)?
+    // The new refresh token keeps the full scope and the old end date.
+    let refresh_token = issue_refresh_token(old.grant, binding, now, old.expires_at, mut rng)?
+    // OpenID Connect Core §12.2: the same authentication, and no nonce.
+    let id_token: Option<str> = if scopes.contains("openid") { .Some(issue_id_token(server, caller.client, narrowed, IdTokenParts { access_token: .Some(access_token.clone()) }, now, mut rng)?) } else { .None }
+    IssuedTokens { access_token, binding: binding.clone(), expires_in: c.access_token_ttl_secs, refresh_token: .Some(refresh_token), id_token, scopes }
+}
+
+/// A public client must prove the very key its refresh token is bound to. A confidential one has
+/// proved who it is, and may move to a new key but not to bearer tokens (RFC 9449 §5, RFC 8705 §4).
+priv fn check_refresh_binding(caller: Caller, old: TokenBinding, new: TokenBinding) fails { serotype.core.OAuthError } {
+    if old.jkt.is_some() && (new.jkt.is_none() || (caller.client.is_public() && new.jkt != old.jkt)) { fail bad_grant("the refresh token is bound to a DPoP key") }
+    if old.x5t_s256.is_some() && new.jkt.is_none() && (new.x5t_s256.is_none() || (caller.client.is_public() && new.x5t_s256 != old.x5t_s256)) { fail bad_grant("the refresh token is bound to a client certificate") }
+}
+
+/// RFC 6749 §4.4: a token for the client itself, so no user, no `openid` and no refresh token.
+priv fn client_credentials(server: Server, caller: Caller, form: serotype.core.Params, binding: TokenBinding, now: i64, mut rng: serotype.core.Entropy) -> IssuedTokens needs { GrantStore } fails { StoreError, serotype.core.OAuthError } {
+    let c = server.config
+    if caller.client.is_public() { fail refuse(.UnauthorizedClient, "a public client has no credentials") }
+    let scopes = client_scopes(caller.client, c, form.get("scope") ?? "")?
+    if scopes.contains("openid") || scopes.contains("offline_access") { fail refuse(.InvalidScope, "there is no user to identify") }
+    let grant = GrantContext { grant_id: rng.token(), client_id: caller.client.client_id.clone(), scopes: scopes.clone() }
+    let access_token = issue_access_token(c, grant, binding, now, mut rng)?
+    IssuedTokens { access_token, binding: binding.clone(), expires_in: c.access_token_ttl_secs, scopes }
+}
+
+/// One poll of a device or CIBA request (RFC 8628 §3.4, CIBA Core §10.1).
+priv fn redeem_pending(server: Server, caller: Caller, kind: PendingKind, handle: str, binding: TokenBinding, now: i64, mut rng: serotype.core.Entropy) -> IssuedTokens needs { GrantStore, UserStore } fails { StoreError, serotype.core.OAuthError, serotype.core.OidcError } {
+    let key = handle_key(handle)
+    // Looked at before it is polled, so another client can neither slow it down nor use it up.
+    let known = GrantStore.find_pending(key)? is .Some(p) && p.kind == kind && p.client_id == caller.client.client_id && !(p.delivery_mode is .Push)
+    if !known { fail bad_grant("the request is unknown or was already redeemed") }
+    match GrantStore.poll_pending(key, now)? {
+        .Unknown => fail bad_grant("the request is unknown or was already redeemed")
+        .NotYet(error) => fail error
+        .Ready(record) => issue_tokens(server, caller.client, pending_grant(record, mut rng)?, binding, IdTokenParts {}, now, mut rng)?
+    }
+}
+
+/// The grant an approved request stands for.
+priv fn pending_grant(record: PendingRecord, mut rng: serotype.core.Entropy) -> GrantContext fails { serotype.core.OidcError } {
+    let .Some(a) = record.approval else { fail .Missing("approval") }
+    GrantContext {
+        grant_id: rng.token(), client_id: record.client_id.clone(), sub: .Some(a.sub.clone()), scopes: record.scopes.clone(),
+        auth_time: .Some(a.auth_time), acr: a.acr.clone(), amr: a.amr.clone(), session_id: a.session_id.clone(),
+    }
+}

@@ -1,0 +1,165 @@
+/// A provider on a real socket and a browser for it.
+namespace serotype.web
+
+priv fn map_key() -> std.crypto.SipKey { std.crypto.SipKey.from_bytes([7u8; 16]) }
+
+/// Entropy that is different for every `n`.
+priv fn seed(n: u64) -> Vec<u8> {
+    let out = Vec.filled<u8>(24, 9)
+    out.push_u64_be(n)
+    out
+}
+
+/// Cheap enough to hash in every test.
+priv const COST: serotype.op.PasswordCost = serotype.op.PasswordCost { mem_kib: 64, iterations: 1, parallelism: 1 }
+
+priv fn user(sub: str, name: str, password: str) -> serotype.op.UserRecord fails { serotype.core.OidcError } {
+    let claims = serotype.core.StandardClaims.new("$sub-1", map_key())
+    claims.name = .Some("$name <Example>")
+    claims.email = .Some("$sub@example.com")
+    serotype.op.UserRecord { sub: "$sub-1", username: sub.clone(), password: .Some(serotype.op.PasswordVerifier.new(std.Redacted.new(password.clone()), seed(77), COST)?), claims }
+}
+
+priv fn new_state() -> std.sync.Shared<std.sync.Mutex<serotype.op.MemoryState>> fails { serotype.core.OidcError } {
+    let s = serotype.op.MemoryState.new(map_key())
+    s.add_user(user("alice", "Alice", "alice-pass")?)
+    s.add_user(user("bob", "Bob", "bob-pass")?)
+    (move s).shared()
+}
+
+priv fn signing_key(n: u64) -> serotype.jose.Jwk fails { serotype.jose.JoseError } { serotype.jose.Jwk.generate(.P256, seed(1000 + n))?.with_thumbprint_kid() }
+
+priv fn op_app(issuer: str, options: OpOptions) -> OpApp fails { serotype.jose.JoseError, serotype.core.OidcError } {
+    let config = serotype.op.Config.new(issuer, std.Redacted.new(Vec.filled<u8>(32, 5)), map_key())
+    config.allow_insecure_loopback = true
+    config.allow_dynamic_registration = true
+    config.require_dpop_nonce = true
+    let set = options.clone()
+    set.password_cost = COST
+    OpApp.new(serotype.op.Server.new(config, serotype.op.KeyRing.new([signing_key(1)?], [], [])?)?, set, std.Redacted.new(seed(5)))
+}
+
+priv const SECRET: str = "a-secret-of-more-than-thirty-two-characters"
+
+/// Registers a client on the provider and returns its other half.
+priv fn client(app: OpApp, id: str, change: |mut serotype.core.ClientMetadata| -> ()) -> serotype.rp.Config needs { serotype.op.ClientStore } fails { serotype.op.StoreError, serotype.core.OAuthError } {
+    let m = serotype.core.ClientMetadata {
+        redirect_uris: ["http://127.0.0.1:9/cb"], grant_types: ["authorization_code", "refresh_token", serotype.core.GrantType.DeviceCode.name(), serotype.core.GrantType.Ciba.name()], response_types: ["code"],
+        client_name: .Some("Shop \"><script>alert(1)</script>"), id_token_signed_response_alg: .Some("ES256"), post_logout_redirect_uris: ["http://127.0.0.1:9/bye"], backchannel_token_delivery_mode: .Some("poll"),
+    }
+    change(mut m)
+    let secret = std.Redacted.new(SECRET.clone())
+    serotype.op.ClientStore.save_client(serotype.op.RegisteredClient.new(app.server, id, .Some(secret.clone()), m)?)?
+    let c = serotype.rp.Config.new(id, m.redirect_uris[0], map_key())
+    c.client_secret = .Some(secret)
+    c.allow_insecure_loopback = true
+    c
+}
+
+/// A browser: it keeps cookies and goes where it is told.
+pub struct Browser { pub jar: http.CookieJar, pub base: str }
+
+priv fn new_browser(base: str) -> Browser { Browser { jar: http.CookieJar.with_key(map_key()), base: base.clone() } }
+
+/// What a page or redirect answered.
+pub struct Page { pub status: u16, pub headers: http.ClientHeaders, pub text: str }
+
+pub fn Page.header(p: Page, name: str) -> str { if p.headers.get(name) is .Some(v) { v.clone() } else { "" } }
+
+pub fn Browser.ask(mut b: Browser, method: http.Method, url: str, form: Option<serotype.core.Params>) -> Page needs { http.Client } fails { http.ClientError, http.InvalidHeader } {
+    let full = if url.starts_with("/") { "${b.base}$url" } else { url.clone() }
+    let path = path_below(full, "")
+    let req = http.ClientRequest.new(method, full)
+    if b.jar.cookie_header("127.0.0.1", path, false, 1000) is .Some(line) { req = req.with_header("Cookie", line)? }
+    if form is .Some(fields) { req = req.with_header("Content-Type", "application/x-www-form-urlencoded")?.with_bytes_body(std.bytes.of_str(fields.to_form())) }
+    let resp = http.Client.execute(req)?
+    for h in resp.headers.entries() {
+        if std.text.eq_ignore_ascii_case(h.name, "Set-Cookie") { let _ = b.jar.store_set_cookie("127.0.0.1", path, false, std.text.from_utf8_lossy(h.value), 1000) }
+    }
+    Page { status: resp.status, text: std.text.from_utf8_lossy(resp.body), headers: resp.headers.clone() }
+}
+
+pub fn Browser.get(mut b: Browser, url: str) -> Page needs { http.Client } fails { http.ClientError, http.InvalidHeader } { b.ask(.Get, url, .None)? }
+
+/// Fills in the page's form and presses a button.
+pub fn Browser.submit(mut b: Browser, page: Page, fields: [(str, str)]) -> Page needs { http.Client } fails { http.ClientError, http.InvalidHeader } {
+    let form = serotype.core.Params.new()
+    for part in page.text.split("<input") {
+        if part.contains("type=\"hidden\"") { form.add(attribute(part, "name"), attribute(part, "value")) }
+    }
+    for f in fields {
+        let (name, value) = f
+        form.add(name, value)
+    }
+    b.ask(.Post, "${origin_of(b.base)}${attribute(page.text, "action")}", .Some(form))?
+}
+
+priv fn attribute(html: str, name: str) -> str {
+    let mark = " $name=\""
+    let at = html.find(mark) ?? return ""
+    let rest = html[at + mark.len()..].clone()
+    let value = rest[..rest.find("\"") ?? 0].clone()
+    value.replace("&quot;", "\"").replace("&#39;", "'").replace("&#x27;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+}
+
+/// Every layer a test over a socket needs. The client may use plain `http` and this machine.
+priv bundle Wire = { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.Log.Null }
+
+priv const LOCAL: http.ClientFetchConfig = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+
+/// Closes a server nobody has picked up.
+priv fn close_door(move door: std.sync.Channel<http.BoundServer>) needs { std.sys.Net } {
+    door.close()
+    for srv in move (move door).into_vec() { http.BoundServer.close(move srv) }
+}
+
+/// Whether the server ended as it should. It arrives through a channel: a task cannot take it along.
+priv fn serve_all(door: std.sync.Channel<http.BoundServer>, app: OpApp) -> bool needs { serotype.op.Ports, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.Log, http.Client } {
+    let .Ok(srv) = (try { door.recv()? }) else { return false }
+    let ended: Option<()> = provide { OpExchange(app), http.Ticker.None, http.SseHub.None, http.PipeLane.None, http.WorkerLane.None } { try srv.run() }
+    ended.is_some()
+}
+
+/// Serves the provider at `mount` on a free port while `body` runs.
+@inline
+priv fn serving(mount: str, options: OpOptions, body: |OpApp| -> () fails E) needs { serotype.op.Ports, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log, http.Client } fails { std.sys.IoError, http.RouteConflict, serotype.jose.JoseError, serotype.core.OidcError, E } {
+    let (srv, handle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 500 })?
+    defer handle.release()
+    let port = srv.port()
+    let door = std.sync.Channel.new<http.BoundServer>(1)
+    defer close_door(move door)
+    match door.try_send(move srv) {
+        .Ok(_) => {}
+        .Err(.Full { item } | .Closed { item }) => (move item).close()
+    }
+    let app = op_app("http://127.0.0.1:$port$mount", options)?
+    defer app.release()
+    scope {
+        let server = fork {
+            serve_all(door, app)
+        }
+        defer std.tasks.Task.join_ok(move server)
+        defer handle.shutdown()
+        body(app)?
+    }
+}
+
+/// Follows redirects as long as they stay on the provider.
+pub fn Browser.follow(mut b: Browser, first: Page) -> Page needs { http.Client } fails { http.ClientError, http.InvalidHeader } {
+    let page = first.clone()
+    while page.status == 303 && page.header("Location").starts_with(b.base) { page = b.get(page.header("Location"))? }
+    page
+}
+
+/// Opens `url`, signs in where a page asks for it, and approves.
+pub fn Browser.authorize(mut b: Browser, url: str, username: str) -> Page needs { http.Client } fails { http.ClientError, http.InvalidHeader } {
+    let page = b.follow(b.get(url)?)?
+    if page.text.contains("name=\"password\"") { page = b.follow(b.submit(page, [("username", username.clone()), ("password", "$username-pass")])?)? }
+    if page.text.contains("value=\"approve\"") { page = b.submit(page, [("decision", "approve")])? }
+    page
+}
+
+/// What the redirect brings to the client.
+priv fn callback(p: Page) -> serotype.rp.AuthCallback { .Request(serotype.core.HttpRequest.get(p.header("Location"))) }
+
+priv fn query_of(url: str, name: str) -> str fails { serotype.core.OAuthError } { serotype.core.HttpRequest.get(url).query()?.get(name) ?? "" }

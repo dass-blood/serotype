@@ -1,0 +1,92 @@
+/// The UserInfo endpoint (OpenID Connect Core §5.3), which is also where access tokens are presented.
+namespace serotype.op
+
+/// An access token as presented, and how.
+priv struct Presented { token: str, dpop: bool }
+
+/// GET or POST, with the token in the `Authorization` header or, as a bearer token, in a form body
+/// (RFC 6750 §2). A token in the URL is not looked for.
+priv fn presented_token(req: serotype.core.HttpRequest) -> Option<Presented> fails { serotype.core.OAuthError } {
+    let found: Option<Presented> = .None
+    let value = (req.header("Authorization") catch { e => fail e.to_oauth(.InvalidRequest) }) ?? ""
+    let space = value.find(" ") ?? value.len()
+    let dpop = std.text.eq_ignore_ascii_case(value[..space], "DPoP")
+    if dpop || std.text.eq_ignore_ascii_case(value[..space], "Bearer") { found = .Some(Presented { token: value[space..].trim().clone(), dpop }) }
+    if req.method is .Post && !req.body.is_empty() {
+        if (try { req.form()? }) is .Ok(form) && form.get("access_token") is .Some(token) {
+            if found.is_some() { fail bad_request("more than one access token") }
+            found = .Some(Presented { token: token.clone(), dpop: false })
+        }
+    }
+    found
+}
+
+/// The live token of a request to a protected resource, after its proof or certificate was checked.
+priv fn authorize_resource(server: Server, req: serotype.core.HttpRequest, path: str, now: i64) -> AccessRecord needs { GrantStore } fails { StoreError, serotype.core.OAuthError, Refusal } {
+    let .Some(p) = presented_token(req)? else { fail refuse(.InvalidToken, "an access token is required") }
+    let dead = refuse(.InvalidToken, "the access token is unknown, revoked or expired")
+    let .Some(record) = GrantStore.find_access(handle_key(p.token))? else { fail dead }
+    if now >= record.expires_at { fail dead }
+    match record.binding.jkt {
+        .Some(jkt) => {
+            // A bearer presentation means someone has the token without the key (RFC 9449 §7.2).
+            if !p.dpop { fail refuse(.InvalidToken, "the access token is bound to a DPoP key") }
+            let .Some(proved) = check_dpop(server, req, path, .Some(p.token.clone()), now)? else { fail refuse(.InvalidDpopProof, "a DPoP proof is required") }
+            if proved != jkt { fail refuse(.InvalidToken, "the access token is bound to another DPoP key") }
+        }
+        .None => if p.dpop { fail refuse(.InvalidToken, "the access token is not bound to a DPoP key") }
+    }
+    if record.binding.x5t_s256 is .Some(bound) && !(req.client_cert is .Some(der) && serotype.core.cert_thumbprint(der) == bound) { fail refuse(.InvalidToken, "the access token is bound to a client certificate") }
+    record.clone()
+}
+
+/// Turns a failure into the response of a protected resource: 401 or 403 with a challenge for each way
+/// to present a token (RFC 6750 §3, RFC 9449 §7.1).
+priv fn challenged(config: Config, error: serotype.core.OAuthError, headers: Vec<serotype.core.Header>) -> Refusal {
+    let dpop_error = error.code is .UseDpopNonce | .InvalidDpopProof
+    let status: u16 = if dpop_error { 401 } else { error.code.http_status() }
+    let out = Refusal { error: error.clone(), status: .Some(status), headers: headers.clone() }
+    let algs = std.text.join(jws_names(client_algs(config), false), " ")
+    if !dpop_error { out.headers.push(serotype.core.Header { name: "WWW-Authenticate", value: error.challenge("Bearer", .None, if error.code is .InsufficientScope { .Some("openid") } else { .None }) }) }
+    out.headers.push(serotype.core.Header { name: "WWW-Authenticate", value: "${error.challenge("DPoP", .None, .None)}, algs=\"$algs\"" })
+    out
+}
+
+priv fn userinfo(server: Server, req: serotype.core.HttpRequest, now: i64, mut rng: serotype.core.Entropy) -> serotype.core.HttpResponse needs { Ports } fails { StoreError, serotype.core.OidcError, Refusal } {
+    let c = server.config
+    try { userinfo_response(server, req, now, mut rng)? } catch {
+        serotype.core.OAuthError { code, description, uri } => fail challenged(c, serotype.core.OAuthError { code, description, uri }, [])
+        Refusal { error, headers, .. } => fail challenged(c, error, headers)
+        _ => ?
+    }
+}
+
+priv fn userinfo_response(server: Server, req: serotype.core.HttpRequest, now: i64, mut rng: serotype.core.Entropy) -> serotype.core.HttpResponse needs { Ports } fails { StoreError, serotype.core.OAuthError, serotype.core.OidcError, Refusal } {
+    let c = server.config
+    let record = authorize_resource(server, req, c.paths.userinfo, now)?
+    let grant = record.grant
+    if !grant.scopes.contains("openid") || grant.sub.is_none() { fail refuse(.InsufficientScope, "the openid scope is required") }
+    let gone = refuse(.InvalidToken, "the access token is unknown, revoked or expired")
+    let .Some(client) = ClientStore.find_client(grant.client_id)? else { fail gone }
+    let .Some(user) = UserStore.find_user(grant.sub ?? "")? else { fail gone }
+    let m = client.metadata
+    let w = serotype.jose.JsonWriter.new()
+    w.str("sub", client_subject(client, c, user.sub)?)
+    write_user_claims(mut w, user, grant.scopes, grant.claims.userinfo)?
+    let encryption = response_encryption(m.userinfo_encrypted_response_alg, m.userinfo_encrypted_response_enc)?
+    let out = serotype.core.HttpResponse { status: 200 }
+    if m.userinfo_signed_response_alg is .Some(name) {
+        w.str("iss", c.issuer)
+        w.str("aud", client.client_id)
+        let alg = serotype.jose.JwsAlg.parse(name) catch { e => fail jose_failure(e) }
+        out = jwt_response(protect(server, client, w.finish(), alg, encryption, mut rng)?)
+    } else if encryption is .Some(e) { out = jwt_response(encrypt_plain(client, w.finish(), e, mut rng)?) } else { out = serotype.core.HttpResponse.json(200, w.finish()) }
+    add_next_nonce(c, mut out, now)
+    out
+}
+
+priv fn jwt_response(token: str) -> serotype.core.HttpResponse {
+    let out = serotype.core.HttpResponse { status: 200, headers: [serotype.core.Header { name: "Content-Type", value: "application/jwt" }], body: std.bytes.of_str(token) }
+    out.set_no_store()
+    out
+}

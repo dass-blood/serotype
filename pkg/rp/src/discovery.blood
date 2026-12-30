@@ -1,0 +1,62 @@
+/// Finding a provider: WebFinger, its metadata, and its keys.
+namespace serotype.rp
+
+/// The metadata request for `issuer` (OpenID Connect Discovery §4.1).
+pub fn build_discovery_request(config: Config, issuer: str) -> serotype.core.HttpRequest fails { RpError } {
+    let url = serotype.core.discovery_url(issuer, config.allow_insecure_loopback) catch { e => fail core_error(e) }
+    json_get(url)
+}
+
+priv fn json_get(url: str) -> serotype.core.HttpRequest {
+    serotype.core.HttpRequest { method: .Get, url: url.clone(), headers: [serotype.core.Header { name: "Accept", value: "application/json" }] }
+}
+
+/// The metadata of `issuer`, which the document must name byte for byte (§4.3).
+pub fn accept_discovery_response(config: Config, issuer: str, resp: serotype.core.HttpResponse) -> serotype.core.ProviderMetadata fails { RpError } {
+    if resp.status != 200 { fail .Http(resp.status) }
+    serotype.core.ProviderMetadata.accept(resp.body, issuer, config.allow_insecure_loopback) catch { e => fail core_error(e) }
+}
+
+/// The WebFinger request that finds the issuer of a user such as `joe@example.com` or
+/// `https://example.com/joe`. It uses `http` only for a loopback host in development.
+pub fn build_webfinger_request(config: Config, identifier: str) -> serotype.core.HttpRequest fails { RpError } {
+    let target = serotype.core.WebFingerTarget.parse(identifier) catch { e => fail core_error(e) }
+    let url = target.url()
+    let host = target.host[..target.host.rfind(":") ?? target.host.len()].clone()
+    if config.allow_insecure_loopback && (serotype.core.is_loopback_host(host) || serotype.core.is_loopback_host(target.host)) { url = "http://${url["https://".len()..]}" }
+    serotype.core.HttpRequest { method: .Get, url, headers: [serotype.core.Header { name: "Accept", value: "application/jrd+json" }] }
+}
+
+/// The issuer the answer names. It is a hint: only the issuer's own metadata confirms it.
+pub fn accept_webfinger_response(config: Config, resp: serotype.core.HttpResponse) -> str fails { RpError } {
+    if resp.status != 200 { fail .Http(resp.status) }
+    try { serotype.core.Jrd.parse(resp.body)?.issuer(config.allow_insecure_loopback)? } catch { e => fail core_error(e) }
+}
+
+pub fn build_jwks_request(meta: serotype.core.ProviderMetadata) -> serotype.core.HttpRequest fails { RpError } {
+    let .Some(url) = meta.jwks_uri else { fail .NotAllowed("the provider has no jwks_uri") }
+    json_get(url)
+}
+
+/// Replaces the cached keys. The old ones stay when the response is unusable, and so does the
+/// cooldown. A set with a private or symmetric key in it is refused whole: its owner has a leak, and
+/// nothing signed by those keys means anything.
+pub fn JwksCache.accept_response(mut c: JwksCache, resp: serotype.core.HttpResponse, now: i64) fails { RpError } {
+    c.attempted_at = .Some(now)
+    if resp.status != 200 { fail .Http(resp.status) }
+    let jwks = try {
+        let doc = serotype.jose.json_object(resp.body)?
+        if doc.get_view("keys") is .Some(keys) {
+            for i in 0..keys.len() {
+                if keys.at_view(i) is .Some(k) && serotype.jose.jwk_value_is_private(k) { fail serotype.jose.JoseError.InvalidKey("private key in a public key set") }
+            }
+        }
+        serotype.jose.Jwks.from_value(doc)?
+    } catch { e => fail .Core(.Jose(e)) }
+    if jwks.keys.is_empty() { fail missing("usable key in the key set") }
+    c.jwks = jwks
+    c.fetched_at = .Some(now)
+}
+
+/// Notes a fetch that got no response at all, so the cooldown covers it too.
+pub fn JwksCache.note_failure(mut c: JwksCache, now: i64) { c.attempted_at = .Some(now) }

@@ -1,0 +1,265 @@
+/// Protocol errors: every registered `error` code of OAuth 2.0, OpenID Connect and the extensions this
+/// library implements, with their JSON form. Errors that never cross the wire are `OidcError`.
+namespace serotype.core
+
+@derive(Eq)
+pub enum ErrorCode {
+    // OAuth 2.0 (RFC 6749 §4.1.2.1, §5.2).
+    InvalidRequest
+    UnauthorizedClient
+    AccessDenied
+    UnsupportedResponseType
+    InvalidScope
+    ServerError
+    TemporarilyUnavailable
+    InvalidClient
+    InvalidGrant
+    UnsupportedGrantType
+    // OpenID Connect Core §3.1.2.6 and Unmet Authentication Requirements.
+    InteractionRequired
+    LoginRequired
+    AccountSelectionRequired
+    ConsentRequired
+    InvalidRequestUri
+    InvalidRequestObject
+    RequestNotSupported
+    RequestUriNotSupported
+    RegistrationNotSupported
+    UnmetAuthenticationRequirements
+    // RFC 6750, RFC 9470.
+    InvalidToken
+    InsufficientScope
+    InsufficientUserAuthentication
+    // DPoP (RFC 9449).
+    UseDpopNonce
+    InvalidDpopProof
+    // Device authorization (RFC 8628), shared with CIBA.
+    AuthorizationPending
+    SlowDown
+    ExpiredToken
+    // CIBA Core §11 and §13.
+    ExpiredLoginHintToken
+    UnknownUserId
+    MissingUserCode
+    InvalidUserCode
+    InvalidBindingMessage
+    TransactionFailed
+    // Dynamic registration (RFC 7591).
+    InvalidRedirectUri
+    InvalidClientMetadata
+    InvalidSoftwareStatement
+    UnapprovedSoftwareStatement
+    // Revocation (RFC 7009), resource indicators (RFC 8707), rich authorization requests (RFC 9396).
+    UnsupportedTokenType
+    InvalidTarget
+    InvalidAuthorizationDetails
+    /// A code this package does not know, kept as received.
+    Other { code: str }
+}
+
+/// Every code except `Other`.
+pub const ERROR_CODES: [ErrorCode; 41] = [
+    ErrorCode.InvalidRequest, ErrorCode.UnauthorizedClient, ErrorCode.AccessDenied, ErrorCode.UnsupportedResponseType,
+    ErrorCode.InvalidScope, ErrorCode.ServerError, ErrorCode.TemporarilyUnavailable, ErrorCode.InvalidClient,
+    ErrorCode.InvalidGrant, ErrorCode.UnsupportedGrantType, ErrorCode.InteractionRequired, ErrorCode.LoginRequired,
+    ErrorCode.AccountSelectionRequired, ErrorCode.ConsentRequired, ErrorCode.InvalidRequestUri, ErrorCode.InvalidRequestObject,
+    ErrorCode.RequestNotSupported, ErrorCode.RequestUriNotSupported, ErrorCode.RegistrationNotSupported, ErrorCode.UnmetAuthenticationRequirements,
+    ErrorCode.InvalidToken, ErrorCode.InsufficientScope, ErrorCode.InsufficientUserAuthentication, ErrorCode.UseDpopNonce,
+    ErrorCode.InvalidDpopProof, ErrorCode.AuthorizationPending, ErrorCode.SlowDown, ErrorCode.ExpiredToken,
+    ErrorCode.ExpiredLoginHintToken, ErrorCode.UnknownUserId, ErrorCode.MissingUserCode, ErrorCode.InvalidUserCode,
+    ErrorCode.InvalidBindingMessage, ErrorCode.TransactionFailed, ErrorCode.InvalidRedirectUri, ErrorCode.InvalidClientMetadata,
+    ErrorCode.InvalidSoftwareStatement, ErrorCode.UnapprovedSoftwareStatement, ErrorCode.UnsupportedTokenType, ErrorCode.InvalidTarget,
+    ErrorCode.InvalidAuthorizationDetails,
+]
+
+/// The value of the `error` parameter.
+pub fn ErrorCode.name(c: ErrorCode) -> str {
+    match c {
+        .InvalidRequest => "invalid_request"
+        .UnauthorizedClient => "unauthorized_client"
+        .AccessDenied => "access_denied"
+        .UnsupportedResponseType => "unsupported_response_type"
+        .InvalidScope => "invalid_scope"
+        .ServerError => "server_error"
+        .TemporarilyUnavailable => "temporarily_unavailable"
+        .InvalidClient => "invalid_client"
+        .InvalidGrant => "invalid_grant"
+        .UnsupportedGrantType => "unsupported_grant_type"
+        .InteractionRequired => "interaction_required"
+        .LoginRequired => "login_required"
+        .AccountSelectionRequired => "account_selection_required"
+        .ConsentRequired => "consent_required"
+        .InvalidRequestUri => "invalid_request_uri"
+        .InvalidRequestObject => "invalid_request_object"
+        .RequestNotSupported => "request_not_supported"
+        .RequestUriNotSupported => "request_uri_not_supported"
+        .RegistrationNotSupported => "registration_not_supported"
+        .UnmetAuthenticationRequirements => "unmet_authentication_requirements"
+        .InvalidToken => "invalid_token"
+        .InsufficientScope => "insufficient_scope"
+        .InsufficientUserAuthentication => "insufficient_user_authentication"
+        .UseDpopNonce => "use_dpop_nonce"
+        .InvalidDpopProof => "invalid_dpop_proof"
+        .AuthorizationPending => "authorization_pending"
+        .SlowDown => "slow_down"
+        .ExpiredToken => "expired_token"
+        .ExpiredLoginHintToken => "expired_login_hint_token"
+        .UnknownUserId => "unknown_user_id"
+        .MissingUserCode => "missing_user_code"
+        .InvalidUserCode => "invalid_user_code"
+        .InvalidBindingMessage => "invalid_binding_message"
+        .TransactionFailed => "transaction_failed"
+        .InvalidRedirectUri => "invalid_redirect_uri"
+        .InvalidClientMetadata => "invalid_client_metadata"
+        .InvalidSoftwareStatement => "invalid_software_statement"
+        .UnapprovedSoftwareStatement => "unapproved_software_statement"
+        .UnsupportedTokenType => "unsupported_token_type"
+        .InvalidTarget => "invalid_target"
+        .InvalidAuthorizationDetails => "invalid_authorization_details"
+        .Other(code) => code.clone()
+    }
+}
+
+impl Show for ErrorCode {
+    fn show(x: Self, mut s: str) { s.push(x.name()) }
+}
+
+pub fn ErrorCode.parse(name: str) -> ErrorCode {
+    for c in ERROR_CODES {
+        if c.name() == name { return c.clone() }
+    }
+    .Other(name.clone())
+}
+
+/// The status of a direct response carrying this code. Authorization responses are redirects and
+/// ignore it.
+pub fn ErrorCode.http_status(c: ErrorCode) -> u16 {
+    match c {
+        .InvalidClient | .InvalidToken | .InsufficientUserAuthentication => 401
+        .InsufficientScope => 403
+        .ServerError => 500
+        .TemporarilyUnavailable => 503
+        _ => 400
+    }
+}
+
+/// An error to send to, or received from, the other party. The text is public: put nothing in it
+/// that the other side must not read.
+@derive(Eq)
+pub struct OAuthError { pub code: ErrorCode, pub description: Option<str> = .None, pub uri: Option<str> = .None }
+
+pub fn OAuthError.new(move code: ErrorCode, description: str) -> OAuthError {
+    OAuthError { code, description: .Some(printable(description)) }
+}
+
+impl Show for OAuthError {
+    fn show(x: Self, mut s: str) {
+        s.push(x.code.name())
+        if x.description is .Some(d) { s.push(": $d") }
+    }
+}
+
+/// RFC 6749 §5.2 limits `error_description` to printable ASCII without `"` and `\`; anything else
+/// becomes `?`, except that a double quote becomes a single one.
+priv fn printable(text: str) -> str {
+    let out = ""
+    for c in std.bytes.of_str(text) {
+        if c == '"' { out.push("'") } else if c < 0x20 || c > 0x7e || c == '\\' { out.push("?") } else { out.push_byte(c) }
+    }
+    out
+}
+
+/// `{"error":...,"error_description":...,"error_uri":...}` (RFC 6749 §5.2).
+pub fn OAuthError.to_json(e: OAuthError) -> str {
+    let w = serotype.jose.JsonWriter.new()
+    w.str("error", e.code.name())
+    w.opt_str("error_description", e.description)
+    w.opt_str("error_uri", e.uri)
+    w.finish()
+}
+
+/// Reads an error response body. Fails when it is not one.
+pub fn OAuthError.parse(body: [u8]) -> OAuthError fails { OidcError } {
+    let v = json_doc(body)?
+    let .Some(code) = str_field(v, "error")? else { fail .Missing("error") }
+    OAuthError { code: ErrorCode.parse(code), description: str_field(v, "error_description")?, uri: str_field(v, "error_uri")? }
+}
+
+/// The parameters of an error in a query or fragment (RFC 6749 §4.1.2.1), with the `iss` of
+/// RFC 9207 when given.
+pub fn OAuthError.to_params(e: OAuthError, state: Option<str>, iss: Option<str>) -> Params {
+    let p = Params.new()
+    p.add("error", e.code.name())
+    p.add_opt("error_description", e.description)
+    p.add_opt("error_uri", e.uri)
+    p.add_opt("state", state)
+    p.add_opt("iss", iss)
+    p
+}
+
+/// A local failure: a message that does not parse, or one that is not what this side required.
+@derive(Eq)
+pub enum OidcError {
+    Jose { error: serotype.jose.JoseError }
+    /// The other party answered with a protocol error.
+    OAuth { error: OAuthError }
+    Malformed { what: str }
+    Missing { name: str }
+    Invalid { name: str }
+    /// Not an acceptable `https` URL.
+    BadUrl { name: str }
+    IssuerMismatch
+    HashMismatch
+    Unsupported { what: str }
+}
+
+pub fn OidcError.message(e: OidcError) -> str {
+    match e {
+        .Jose(error) => error.message()
+        .OAuth(error) => "$error"
+        .Malformed(what) => "malformed $what"
+        .Missing(name) => "missing $name"
+        .Invalid(name) => "invalid $name"
+        .BadUrl(name) => "$name is not an acceptable URL"
+        .IssuerMismatch => "issuer mismatch"
+        .HashMismatch => "hash mismatch"
+        .Unsupported(what) => "unsupported: $what"
+    }
+}
+
+impl Show for OidcError {
+    fn show(x: Self, mut s: str) { s.push(x.message()) }
+}
+
+/// The protocol error a server answers with when `e` was the client's doing.
+pub fn OidcError.to_oauth(e: OidcError, move code: ErrorCode) -> OAuthError {
+    if e is .OAuth(error) { return error.clone() }
+    OAuthError.new(move code, e.message())
+}
+
+// JSON helpers shared by the document codecs of this package.
+
+priv fn json_doc(body: [u8]) -> std.json.Value fails { OidcError } {
+    try { serotype.jose.json_object(body)? } catch { e => fail .Jose(e) }
+}
+
+priv fn str_field(v: std.json.Value, name: str) -> Option<str> fails { OidcError } {
+    try { serotype.jose.member_str(v, name)? } catch { serotype.jose.BadMember { .. } => fail .Invalid(name.clone()) }
+}
+
+priv fn bool_field(v: std.json.Value, name: str) -> Option<bool> fails { OidcError } {
+    try { serotype.jose.member_bool(v, name)? } catch { serotype.jose.BadMember { .. } => fail .Invalid(name.clone()) }
+}
+
+priv fn uint_field(v: std.json.Value, name: str) -> Option<u64> fails { OidcError } {
+    try { serotype.jose.member_u64(v, name)? } catch { serotype.jose.BadMember { .. } => fail .Invalid(name.clone()) }
+}
+
+priv fn date_field(v: std.json.Value, name: str) -> Option<i64> fails { OidcError } {
+    try { serotype.jose.member_date(v, name)? } catch { serotype.jose.BadMember { .. } => fail .Invalid(name.clone()) }
+}
+
+/// An array of strings; empty when absent.
+priv fn list_field(v: std.json.Value, name: str) -> Vec<str> fails { OidcError } {
+    try { serotype.jose.member_strs(v, name)? ?? [] } catch { serotype.jose.BadMember { .. } => fail .Invalid(name.clone()) }
+}

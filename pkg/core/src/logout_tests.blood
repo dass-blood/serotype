@@ -1,0 +1,109 @@
+namespace serotype.core
+
+test "RP-initiated logout: build, parse, redirect" {
+    let r = LogoutRequest { id_token_hint: .Some("a.b.c"), client_id: .Some("c1"), post_logout_redirect_uri: .Some("https://rp.example/bye?x=1"), state: .Some("s&t"), logout_hint: .Some("joe"), ui_locales: ["fr", "en"] }
+    let url = r.url("https://op.example/logout?t=1")
+    assert url.starts_with("https://op.example/logout?t=1&id_token_hint=a.b.c&logout_hint=joe&client_id=c1&") && url.contains("&state=s%26t&ui_locales=fr%20en")
+    let back = LogoutRequest.parse(HttpRequest.get(url).query()?)?
+    assert back.to_params().to_query() == r.to_params().to_query() && back.ui_locales == ["fr", "en"]
+    assert back.redirect(["https://rp.example/bye?x=1"]) == .Some("https://rp.example/bye?x=1&state=s%26t")
+    for other in ["https://rp.example/bye", "https://rp.example/bye?x=1&", "https://RP.example/bye?x=1"] { assert back.redirect([other.clone()]).is_none() }
+    assert LogoutRequest {}.redirect(["https://rp.example"]).is_none()
+    assert (try { LogoutRequest.parse(outer([param("post_logout_redirect_uri", "https://evil.example")]))? }) is .Err(OAuthError { code: .InvalidRequest, .. })
+}
+
+test "id_token_hint: expired is fine, foreign is not" {
+    let key = ec_key(1)?
+    let hint = forged("{\"iss\":\"$OP\",\"sub\":\"u\",\"aud\":\"c1\",\"exp\":1000,\"iat\":900}", "JWT", key)?
+    assert verify_id_token_hint(hint, key, OP, .Some("c1"), [.ES256])?.sub == .Some("u")
+    assert (try { verify_id_token_hint(hint, key, OP, .Some("c2"), [.ES256])? }) is .Err(_)
+    assert (try { verify_id_token_hint(hint, key, "https://evil.example", .None, [.ES256])? }) is .Err(_)
+    let wrong_key = ec_key(2)?
+    assert (try { verify_id_token_hint(hint, wrong_key, OP, .None, [.ES256])? }) is .Err(_)
+    let logout = forged("{\"iss\":\"$OP\",\"sub\":\"u\",\"aud\":\"c1\"}", LOGOUT_TOKEN_TYP, key)?
+    assert (try { verify_id_token_hint(logout, key, OP, .None, [.ES256])? }) is .Err(_)
+}
+
+test "front-channel logout: URL, frames and matching" {
+    let s = SessionRef { issuer: OP, sid: "a&b" }
+    let url = frontchannel_logout_url("https://rp.example/fc?t=1", .Some(s.clone()))?
+    assert url == "https://rp.example/fc?t=1&iss=https%3A%2F%2Fop.example&sid=a%26b" && frontchannel_logout_url("https://rp.example/fc", .None)? == "https://rp.example/fc"
+    let html = frontchannel_logout_html([url.clone(), "https://two.example/'x'"])?
+    assert html.contains("src=\"https://rp.example/fc?t=1&amp;iss=") && html.contains("https://two.example/&#39;x&#39;") && html.split("sandbox=").len() == 3
+    for bad in ["javascript:alert(1)", "https://x.example/\"><script>", "data:text/html,x"] {
+        assert (try { frontchannel_logout_html([bad.clone()])? }) is .Err(.BadUrl(_))
+        assert (try { frontchannel_logout_url(bad, .None)? }) is .Err(.BadUrl(_))
+    }
+    assert frontchannel_logout_applies(HttpRequest.get(url).query()?, s)? && frontchannel_logout_applies(outer([]), s)?
+    assert !frontchannel_logout_applies(outer([param("iss", OP), param("sid", "other")]), s)? && !frontchannel_logout_applies(outer([param("iss", "https://evil.example"), param("sid", "a&b")]), s)?
+    for one in [param("iss", OP), param("sid", "a&b")] { assert (try { frontchannel_logout_applies(outer([one.clone()]), s)? }) is .Err(_) }
+}
+
+priv fn logout_policy() -> LogoutTokenPolicy { LogoutTokenPolicy { issuer: OP, client_id: "c1", allowed_algs: [.ES256], now_epoch: NOW } }
+
+test "logout token: round trip" {
+    let key = ec_key(1)?
+    for (sub, sid) in [(Option.Some("u"), Option.Some("s")), (Option.Some("u"), Option<str>.None), (Option<str>.None, Option.Some("s"))] {
+        let token = LogoutToken { issuer: OP, client_id: "c1", sub: sub.clone(), sid: sid.clone(), jti: "j1", issued_at: NOW }.sign(.ES256, key)?
+        assert serotype.jose.jws_unverified_header(token, serotype.jose.DEFAULT_MAX_TOKEN)?.typ == .Some("logout+jwt")
+        let t = verify_logout_token(token, key, logout_policy())?
+        assert t.sub == sub && t.sid == sid && t.jti == "j1" && t.issued_at == NOW && t.lifetime_secs == 120
+    }
+    assert (try { LogoutToken { issuer: OP, client_id: "c1", jti: "j", issued_at: NOW }.sign(.ES256, key)? }) is .Err(.Missing(_))
+    assert (try { LogoutToken { issuer: OP, client_id: "c1", sub: .Some("u"), jti: "", issued_at: NOW }.sign(.ES256, key)? }) is .Err(.Missing(_))
+}
+
+test "logout token: nonce, events and required claims" {
+    let key = ec_key(1)?
+    let base = "\"iss\":\"$OP\",\"aud\":\"c1\",\"iat\":$NOW,\"exp\":${NOW + 60}"
+    let events = "\"events\":{\"$BACKCHANNEL_LOGOUT_EVENT\":{}}"
+    let _ = verify_logout_token(forged("{$base,$events,\"jti\":\"j\",\"sub\":\"u\"}", LOGOUT_TOKEN_TYP, key)?, key, logout_policy())?
+    for (claims, want) in [
+        ("{$base,$events,\"jti\":\"j\",\"sub\":\"u\",\"nonce\":\"n\"}", OidcError.Invalid("nonce")),
+        ("{$base,$events,\"jti\":\"j\",\"sub\":\"u\",\"nonce\":null}", OidcError.Invalid("nonce")),
+        ("{$base,\"jti\":\"j\",\"sub\":\"u\"}", OidcError.Missing("events")),
+        ("{$base,\"events\":{},\"jti\":\"j\",\"sub\":\"u\"}", OidcError.Invalid("events")),
+        ("{$base,\"events\":[\"$BACKCHANNEL_LOGOUT_EVENT\"],\"jti\":\"j\",\"sub\":\"u\"}", OidcError.Invalid("events")),
+        ("{$base,\"events\":{\"$BACKCHANNEL_LOGOUT_EVENT\":true},\"jti\":\"j\",\"sub\":\"u\"}", OidcError.Invalid("events")),
+        ("{$base,$events,\"jti\":\"j\"}", OidcError.Missing("sub or sid")),
+        ("{$base,$events,\"sub\":\"u\"}", OidcError.Missing("jti")),
+        ("{$base,$events,\"sub\":\"u\",\"jti\":\"\"}", OidcError.Missing("jti")),
+        ("{$base,$events,\"jti\":\"j\",\"sid\":7}", OidcError.Invalid("sid")),
+    ] {
+        let token = forged(claims, LOGOUT_TOKEN_TYP, key)?
+        assert (try { verify_logout_token(token, key, logout_policy())? }) is .Err(e) && e == want
+    }
+}
+
+test "logout token: issuer, audience, time, type and key" {
+    let key = ec_key(1)?
+    let token = LogoutToken { issuer: OP, client_id: "c1", sub: .Some("u"), jti: "j", issued_at: NOW }.sign(.ES256, key)?
+    let (issuer, client, late, early, alg) = (logout_policy(), logout_policy(), logout_policy(), logout_policy(), logout_policy())
+    issuer.issuer = "https://evil.example"
+    client.client_id = "c2"
+    late.now_epoch = NOW + 181
+    early.now_epoch = NOW - 61
+    alg.allowed_algs = [.RS256]
+    for p in [issuer, client, late, early, alg] { assert (try { verify_logout_token(token, key, p)? }) is .Err(.Jose(_)) }
+    let wrong_key = ec_key(2)?
+    assert (try { verify_logout_token(token, wrong_key, logout_policy())? }) is .Err(.Jose(_))
+    let rest = "\"iss\":\"$OP\",\"aud\":\"c1\",\"sub\":\"u\",\"jti\":\"j\",\"events\":{\"$BACKCHANNEL_LOGOUT_EVENT\":{}}"
+    let stale = forged("{$rest,\"iat\":${NOW - 1000},\"exp\":${NOW + 60}}", LOGOUT_TOKEN_TYP, key)?
+    let undated = forged("{$rest,\"exp\":${NOW + 60}}", LOGOUT_TOKEN_TYP, key)?
+    let endless = forged("{$rest,\"iat\":$NOW}", LOGOUT_TOKEN_TYP, key)?
+    let untyped = forged("{$rest,\"iat\":$NOW,\"exp\":${NOW + 60}}", "JWT", key)?
+    for t in [stale, undated, endless.clone(), untyped.clone()] { assert (try { verify_logout_token(t, key, logout_policy())? }) is .Err(.Jose(_)) }
+    let old = logout_policy()
+    old.require_typ = false
+    old.require_exp = false
+    let _ = verify_logout_token(untyped, key, old)?
+    let _ = verify_logout_token(endless, key, old)?
+    let none = serotype.jose.jws_unsigned_compact(serotype.jose.JwsHeader { alg: .None, typ: .Some(LOGOUT_TOKEN_TYP) }, std.bytes.of_str("{$rest,\"iat\":$NOW,\"exp\":${NOW + 60}}"))?
+    assert (try { verify_logout_token(none, key, logout_policy())? }) is .Err(.Jose(_))
+}
+
+test "back-channel logout answers" {
+    let ok = backchannel_logout_response(.None)
+    let bad = backchannel_logout_response(.Some(OAuthError.new(.InvalidRequest, "bad token")))
+    assert ok.status == 200 && ok.is_no_store() && bad.status == 400 && bad.is_no_store()
+}

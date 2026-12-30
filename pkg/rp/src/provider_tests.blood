@@ -1,0 +1,142 @@
+/// Finding a provider, its keys, and what it says about logout.
+namespace serotype.rp
+
+test "discovery: the document must be the issuer's own" {
+    let doc = provider().to_json()
+    assert build_discovery_request(client(), ISSUER)?.url == "$ISSUER/.well-known/openid-configuration" && build_discovery_request(client(), "$ISSUER/a/b")?.url == "$ISSUER/a/b/.well-known/openid-configuration"
+    assert accept_discovery_response(client(), ISSUER, json(200, doc))?.token_endpoint == .Some("$ISSUER/token")
+    for issuer in ["$ISSUER/", "https://OP.example", "https://evil.example"] { assert (try { accept_discovery_response(client(), issuer, json(200, doc))? }) is .Err(.Core(_)) }
+    assert (try { accept_discovery_response(client(), ISSUER, json(404, doc))? }) is .Err(.Http(404)) && (try { accept_discovery_response(client(), ISSUER, json(302, doc))? }) is .Err(.Http(302))
+    assert (try { accept_discovery_response(client(), ISSUER, json(200, "{}"))? }) is .Err(_)
+    assert (try { build_discovery_request(client(), "http://op.example")? }) is .Err(_) && (try { build_discovery_request(client(), "http://localhost:8080")? }) is .Err(_)
+    let dev = client()
+    dev.allow_insecure_loopback = true
+    assert build_discovery_request(dev, "http://localhost:8080")?.url == "http://localhost:8080/.well-known/openid-configuration" && (try { build_discovery_request(dev, "http://op.example")? }) is .Err(_)
+}
+
+test "WebFinger" {
+    let req = build_webfinger_request(client(), "alice@op.example")?
+    assert req.url.starts_with("https://op.example/.well-known/webfinger?") && req.url.contains("resource=acct%3Aalice%40op.example") && req.url.contains("rel=http%3A%2F%2Fopenid.net%2Fspecs%2Fconnect%2F1.0%2Fissuer")
+    let dev = client()
+    dev.allow_insecure_loopback = true
+    assert build_webfinger_request(dev, "alice@localhost:8080")?.url.starts_with("http://localhost:8080/") && build_webfinger_request(client(), "alice@localhost:8080")?.url.starts_with("https://")
+    let jrd = "{\"subject\":\"acct:alice@op.example\",\"links\":[{\"rel\":\"http://openid.net/specs/connect/1.0/issuer\",\"href\":\"$ISSUER\"}]}"
+    assert accept_webfinger_response(client(), json(200, jrd))? == ISSUER
+    for bad in ["{}", "{\"links\":[]}", jrd.replace("https://op", "http://op")] { assert (try { accept_webfinger_response(client(), json(200, bad))? }) is .Err(_) }
+    assert (try { accept_webfinger_response(client(), json(404, jrd))? }) is .Err(.Http(404))
+}
+
+test "the key cache: when to fetch, and what to keep" {
+    let c = JwksCache.new()
+    let body = op_jwks()?.to_public_json()?
+    let kid = op_key()?.kid.clone()
+    assert c.needs_refresh(.None, NOW)
+    c.accept_response(json(200, body), NOW)?
+    assert !c.needs_refresh(kid, NOW + 5000) && !c.needs_refresh(.None, NOW + 5000) && c.needs_refresh(kid, NOW + 86_400)
+    // An unknown key: once a minute at most.
+    assert !c.needs_refresh(.Some("new"), NOW + 59) && c.needs_refresh(.Some("new"), NOW + 60)
+    c.note_failure(NOW + 60)
+    assert !c.needs_refresh(.Some("new"), NOW + 119) && c.needs_refresh(.Some("new"), NOW + 120)
+    // A clock that went back does not open the gate.
+    assert !c.needs_refresh(.Some("new"), NOW - 1000)
+    let missed = RpError.Core(.Jose(.NoMatchingKey))
+    assert c.needs_refresh_after(missed, NOW + 120) && !c.needs_refresh_after(missed, NOW + 100) && !c.needs_refresh_after(.StateMismatch, NOW + 120)
+    let private = serotype.jose.Jwks.new([op_key()?]).keys[0].to_private_json()
+    for bad in ["", "{}", "{\"keys\":[]}", "{\"keys\":[$private]}", "{\"keys\":[{\"kty\":\"oct\",\"k\":\"AAAA\"}]}"] {
+        assert (try { c.accept_response(json(200, bad), NOW + 200)? }) is .Err(_)
+        assert c.jwks.keys.len() == 1 && c.fetched_at == .Some(NOW) && c.attempted_at == .Some(NOW + 200)
+    }
+    assert (try { c.accept_response(json(500, body), NOW + 300)? }) is .Err(.Http(500))
+    assert token_kid(id_token([])?) == kid && token_kid("junk").is_none()
+}
+
+test "the replay cache" {
+    let c = JtiReplayCache.new(map_key(), 2)
+    assert c.consume("a", NOW + 10, NOW) && !c.consume("a", NOW + 10, NOW + 9) && c.consume("b", NOW + 20, NOW)
+    // Full of live tokens: nothing more is accepted, and nothing is forgotten.
+    assert !c.consume("c", NOW + 20, NOW) && !c.consume("a", NOW + 10, NOW) && c.len() == 2
+    assert c.consume("c", NOW + 20, NOW + 10) && c.len() == 2 && !c.consume("b", NOW + 20, NOW + 10)
+    c.prune(NOW + 20)
+    assert c.len() == 0
+}
+
+priv fn logout_claims(changes: Vec<(str, str)>) -> str {
+    let all: Vec<(str, str)> = [("sid", "\"s1\""), ("jti", "\"j1\""), ("events", "{\"http://schemas.openid.net/event/backchannel-logout\":{}}")]
+    for x in changes { all.push(x.clone()) }
+    claims_with(all)
+}
+
+priv fn logout_token(changes: Vec<(str, str)>) -> str fails { serotype.jose.JoseError } {
+    serotype.jose.jws_sign_compact(serotype.jose.JwsHeader { alg: .ES256, typ: .Some("logout+jwt") }, std.bytes.of_str(logout_claims(changes)), op_key()?)?
+}
+
+priv fn logout_call(token: str) -> serotype.core.HttpRequest {
+    let form = serotype.core.Params.new()
+    form.add("logout_token", token)
+    serotype.core.HttpRequest.post_form("https://rp.example/backchannel", form)
+}
+
+test "back-channel logout: good once, and nothing else passes for it" {
+    let keys = op_jwks()?
+    let seen = JtiReplayCache.new(map_key(), 100)
+    let good = logout_call(logout_token([])?)
+    let s = verify_backchannel_logout(client(), provider(), keys, mut seen, good, NOW)?
+    assert s.sub == .Some("alice") && s.sid == .Some("s1")
+    assert (try { verify_backchannel_logout(client(), provider(), keys, mut seen, good, NOW + 30)? }) is .Err(.Replayed)
+    for change in [("nonce", "\"n\""), ("events", "{}"), ("events", ""), ("jti", ""), ("iss", "\"https://evil.example\""), ("aud", "\"c2\""), ("iat", ""), ("iat", "${NOW - 5000}"), ("exp", "${NOW - 100}")] {
+        let changes: Vec<(str, str)> = [("jti", "\"j2\""), change.clone()]
+        let call = logout_call(logout_token(changes)?)
+        assert (try { verify_backchannel_logout(client(), provider(), keys, mut seen, call, NOW)? }) is .Err(_)
+    }
+    // Without a type, only for a client that says its provider leaves it out.
+    let untyped = logout_call(signed(logout_claims([("jti", "\"j5\"")]))?)
+    assert (try { verify_backchannel_logout(client(), provider(), keys, mut seen, untyped, NOW)? }) is .Err(_)
+    let lenient = client()
+    lenient.require_logout_token_typ = false
+    assert verify_backchannel_logout(lenient, provider(), keys, mut seen, untyped, NOW)?.sid == .Some("s1")
+    // An ID Token is not a logout token, whatever the client accepts.
+    let other_kind = logout_call(id_token([("sid", "\"s1\""), ("jti", "\"j3\"")])?)
+    assert (try { verify_backchannel_logout(client(), provider(), keys, mut seen, other_kind, NOW)? }) is .Err(_) && (try { verify_backchannel_logout(lenient, provider(), keys, mut seen, other_kind, NOW)? }) is .Err(_)
+    let forged = serotype.jose.jwt_sign(serotype.jose.JwsHeader { alg: .ES256, typ: .Some("logout+jwt") }, logout_claims([("jti", "\"j4\"")]), ec_key(9)?)?
+    assert (try { verify_backchannel_logout(client(), provider(), keys, mut seen, logout_call(forged), NOW)? }) is .Err(_)
+    assert (try { verify_backchannel_logout(client(), provider(), keys, mut seen, serotype.core.HttpRequest.get("https://rp.example/backchannel?logout_token=x"), NOW)? }) is .Err(.Core(.Invalid(_)))
+    assert seen.len() == 2
+    assert logout_response(.None).status == 200 && logout_response(.Some(.Replayed)).status == 400 && logout_response(.None).is_no_store()
+}
+
+test "front-channel logout: only this session, only this provider" {
+    let keys = op_jwks()?
+    let session = verify_id_token(client(), provider(), keys, id_token([("sid", "\"s1\"")])?, IdTokenRules {}, NOW)?
+    let front: fn(str) -> serotype.core.HttpRequest = { query => serotype.core.HttpRequest.get("https://rp.example/front?$query") }
+    assert verify_frontchannel_logout(provider(), session, front("iss=https%3A%2F%2Fop.example&sid=s1"), true)?
+    assert !verify_frontchannel_logout(provider(), session, front("iss=https%3A%2F%2Fop.example&sid=s2"), true)?
+    assert (try { verify_frontchannel_logout(provider(), session, front("iss=https%3A%2F%2Fevil.example&sid=s1"), true)? }) is .Err(.Core(.IssuerMismatch))
+    assert (try { verify_frontchannel_logout(provider(), session, front(""), true)? }) is .Err(.Core(.Missing(_))) && verify_frontchannel_logout(provider(), session, front(""), false)?
+    let post = front("sid=s1")
+    post.method = .Post
+    assert (try { verify_frontchannel_logout(provider(), session, post, false)? }) is .Err(.Core(.Invalid(_)))
+}
+
+test "the logout URL" {
+    let keys = op_jwks()?
+    let session = verify_id_token(client(), provider(), keys, id_token([])?, IdTokenRules {}, NOW)?
+    let url = build_logout_url(client(), provider(), .Some(session.clone()), .Some("https://rp.example/bye"), .Some("s&1"))?
+    let q = serotype.core.HttpRequest.get(url).query()?
+    assert url.starts_with("$ISSUER/logout?") && q.get("id_token_hint") == .Some(session.token) && q.get("client_id") == .Some("c1") && q.get("post_logout_redirect_uri") == .Some("https://rp.example/bye") && q.get("state") == .Some("s&1")
+    let m = provider()
+    m.end_session_endpoint = .None
+    assert (try { build_logout_url(client(), m, .None, .None, .None)? }) is .Err(.NotAllowed(_))
+}
+
+test "the configuration never shows a secret" {
+    let c = client()
+    c.client_signing_key = .Some(ec_key(3)?)
+    c.dpop_key = .Some(ec_key(4)?)
+    let shown = "$c"
+    assert shown.contains("client_secret: <REDACTED>") && !shown.contains("a client secret") && !shown.contains("\"d\"") && (try { c.validate()? }) is .Ok(_)
+    c.auth_method = .PrivateKeyJwt
+    c.client_signing_key = .None
+    assert (try { c.validate()? }) is .Err(.Core(.Missing(_)))
+    c.client_id = ""
+    assert (try { c.validate()? }) is .Err(.Core(.Missing(_)))
+}

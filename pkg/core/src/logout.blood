@@ -1,0 +1,188 @@
+/// The three logout specifications: RP-Initiated Logout 1.0, Front-Channel Logout 1.0 and Back-Channel
+/// Logout 1.0.
+namespace serotype.core
+
+// RP-Initiated Logout.
+
+pub struct LogoutRequest {
+    pub id_token_hint: Option<str> = .None
+    pub logout_hint: Option<str> = .None
+    pub client_id: Option<str> = .None
+    pub post_logout_redirect_uri: Option<str> = .None
+    pub state: Option<str> = .None
+    pub ui_locales: Vec<str> = []
+}
+
+pub fn LogoutRequest.to_params(r: LogoutRequest) -> Params {
+    let p = Params.new()
+    p.add_opt("id_token_hint", r.id_token_hint)
+    p.add_opt("logout_hint", r.logout_hint)
+    p.add_opt("client_id", r.client_id)
+    p.add_opt("post_logout_redirect_uri", r.post_logout_redirect_uri)
+    p.add_opt("state", r.state)
+    p.add_list("ui_locales", r.ui_locales)
+    p
+}
+
+/// The URL to send the browser to. Prefer a form POST of `to_params` when there is an
+/// `id_token_hint`, which would otherwise land in logs.
+pub fn LogoutRequest.url(r: LogoutRequest, end_session_endpoint: str) -> str { append_query(end_session_endpoint, r.to_params()) }
+
+/// Reads a logout request on the provider's side. A `post_logout_redirect_uri` without anything that
+/// identifies the client is refused, because it could not be checked against a registration.
+pub fn LogoutRequest.parse(p: Params) -> LogoutRequest fails { OAuthError } {
+    let r = LogoutRequest {
+        id_token_hint: p.get("id_token_hint"), logout_hint: p.get("logout_hint"), client_id: p.get("client_id"),
+        post_logout_redirect_uri: p.get("post_logout_redirect_uri"), state: p.get("state"),
+    }
+    for l in (p.get("ui_locales") ?? "").split(" ") {
+        if !l.is_empty() { r.ui_locales.push(l.clone()) }
+    }
+    if r.post_logout_redirect_uri.is_some() && r.client_id.is_none() && r.id_token_hint.is_none() { fail bad_request("post_logout_redirect_uri needs a client_id or id_token_hint") }
+    r
+}
+
+/// Where to go after logout: the requested URI with `state`, if it is exactly one the client
+/// registered; otherwise nowhere.
+pub fn LogoutRequest.redirect(r: LogoutRequest, registered: Vec<str>) -> Option<str> {
+    let .Some(uri) = r.post_logout_redirect_uri else { return .None }
+    if !registered.contains(uri) { return .None }
+    let p = Params.new()
+    p.add_opt("state", r.state)
+    .Some(append_query(uri, p))
+}
+
+/// Checks an `id_token_hint`: signature and issuer, but not expiry, since the session outlives its ID
+/// Token. With `client_id`, the token must have been issued to that client.
+pub fn verify_id_token_hint<K: serotype.jose.KeySource>(token: str, keys: K, issuer: str, client_id: Option<str>, allowed_algs: Vec<serotype.jose.JwsAlg>) -> serotype.jose.JwtClaims fails { OAuthError } {
+    let policy = serotype.jose.JwsPolicy { allowed_algs: allowed_algs.clone() }
+    let claims = try {
+        let v = serotype.jose.jws_verify_compact(token, keys, policy)?
+        // A logout token names the same subject but is not an ID Token.
+        if v.header.typ is .Some(t) && !serotype.jose.media_type_eq(t, "JWT") { fail serotype.jose.JoseError.InvalidType("JWT") }
+        serotype.jose.JwtClaims.parse(v.payload)?
+    } catch { e => fail bad_request("id_token_hint: ${e.message()}") }
+    if !(claims.iss is .Some(iss) && same_issuer(iss, issuer)) { fail bad_request("id_token_hint is from another issuer") }
+    if client_id is .Some(id) && !claims.aud.contains(id) { fail bad_request("id_token_hint is for another client") }
+    claims
+}
+
+// Front-Channel Logout.
+
+/// A session at the provider, as front-channel logout names it.
+@derive(Eq)
+pub struct SessionRef { pub issuer: str, pub sid: str }
+
+/// The client's `frontchannel_logout_uri`, with `iss` and `sid` when the client asked for them. The
+/// two always travel together (Front-Channel Logout §2).
+pub fn frontchannel_logout_url(frontchannel_logout_uri: str, session: Option<SessionRef>) -> str fails { OidcError } {
+    let u = strict_url(frontchannel_logout_uri, "frontchannel_logout_uri")?
+    if !(u.scheme == "https" || u.scheme == "http") { fail .BadUrl("frontchannel_logout_uri") }
+    let p = Params.new()
+    if session is .Some(s) {
+        p.add("iss", s.issuer)
+        p.add("sid", s.sid)
+    }
+    append_query(frontchannel_logout_uri, p)
+}
+
+/// The iframes that log the user out at every client. Each is sandboxed so it cannot navigate the
+/// page or open windows; it keeps scripts and its own origin, which clients need to clear storage.
+pub fn frontchannel_logout_html(urls: Vec<str>) -> str fails { OidcError } {
+    let out = ""
+    for url in urls {
+        let u = strict_url(url, "frontchannel_logout_uri")?
+        if !(u.scheme == "https" || u.scheme == "http") { fail .BadUrl("frontchannel_logout_uri") }
+        out.push("<iframe src=\"${html_escape(url)}\" sandbox=\"allow-scripts allow-same-origin\" referrerpolicy=\"no-referrer\" hidden></iframe>\n")
+    }
+    out
+}
+
+/// The client's side: whether a front-channel request is about its current session. `iss` or `sid`
+/// alone is malformed; neither means every session of this browser. A logout that names another
+/// session must be ignored.
+pub fn frontchannel_logout_applies(p: Params, current: SessionRef) -> bool fails { OAuthError } {
+    let iss = p.get("iss")
+    let sid = p.get("sid")
+    if iss.is_none() && sid.is_none() { return true }
+    if iss.is_none() || sid.is_none() { fail bad_request("iss and sid must come together") }
+    iss is .Some(i) && sid is .Some(s) && i == current.issuer && s == current.sid
+}
+
+// Back-Channel Logout.
+
+pub const LOGOUT_TOKEN_TYP: str = "logout+jwt"
+pub const BACKCHANNEL_LOGOUT_EVENT: str = "http://schemas.openid.net/event/backchannel-logout"
+
+/// What a logout token says. At least one of `sub` and `sid` is set.
+pub struct LogoutToken {
+    pub issuer: str
+    pub client_id: str
+    pub sub: Option<str> = .None
+    pub sid: Option<str> = .None
+    pub jti: str
+    pub issued_at: i64
+    /// Back-Channel Logout §2.4 recommends at most two minutes.
+    pub lifetime_secs: i64 = 120
+}
+
+pub fn LogoutToken.sign(t: LogoutToken, alg: serotype.jose.JwsAlg, key: serotype.jose.Jwk) -> str fails { OidcError } {
+    if t.sub.is_none() && t.sid.is_none() { fail .Missing("sub or sid") }
+    if t.jti.is_empty() { fail .Missing("jti") }
+    let w = serotype.jose.JsonWriter.new()
+    w.str("iss", t.issuer)
+    w.opt_str("sub", t.sub)
+    w.str("aud", t.client_id)
+    w.int("iat", t.issued_at)
+    w.int("exp", std.i64.saturating_add(t.issued_at, t.lifetime_secs))
+    w.str("jti", t.jti)
+    w.raw("events", "{\"$BACKCHANNEL_LOGOUT_EVENT\":{}}")
+    w.opt_str("sid", t.sid)
+    try { serotype.jose.jwt_sign(serotype.jose.JwsHeader { alg, typ: .Some(LOGOUT_TOKEN_TYP), kid: key.kid.clone() }, w.finish(), key)? } catch { e => fail .Jose(e) }
+}
+
+pub struct LogoutTokenPolicy {
+    pub issuer: str
+    pub client_id: str
+    /// The algorithms of the client's ID Tokens. `none` is never accepted.
+    pub allowed_algs: Vec<serotype.jose.JwsAlg>
+    pub now_epoch: i64
+    pub clock_skew_secs: i64 = 60
+    /// Bounds the age of `iat`, and with it how long a `jti` must be remembered.
+    pub max_age_secs: i64 = 300
+    /// `typ: logout+jwt`. Clear it only for a provider that predates explicit typing.
+    pub require_typ: bool = true
+    /// Clear it only for a provider that predates the final specification.
+    pub require_exp: bool = true
+}
+
+/// Validates a logout token (Back-Channel Logout §2.6). The caller refuses a repeated `jti`, then ends
+/// the sessions of `sid`, or every session of `sub` when there is no `sid`.
+pub fn verify_logout_token<K: serotype.jose.KeySource>(token: str, keys: K, p: LogoutTokenPolicy) -> LogoutToken fails { OidcError } {
+    let policy = serotype.jose.JwtValidationPolicy {
+        allowed_algs: p.allowed_algs.clone(), now_epoch: p.now_epoch, clock_skew_secs: p.clock_skew_secs, require_exp: p.require_exp,
+        expected_issuer: .Some(p.issuer.clone()), expected_audience: .Some(p.client_id.clone()), max_age_secs: .Some(p.max_age_secs),
+        required_typ: if p.require_typ { .Some(LOGOUT_TOKEN_TYP) } else { .None },
+    }
+    let c = (serotype.jose.jwt_verify(token, keys, policy) catch { e => fail .Jose(e) }).claims
+    // A nonce would let a logout token pass as an ID Token.
+    if c.all.get_view("nonce") is .Some(_) { fail .Invalid("nonce") }
+    let .Some(events) = c.all.get_view("events") else { fail .Missing("events") }
+    let event = events.get_view(BACKCHANNEL_LOGOUT_EVENT)
+    if !events.is_object() || !(event is .Some(e) && e.is_object()) { fail .Invalid("events") }
+    let sid = str_field(c.all, "sid")?
+    if c.sub.is_none() && sid.is_none() { fail .Missing("sub or sid") }
+    let .Some(jti) = c.jti else { fail .Missing("jti") }
+    if jti.is_empty() { fail .Missing("jti") }
+    let .Some(issued_at) = c.iat else { fail .Missing("iat") }
+    LogoutToken { issuer: p.issuer.clone(), client_id: p.client_id.clone(), sub: c.sub, sid, jti, issued_at, lifetime_secs: std.i64.saturating_sub(c.exp ?? issued_at, issued_at) }
+}
+
+/// The client's answer to a back-channel logout request (§2.8): 200, or 400 with an error, and never
+/// stored either way.
+pub fn backchannel_logout_response(outcome: Option<OAuthError>) -> HttpResponse {
+    if outcome is .Some(e) { return HttpResponse.json(400, e.to_json()) }
+    let r = HttpResponse { status: 200 }
+    r.set_no_store()
+    r
+}

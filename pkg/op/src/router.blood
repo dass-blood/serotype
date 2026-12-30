@@ -1,0 +1,103 @@
+/// One entry point for every endpoint.
+namespace serotype.op
+
+/// Everything that can be asked of the provider and is answered with an `Outcome`.
+priv enum Call {
+    Request { request: serotype.core.HttpRequest }
+    Continue { pending: PendingAuthz }
+    Deny { pending: PendingAuthz }
+    Register { request: serotype.core.HttpRequest, documents: Vec<FetchedDocument> }
+    Logout { pending: PendingLogout }
+}
+
+/// Answers one HTTP request to the provider. `session_id` is the user's session as the application's
+/// cookie names it, `now` the time in seconds, and `entropy` at least 32 fresh random bytes. `req.url`
+/// must be the URL the client used; endpoints are found below the path of the issuer.
+///
+/// It never fails: what goes wrong becomes the response the specifications ask for, and `Failed` when
+/// it went wrong on this side.
+pub fn Server.handle(server: Server, req: serotype.core.HttpRequest, session_id: Option<str>, now: i64, entropy: [u8]) -> Outcome needs { Ports } {
+    settle(server, .Request(req.clone()), session_id, now, entropy)
+}
+
+/// Runs a call and turns whatever stops it into a response.
+priv fn settle(server: Server, call: Call, session_id: Option<str>, now: i64, entropy: [u8]) -> Outcome needs { Ports } {
+    try {
+        let rng = serotype.core.Entropy.new(entropy)?
+        match call {
+            .Request(request) => route(server, request, [], session_id, now, mut rng)?
+            .Register { request, documents } => route(server, request, documents, .None, now, mut rng)?
+            .Continue(pending) => continue_authorization(server, pending, session_id, now, mut rng)?
+            .Deny(pending) => denied(server, pending, now, mut rng)?
+            .Logout(pending) => confirmed_logout(server, pending, session_id, now, mut rng)?
+        }
+    } catch {
+        StoreError { why } => .Failed { response: unavailable().to_response(), why: "store failed: $why" }
+        Refusal { error, status, headers } => .Respond(refusal_response(Refusal { error, status, headers }))
+        serotype.core.OAuthError { code, description, uri } => {
+            let out = serotype.core.OAuthError { code, description, uri }.to_response()
+            // RFC 6749 §5.2: a failed Basic attempt is answered with a challenge.
+            if out.status == 401 && call is .Request(r) && has_authorization(r) { out.headers.push(serotype.core.Header { name: "WWW-Authenticate", value: serotype.core.basic_challenge("serotype") }) }
+            .Respond(out)
+        }
+        e => .Failed { response: internal().to_response(), why: e.message() }
+    }
+}
+
+priv fn has_authorization(req: serotype.core.HttpRequest) -> bool {
+    for h in req.headers {
+        if std.text.eq_ignore_ascii_case(h.name, "Authorization") { return true }
+    }
+    false
+}
+
+/// The path below the issuer's own, or none when the URL is somewhere else. Host and scheme are not
+/// compared: which hosts reach this server is up to whoever runs it.
+priv fn local_path(config: Config, url: str) -> Option<str> {
+    let end = url.find("?") ?? url.len()
+    let hash = url.find("#") ?? url.len()
+    if hash < end { end = hash }
+    let from = (url.find("://") ?? 0) + 3
+    let path = path_of(url[from..end])
+    let base = path_of(config.issuer[(config.issuer.find("://") ?? 0) + 3..])
+    if base.ends_with("/") { base = base[..base.len() - 1].clone() }
+    // The host's WebFinger is asked at the root, whatever the issuer's path (RFC 7033 §4).
+    if path == config.paths.webfinger { return .Some(path) }
+    if !path.starts_with(base) { return .None }
+    let rest = path[base.len()..].clone()
+    if rest.starts_with("/") { .Some(rest) } else { .None }
+}
+
+priv fn path_of(after_scheme: str) -> str {
+    let at = after_scheme.find("/") ?? after_scheme.len()
+    after_scheme[at..].clone()
+}
+
+priv fn route(server: Server, req: serotype.core.HttpRequest, documents: Vec<FetchedDocument>, session_id: Option<str>, now: i64, mut rng: serotype.core.Entropy) -> Outcome needs { Ports } fails { StoreError, serotype.core.OAuthError, serotype.core.OidcError, Refusal } {
+    let p = server.config.paths
+    let .Some(path) = local_path(server.config, req.url) else { return not_found() }
+    let get = req.method is .Get
+    let post = req.method is .Post
+    if path == p.discovery { return if get { .Respond(discovery(server)) } else { not_allowed("GET") } }
+    if path == p.webfinger { return if get { .Respond(webfinger(server, req)?) } else { not_allowed("GET") } }
+    if path == p.jwks { return if get { .Respond(published_keys(server)?) } else { not_allowed("GET") } }
+    if path == p.authorize { return if get || post { authorize(server, req, session_id, now, mut rng)? } else { not_allowed("GET, POST") } }
+    if path == p.logout { return if get || post { logout(server, req, session_id, now, mut rng)? } else { not_allowed("GET, POST") } }
+    if path == p.userinfo { return if get || post { .Respond(userinfo(server, req, now, mut rng)?) } else { not_allowed("GET, POST") } }
+    if path == p.register || path.starts_with("${p.register}/") {
+        if !server.config.allow_dynamic_registration { return not_found() }
+        if path == p.register { return if post { register(server, req, .None, documents, now, mut rng)? } else { not_allowed("POST") } }
+        if !(req.method is .Get | .Put | .Delete) { return not_allowed("GET, PUT, DELETE") }
+        let id = serotype.core.percent_decode(path[p.register.len() + 1..]) catch { e => fail e.to_oauth(.InvalidRequest) }
+        return register(server, req, .Some(id), documents, now, mut rng)?
+    }
+    let posted: Vec<str> = [p.par.clone(), p.token.clone(), p.introspect.clone(), p.revoke.clone(), p.device_authorization.clone(), p.backchannel_authentication.clone()]
+    if !posted.contains(path) { return not_found() }
+    if !post { return not_allowed("POST") }
+    if path == p.backchannel_authentication { return start_ciba(server, req, now, mut rng)? }
+    .Respond(if path == p.par { push_request(server, req, now, mut rng)? } else if path == p.token { exchange_token(server, req, now, mut rng)? } else if path == p.introspect { introspect(server, req, now)? } else if path == p.revoke { revoke(server, req, now)? } else { start_device(server, req, now, mut rng)? })
+}
+
+priv fn not_found() -> Outcome { .Respond(serotype.core.HttpResponse { status: 404 }) }
+
+priv fn not_allowed(methods: str) -> Outcome { .Respond(serotype.core.HttpResponse { status: 405, headers: [serotype.core.Header { name: "Allow", value: methods.clone() }] }) }

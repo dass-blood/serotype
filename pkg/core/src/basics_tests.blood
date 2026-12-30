@@ -1,0 +1,211 @@
+namespace serotype.core
+
+test "error codes: wire names round-trip, and unknown ones are kept" {
+    for c in ERROR_CODES {
+        assert ErrorCode.parse(c.name()) == c && !(c is .Other(_))
+        let e = OAuthError { code: c.clone(), description: .Some("why"), uri: .Some("https://e.example/") }
+        assert OAuthError.parse(std.bytes.of_str(e.to_json()))? == e
+    }
+    assert ErrorCode.parse("brand_new").name() == "brand_new"
+    for name in ["invalid_request", "use_dpop_nonce", "authorization_pending", "invalid_client_metadata", "registration_not_supported"] {
+        assert !(ErrorCode.parse(name) is .Other(_))
+    }
+    assert ErrorCode.InvalidClient.http_status() == 401 && ErrorCode.InvalidGrant.http_status() == 400 && ErrorCode.InsufficientScope.http_status() == 403
+}
+
+test "errors: descriptions are reduced to what RFC 6749 §5.2 allows" {
+    let e = OAuthError.new(.InvalidRequest, "a \"b\"\r\nSet-Cookie: x\\ é")
+    assert e.to_json() == "{\"error\":\"invalid_request\",\"error_description\":\"a 'b'??Set-Cookie: x? ??\"}"
+    assert "$e" == "invalid_request: a 'b'??Set-Cookie: x? ??"
+    assert e.to_response().status == 400 && e.to_response().is_no_store()
+    let c = OAuthError.new(.InvalidToken, "expired").challenge("Bearer", .Some("api"), .Some("openid"))
+    assert c == "Bearer realm=\"api\", error=\"invalid_token\", error_description=\"expired\", scope=\"openid\""
+    for bad in ["{}", "[]", "{\"error\":1}", ""] { assert (try { OAuthError.parse(std.bytes.of_str(bad))? }) is .Err(_) }
+}
+
+test "errors: query and fragment forms carry state and iss" {
+    let p = OAuthError.new(.LoginRequired, "no session").to_params(.Some("a&b"), .Some("https://op.example"))
+    assert append_query("https://rp.example/cb?x=1", p) == "https://rp.example/cb?x=1&error=login_required&error_description=no%20session&state=a%26b&iss=https%3A%2F%2Fop.example"
+    assert append_fragment("https://rp.example/cb", p).starts_with("https://rp.example/cb#error=login_required&")
+}
+
+test "headers: lookup is case-insensitive, repetition and injection are refused" {
+    let r = HttpRequest.get("https://rp.example/")
+    r.add_header("DPoP", "x")?
+    assert r.header("dpop")? == .Some("x") && r.header("other")? is .None
+    r.add_header("dPOP", "y")?
+    assert (try { r.header("DPoP")? }) is .Err(.Invalid(_))
+    for (n, v) in [("A\r\nB", "x"), ("", "x"), ("A B", "x"), ("A:", "x"), ("A", "x\r\nSet-Cookie: y"), ("A", "x\n"), ("A", "\u{0}")] {
+        assert (try { Header.new(n, v)? }) is .Err(.Invalid(_))
+    }
+    assert (try { HttpResponse.redirect("https://a.example/\r\nX: y")? }) is .Err(_)
+    let red = HttpResponse.redirect("https://a.example/")?
+    assert red.status == 303 && red.is_no_store() && red.header("pragma")? == .Some("no-cache")
+}
+
+test "params: RFC 6749 §3.1 repetition and empty values" {
+    let p = Params.parse("a=1&b=x+y%26&empty=&resource=r1&resource=r2&%C3%A9=ok")?
+    assert p.get("a") == .Some("1") && p.get("b") == .Some("x y&") && p.get("empty") is .None && p.get("é") == .Some("ok")
+    assert p.get_all("resource").len() == 2
+    for bad in ["a=1&a=2", "a=1&%61=2", "a=%zz", "a=%", "a=%ff"] { assert (try { Params.parse(bad)? }) is .Err(OAuthError { code: .InvalidRequest, .. }) }
+    assert (try { p.require("client_id")? }) is .Err(_)
+    assert Params.parse("")?.items.is_empty()
+}
+
+test "params: both encodings round-trip hostile values" {
+    let p = Params.new()
+    p.add("k e", "a b+c&d=e%/?#\"'<>é\n")
+    assert Params.parse(p.to_form())? == p && Params.parse(p.to_query())? == p
+    assert p.to_form().contains("a+b%2Bc%26d%3De%25") && p.to_query().contains("a%20b%2Bc%26d%3De%25")
+    assert form_decode("a+b%20c")? == "a b c" && percent_decode("a+b%20c")? == "a+b c"
+    assert form_encode("a b*c~") == "a+b*c%7E" && percent_encode("a b*c~") == "a%20b%2Ac~"
+    assert (try { percent_decode("%4")? }) is .Err(_)
+}
+
+test "requests: query and form bodies" {
+    let r = HttpRequest.get("https://op.example/authorize?client_id=c&scope=openid#frag?x=1")
+    assert r.query()?.get("client_id") == .Some("c") && r.query()?.get("scope") == .Some("openid") && !r.query()?.has("x")
+    assert HttpRequest.get("https://op.example/#?a=1").query()?.items.is_empty()
+    let p = Params.new()
+    p.add("grant_type", "authorization_code")
+    let f = HttpRequest.post_form("https://op.example/token", p)
+    assert f.form()? == p
+    f.headers = [Header.new("content-type", "Application/X-WWW-Form-Urlencoded; charset=UTF-8")?]
+    assert f.form()? == p
+    f.headers = [Header.new("content-type", "application/json")?]
+    assert (try { f.form()? }) is .Err(_)
+    f.headers = []
+    assert (try { f.form()? }) is .Err(_)
+}
+
+test "append_query: existing queries and fragments" {
+    let p = Params.new()
+    p.add("a", "1")
+    for (url, want) in [("https://x.example/", "https://x.example/?a=1"), ("https://x.example/?", "https://x.example/?a=1"), ("https://x.example/?b=2", "https://x.example/?b=2&a=1"), ("https://x.example/?b=2#f", "https://x.example/?b=2&a=1")] {
+        assert append_query(url, p) == want
+    }
+    assert append_query("https://x.example/", Params.new()) == "https://x.example/"
+}
+
+test "html_escape: every active character" {
+    assert html_escape("<a href=\"x\" onclick='y'>&amp;é") == "&lt;a href=&quot;x&quot; onclick=&#39;y&#39;&gt;&amp;amp;é"
+}
+
+test "URLs: only plain https, or http on loopback when asked" {
+    for ok in ["https://op.example", "https://op.example:8443/a?b=c"] { assert (try { secure_url(ok, "u", false)? }) is .Ok(_) }
+    for bad in [
+        "http://op.example", "ftp://op.example", "op.example", "https://", "https:op.example", "https://user:pw@op.example", "https://op.example\\@evil.example", "https://op.example/\n",
+        " https://op.example", "https://op.example/é", "javascript:alert(1)", "", "http://localhost",
+    ] { assert (try { secure_url(bad, "u", false)? }) is .Err(.BadUrl(_)) }
+    for ok in ["http://localhost:8080/x", "http://127.0.0.1", "http://127.9.9.9:1", "http://[::1]:3000/"] { assert (try { secure_url(ok, "u", true)? }) is .Ok(_) }
+    for bad in ["http://localhost.evil.example", "http://127.0.0.1.evil.example", "http://10.0.0.1", "http://op.example"] { assert (try { secure_url(bad, "u", true)? }) is .Err(_) }
+}
+
+test "response types: any order, exact sets, defaults" {
+    for t in RESPONSE_TYPES { assert ResponseType.parse(t.name())? == t }
+    assert ResponseType.parse("token code id_token")? is .CodeIdTokenToken && ResponseType.parse("token id_token")? is .IdTokenToken && ResponseType.parse("id_token code")? is .CodeIdToken
+    for bad in ["", " ", "code code", "code  token", "Code", "code foo", "none", "code id_token token code"] {
+        assert (try { ResponseType.parse(bad)? }) is .Err(OAuthError { code: .UnsupportedResponseType, .. })
+    }
+    for m in RESPONSE_MODES { assert ResponseMode.parse(m.name())? == m }
+    assert ResponseType.Code.default_mode() is .Query && ResponseType.CodeIdToken.default_mode() is .Fragment && ResponseType.Token.default_mode() is .Fragment
+}
+
+test "response modes: tokens never go in a query" {
+    assert effective_mode(.Code, .None)? is .Query && effective_mode(.Code, .Some(.Jwt))? is .QueryJwt
+    assert effective_mode(.CodeIdToken, .Some(.Jwt))? is .FragmentJwt && effective_mode(.IdToken, .Some(.FormPost))? is .FormPost
+    for t in RESPONSE_TYPES {
+        if t is .Code { continue }
+        assert (try { effective_mode(t, .Some(.Query))? }) is .Err(_) && (try { effective_mode(t, .Some(.QueryJwt))? }) is .Err(_)
+    }
+}
+
+test "grants, prompt, display, scope, client authentication, subject type" {
+    for g in GRANT_TYPES { assert GrantType.parse(g.name())? == g }
+    assert (try { GrantType.parse("password")? }) is .Err(OAuthError { code: .UnsupportedGrantType, .. })
+    assert Prompt.parse_list("login consent login")?.len() == 2 && Prompt.parse_list("none")? == [Prompt.None] && Prompt.parse_list("")?.is_empty()
+    for bad in ["none login", "login none", "none consent select_account", "create"] {
+        assert (try { Prompt.parse_list(bad)? }) is .Err(OAuthError { code: .InvalidRequest, .. })
+    }
+    for d in ["page", "popup", "touch", "wap"] { assert Display.parse(d)?.name() == d }
+    assert std.text.join(parse_scope("openid  profile openid email")?, ",") == "openid,profile,email"
+    for bad in ["open\"id", "a\\b", "a\tb", "é"] { assert (try { parse_scope(bad)? }) is .Err(OAuthError { code: .InvalidScope, .. }) }
+    for m in CLIENT_AUTH_METHODS { assert ClientAuthMethod.parse(m.name())? == m }
+    assert SubjectType.parse("pairwise")? is .Pairwise && (try { SubjectType.parse("Public")? }) is .Err(_)
+}
+
+test "profiles: FAPI 2.0 and strict restrictions" {
+    let f = SecurityProfile.Fapi2
+    assert f.requires_par() && f.requires_pkce_s256() && f.requires_sender_constrained_tokens() && !f.allows_implicit()
+    let algs: Vec<str> = []
+    for a in f.allowed_jws_algs() { algs.push(a.name()) }
+    assert std.text.join(algs, " ") == "PS256 ES256 EdDSA"
+    for m in CLIENT_AUTH_METHODS { assert f.allows_client_auth(m) == (m is .PrivateKeyJwt | .TlsClientAuth | .SelfSignedTlsClientAuth) }
+    for t in RESPONSE_TYPES { assert f.allows_response_type(t) == (t is .Code) }
+    let s = SecurityProfile.Strict
+    assert s.requires_pkce_s256() && !s.requires_par() && !s.allows_implicit() && s.allows_response_type(.CodeIdToken) && !s.allows_response_type(.CodeToken)
+    for a in s.allowed_jws_algs() { assert a.is_asymmetric() }
+    let n = SecurityProfile.Standard
+    assert !n.requires_pkce_s256() && !n.requires_par() && n.allows_implicit() && n.allowed_jws_algs().len() == 12
+    assert !s.allows_grant(.Implicit) && n.allows_grant(.Implicit) && f.allows_grant(.Ciba)
+}
+
+test "PKCE: RFC 7636 appendix B" {
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+    let challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    assert compute_challenge(verifier, .S256)? == challenge
+    verify_pkce(verifier, challenge, .S256)?
+    check_challenge(challenge, .S256)?
+    verify_pkce(verifier, verifier, .Plain)?
+    assert (try { verify_pkce(verifier, challenge, .Plain)? }) is .Err(OAuthError { code: .InvalidGrant, .. })
+    assert (try { verify_pkce("${verifier}A", challenge, .S256)? }) is .Err(_)
+    assert (try { verify_pkce(verifier, "", .S256)? }) is .Err(_)
+}
+
+test "PKCE: verifier grammar and method names" {
+    assert !is_valid_verifier(std.text.repeat("a", 42)) && is_valid_verifier(std.text.repeat("a", 43)) && is_valid_verifier(std.text.repeat("~", 128)) && !is_valid_verifier(std.text.repeat("a", 129))
+    for c in ["+", "/", "=", " ", "é", "\n"] { assert !is_valid_verifier("${std.text.repeat("a", 45)}$c") }
+    assert CodeChallengeMethod.parse(.None)? is .Plain && CodeChallengeMethod.parse(.Some("S256"))? is .S256 && (try { CodeChallengeMethod.parse(.Some("s256"))? }) is .Err(_)
+    assert is_valid_verifier(new_verifier(Vec.filled<u8>(32, 7))?) && (try { new_verifier("short")? }) is .Err(_)
+    assert (try { check_challenge("short", .S256)? }) is .Err(_) && (try { check_challenge(std.text.repeat("a", 44), .S256)? }) is .Err(_)
+}
+
+test "at_hash and c_hash: OpenID Connect Core A.3, A.4 and A.6" {
+    let token = "jHkWEdUXMU1BwAsC4vtUsZwnNvTIxEl0z9K3vx5KF0Y"
+    let code = "Qcb0Orv1zh30vL1MPRsbm-diHiMwcLyZvn1arpZv-Jxf_11jnpEX3Tgfvk"
+    assert compute_oidc_hash(token, .RS256)? == "77QmUPtjPfzWtF2AnpK9RQ"
+    assert compute_oidc_hash(code, .RS256)? == "LDktKdoQak3Pk0cnXxCltA"
+    verify_oidc_hash(token, "77QmUPtjPfzWtF2AnpK9RQ", .ES256)?
+    assert (try { verify_oidc_hash(code, "77QmUPtjPfzWtF2AnpK9RQ", .RS256)? }) is .Err(.HashMismatch)
+    assert (try { verify_oidc_hash(token, "", .RS256)? }) is .Err(.HashMismatch)
+    // 24 and 32 bytes of the longer hashes.
+    assert compute_oidc_hash("state", .PS384)?.len() == 32 && compute_oidc_hash("state", .EdDSA)?.len() == 43
+    assert (try { compute_oidc_hash(token, .None)? }) is .Err(_)
+}
+
+test "pairwise subjects: per sector, stable, and collision-free" {
+    let secret = Vec.filled<u8>(32, 1)
+    let a = pairwise_sub("a.example", "u1", secret)?
+    assert a == pairwise_sub("a.example", "u1", secret)? && a != pairwise_sub("b.example", "u1", secret)? && a != pairwise_sub("a.example", "u2", secret)?
+    assert pairwise_sub("a.exampl", "eu1", secret)? != a && pairwise_sub("a.example", "u1", Vec.filled<u8>(32, 2))? != a
+    assert (try { pairwise_sub("a.example", "u1", "short")? }) is .Err(_)
+    assert pairwise_sub_sha256("a", "bc", "d") == serotype.jose.base64url_encode(std.crypto.sha256("abcd"))
+}
+
+test "sector identifier: one host, or an explicit URI" {
+    assert sector_identifier(.None, ["https://a.example/cb", "https://a.example:444/other"])? == "a.example"
+    assert sector_identifier(.Some("https://s.example/list.json"), ["https://a.example/cb", "https://b.example/cb"])? == "s.example"
+    assert (try { sector_identifier(.None, ["https://a.example/cb", "https://b.example/cb"])? }) is .Err(.Missing(_))
+    assert (try { sector_identifier(.None, [])? }) is .Err(.Missing(_)) && (try { sector_identifier(.Some("http://s.example/"), [])? }) is .Err(.BadUrl(_))
+}
+
+test "session_state: layout, and any changed input" {
+    let b = SessionBinding { client_id: "client", origin: "https://rp.example", op_browser_state: "opbs" }
+    let s = session_state(b, "salt.with.dots")
+    assert s == "${serotype.jose.base64url_encode(std.crypto.sha256("client https://rp.example opbs salt.with.dots"))}.salt.with.dots"
+    assert verify_session_state(b, s)
+    for bad in ["", ".", "abc", "abc."] { assert !verify_session_state(b, bad) }
+    assert !verify_session_state(SessionBinding { client_id: "client2", origin: "https://rp.example", op_browser_state: "opbs" }, s)
+    assert !verify_session_state(SessionBinding { client_id: "client", origin: "https://evil.example", op_browser_state: "opbs" }, s)
+    assert !verify_session_state(SessionBinding { client_id: "client", origin: "https://rp.example", op_browser_state: "changed" }, s)
+}

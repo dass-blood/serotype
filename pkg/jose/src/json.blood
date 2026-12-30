@@ -1,0 +1,175 @@
+/// Strict JSON for signed documents: one meaning per text. RFC 7515 §4, RFC 7516 §4 and RFC 7519 §4
+/// let a parser refuse duplicate member names, and refusing them is what stops two parsers from
+/// reading two different tokens out of the same bytes.
+namespace serotype.jose
+
+/// A member that is present with the wrong JSON type.
+pub struct BadMember { pub name: str }
+
+priv const JSON_MAX_DEPTH: u64 = 32
+
+/// Parses one JSON object, refusing duplicate names at any depth, lone surrogates and nesting
+/// beyond 32 levels.
+pub fn json_object(bytes: [u8]) -> std.json.Value fails { JoseError } {
+    let options = std.json.ParseOptions { max_depth: JSON_MAX_DEPTH, surrogates: .Reject }
+    let v = try { std.json.Doc.parse_bytes_with(bytes, options)?.to_value() } catch { std.json.Bad { .. } => fail .MalformedJson }
+    if !v.is_object() || json_has_duplicates(v) { fail .MalformedJson }
+    v
+}
+
+priv fn json_has_duplicates(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys, values } => {
+            let names: Vec<str> = Vec.with_capacity(keys.len())
+            for k in keys.view_of() { names.push(k.clone()) }
+            names.sort()
+            for i in 1..names.len() {
+                if names[i - 1] == names[i] { return true }
+            }
+            for x in values.view_of() {
+                if json_has_duplicates(x) { return true }
+            }
+            false
+        }
+        .List(items) => {
+            for x in items.view_of() {
+                if json_has_duplicates(x) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+pub fn member_str(v: std.json.Value, name: str) -> Option<str> fails { BadMember } {
+    let .Some(m) = v.get_view(name) else { return .None }
+    let .Some(s) = m.as_str() else { fail BadMember { name: name.clone() } }
+    .Some(s)
+}
+
+pub fn member_bool(v: std.json.Value, name: str) -> Option<bool> fails { BadMember } {
+    let .Some(m) = v.get_view(name) else { return .None }
+    let .Some(b) = m.as_bool() else { fail BadMember { name: name.clone() } }
+    .Some(b)
+}
+
+pub fn member_u64(v: std.json.Value, name: str) -> Option<u64> fails { BadMember } {
+    let .Some(m) = v.get_view(name) else { return .None }
+    let .Some(n) = m.as_u64() else { fail BadMember { name: name.clone() } }
+    .Some(n)
+}
+
+/// A NumericDate (RFC 7519 §2): seconds since the epoch, where a fraction is allowed and dropped.
+pub fn member_date(v: std.json.Value, name: str) -> Option<i64> fails { BadMember } {
+    let .Some(m) = v.get_view(name) else { return .None }
+    if m.as_i64() is .Some(n) { return .Some(n) }
+    let .Some(f) = m.as_f64() else { fail BadMember { name: name.clone() } }
+    if f.is_nan() { fail BadMember { name: name.clone() } }
+    .Some(f.to_i64())
+}
+
+/// An array whose every element is a string.
+pub fn member_strs(v: std.json.Value, name: str) -> Option<Vec<str>> fails { BadMember } {
+    let .Some(m) = v.get_view(name) else { return .None }
+    if !m.is_array() { fail BadMember { name: name.clone() } }
+    let out: Vec<str> = []
+    for i in 0..m.len() {
+        let .Some(item) = m.at_view(i) else { break }
+        let .Some(s) = item.as_str() else { fail BadMember { name: name.clone() } }
+        out.push(s)
+    }
+    .Some(out)
+}
+
+/// A string, or an array of strings: the two spellings of `aud` (RFC 7519 §4.1.3).
+pub fn member_str_or_strs(v: std.json.Value, name: str) -> Option<Vec<str>> fails { BadMember } {
+    if v.get_view(name) is .Some(m) && m.is_str() {
+        let one: Vec<str> = []
+        if m.as_str() is .Some(s) { one.push(s) }
+        return .Some(one)
+    }
+    member_strs(v, name)?
+}
+
+/// Writes a JSON object member by member, in call order and with no whitespace.
+pub struct JsonWriter { priv out: std.bytes.Bytes }
+
+pub fn JsonWriter.new() -> JsonWriter {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    JsonWriter { out }
+}
+
+priv fn json_writer_key(mut w: JsonWriter, name: str) {
+    if w.out.len() > 1 { w.out.push_byte(',') }
+    std.json.push_str(mut w.out, name)
+    w.out.push_byte(':')
+}
+
+pub fn JsonWriter.str(mut w: JsonWriter, name: str, value: str) {
+    json_writer_key(mut w, name)
+    std.json.push_str(mut w.out, value)
+}
+
+pub fn JsonWriter.opt_str(mut w: JsonWriter, name: str, value: Option<str>) {
+    if value is .Some(s) { w.str(name, s) }
+}
+
+pub fn JsonWriter.bool(mut w: JsonWriter, name: str, value: bool) {
+    json_writer_key(mut w, name)
+    w.out.push_str(if value { "true" } else { "false" })
+}
+
+pub fn JsonWriter.opt_bool(mut w: JsonWriter, name: str, value: Option<bool>) {
+    if value is .Some(b) { w.bool(name, b) }
+}
+
+pub fn JsonWriter.int(mut w: JsonWriter, name: str, value: i64) {
+    json_writer_key(mut w, name)
+    w.out.push_i64(value)
+}
+
+pub fn JsonWriter.opt_int(mut w: JsonWriter, name: str, value: Option<i64>) {
+    if value is .Some(n) { w.int(name, n) }
+}
+
+pub fn JsonWriter.uint(mut w: JsonWriter, name: str, value: u64) {
+    json_writer_key(mut w, name)
+    w.out.push_u64(value)
+}
+
+pub fn JsonWriter.opt_uint(mut w: JsonWriter, name: str, value: Option<u64>) {
+    if value is .Some(n) { w.uint(name, n) }
+}
+
+pub fn JsonWriter.strs(mut w: JsonWriter, name: str, values: Vec<str>) {
+    json_writer_key(mut w, name)
+    w.out.push_byte('[')
+    for i in 0..values.len() {
+        if i > 0 { w.out.push_byte(',') }
+        std.json.push_str(mut w.out, values[i])
+    }
+    w.out.push_byte(']')
+}
+
+/// The array, or nothing when it is empty.
+pub fn JsonWriter.some_strs(mut w: JsonWriter, name: str, values: Vec<str>) {
+    if !values.is_empty() { w.strs(name, values) }
+}
+
+pub fn JsonWriter.value(mut w: JsonWriter, name: str, value: std.json.Value) {
+    json_writer_key(mut w, name)
+    w.out.push_str(value.encode())
+}
+
+/// Appends JSON text the caller already encoded.
+pub fn JsonWriter.raw(mut w: JsonWriter, name: str, json: str) {
+    json_writer_key(mut w, name)
+    w.out.push_str(json)
+}
+
+pub fn JsonWriter.finish(move w: JsonWriter) -> str {
+    let JsonWriter { out } = move w
+    out.push_byte('}')
+    out.into_str_lossy()
+}

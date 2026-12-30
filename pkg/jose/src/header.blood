@@ -1,0 +1,163 @@
+/// What the JWS and JWE headers share: the `crit` rules, media types, custom parameters and how a
+/// key is picked for a token.
+namespace serotype.jose
+
+/// A header parameter this package has no field for.
+pub struct ExtraParam { pub name: str, pub value: std.json.Value }
+
+/// The largest compact token accepted by default, in bytes.
+pub const DEFAULT_MAX_TOKEN: u64 = 262_144
+
+/// Whether two `typ` or `cty` values name the same media type: case-insensitive, and with the
+/// `application/` prefix optional when nothing else has a slash (RFC 7515 §4.1.9).
+pub fn media_type_eq(a: str, b: str) -> bool {
+    std.text.eq_ignore_ascii_case(short_media_type(a), short_media_type(b))
+}
+
+priv fn short_media_type(t: str) -> str {
+    let prefix = "application/"
+    if t.len() > prefix.len() && std.text.eq_ignore_ascii_case(t[..prefix.len()], prefix) && !t[prefix.len()..].contains("/") {
+        return t[prefix.len()..].clone()
+    }
+    t.clone()
+}
+
+/// Parameters RFC 7515, RFC 7516 and RFC 7518 define. `crit` must not name any of them.
+priv const REGISTERED_PARAMS: [str; 20] = [
+    "alg", "enc", "zip", "jku", "jwk", "kid", "x5u", "x5c", "x5t", "x5t#S256", "typ", "cty", "crit",
+    "epk", "apu", "apv", "iv", "tag", "p2s", "p2c",
+]
+
+/// RFC 7515 §4.1.11: `crit` is a non-empty array of distinct extension names, each present in the
+/// header, none of them a registered parameter, and all of them understood by the application.
+priv fn checked_crit(header: std.json.Value, understood: Vec<str>, b64_understood: bool) -> Vec<str> fails { JoseError } {
+    if !(header.get_view("crit") is .Some(_)) { return [] }
+    let names = try { member_strs(header, "crit")? ?? [] } catch { BadMember { .. } => fail .InvalidCrit("not an array of strings") }
+    if names.is_empty() { fail .InvalidCrit("empty") }
+    for i in 0..names.len() {
+        for j in 0..i {
+            if names[i] == names[j] { fail .InvalidCrit("duplicate name") }
+        }
+        if is_known(names[i], REGISTERED_PARAMS) { fail .InvalidCrit("names a registered parameter") }
+        if header.get_view(names[i]) is .None { fail .InvalidCrit("names an absent parameter") }
+        if !(understood.contains(names[i]) || (b64_understood && names[i] == "b64")) { fail .UnknownCrit(names[i].clone()) }
+    }
+    names
+}
+
+priv fn is_known(name: str, known: [str]) -> bool {
+    for k in known {
+        if k == name { return true }
+    }
+    false
+}
+
+/// Members of `header` outside `known`, in document order.
+priv fn extra_params(header: std.json.Value, known: [str]) -> Vec<ExtraParam> {
+    let out: Vec<ExtraParam> = []
+    if header is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !is_known(keys[i], known) { out.push(ExtraParam { name: keys[i].clone(), value: values[i].clone() }) }
+        }
+    }
+    out
+}
+
+/// Writes custom parameters, refusing a name the header already writes itself or a repeated one.
+priv fn write_extras(mut w: JsonWriter, extra: Vec<ExtraParam>, known: [str]) fails { JoseError } {
+    for i in 0..extra.len() {
+        if is_known(extra[i].name, known) { fail .InvalidHeader(extra[i].name.clone()) }
+        for j in 0..i {
+            if extra[i].name == extra[j].name { fail .InvalidHeader(extra[i].name.clone()) }
+        }
+        w.value(extra[i].name, extra[i].value)
+    }
+}
+
+/// Whether a header being written satisfies the producer's side of `crit`.
+priv fn check_own_crit(crit: Vec<str>, extra: Vec<ExtraParam>, has_b64: bool) fails { JoseError } {
+    for i in 0..crit.len() {
+        for j in 0..i {
+            if crit[i] == crit[j] { fail .InvalidCrit("duplicate name") }
+        }
+        let present = has_b64 && crit[i] == "b64"
+        for x in extra {
+            if x.name == crit[i] { present = true }
+        }
+        if !present { fail .InvalidCrit("names an absent parameter") }
+    }
+}
+
+/// The parts of a compact serialization, which must number exactly `count`.
+priv fn split_compact(token: str, count: u64, max_len: u64) -> Vec<str> fails { JoseError } {
+    if token.len() > max_len { fail .TokenTooLarge }
+    let dots: u64 = 0
+    for c in std.bytes.of_str(token) {
+        if c == '.' { dots += 1 }
+    }
+    if dots + 1 != count { fail .MalformedToken("expected $count parts") }
+    let out: Vec<str> = []
+    for part in token.split(".") { out.push(part.clone()) }
+    out
+}
+
+/// Decodes a protected header: strict base64url around one strict JSON object.
+priv fn protected_header(segment: str) -> std.json.Value fails { JoseError } {
+    if segment.is_empty() { fail .MalformedToken("empty protected header") }
+    json_object(base64url_decode(segment)?)?
+}
+
+// Key selection.
+
+/// Something a token can be checked against: one `Jwk` or a whole `Jwks`.
+pub trait KeySource {
+    /// Keys to try for a signature. Fails when there is none.
+    fn verification_keys(keys: Self, kid: Option<str>, alg: JwsAlg) -> Vec<Jwk> fails { JoseError }
+    /// Private keys to try for a decryption. Fails when there is none.
+    fn decryption_keys(keys: Self, kid: Option<str>, alg: JweAlg, enc: JweEnc) -> Vec<Jwk> fails { JoseError }
+}
+
+/// Whether both sides name a key and the names differ. A key given explicitly is used even when only
+/// one side has a `kid`.
+priv fn kid_conflict(k: Jwk, kid: Option<str>) -> bool { kid is .Some(want) && k.kid is .Some(have) && have != want }
+
+impl KeySource for Jwk {
+    fn verification_keys(keys: Self, kid: Option<str>, alg: JwsAlg) -> Vec<Jwk> fails { JoseError } {
+        if !keys.can_verify(alg) { fail .KeyMismatch(alg.name()) }
+        if kid_conflict(keys, kid) { fail .NoMatchingKey }
+        let out: Vec<Jwk> = []
+        out.push(keys.clone())
+        out
+    }
+
+    fn decryption_keys(keys: Self, kid: Option<str>, alg: JweAlg, enc: JweEnc) -> Vec<Jwk> fails { JoseError } {
+        if !keys.fits_jwe(alg) { fail .KeyMismatch(alg.name()) }
+        if !keys.is_private() { fail .PrivateKeyRequired }
+        if !keys.can_decrypt(alg, enc) { fail .KeyMismatch(alg.name()) }
+        if kid_conflict(keys, kid) { fail .NoMatchingKey }
+        let out: Vec<Jwk> = []
+        out.push(keys.clone())
+        out
+    }
+}
+
+impl KeySource for Jwks {
+    fn verification_keys(keys: Self, kid: Option<str>, alg: JwsAlg) -> Vec<Jwk> fails { JoseError } {
+        let out = keys.find_verification_keys(kid, alg)
+        if out.is_empty() { fail .NoMatchingKey }
+        out
+    }
+
+    fn decryption_keys(keys: Self, kid: Option<str>, alg: JweAlg, enc: JweEnc) -> Vec<Jwk> fails { JoseError } {
+        let out: Vec<Jwk> = []
+        for k in keys.keys {
+            let named = match kid {
+                .Some(want) => k.kid is .Some(have) && have == want
+                .None => true
+            }
+            if named && k.can_decrypt(alg, enc) { out.push(k.clone()) }
+        }
+        if out.is_empty() { fail .NoMatchingKey }
+        out
+    }
+}

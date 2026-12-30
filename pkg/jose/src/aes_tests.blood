@@ -1,0 +1,42 @@
+namespace serotype.jose
+
+priv fn unhex(s: str) -> Vec<u8> { std.enc.hex_decode_vec(s) ?? [] }
+
+test "AES: FIPS 197 appendix C.1 and C.3" {
+    let keys: Vec<str> = ["000102030405060708090a0b0c0d0e0f", "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"]
+    let want: Vec<str> = ["69c4e0d86a7b0430d8cdb78070b4c55a", "8ea2b7ca516745bfeafc49904b496089"]
+    for i in 0..keys.len() {
+        let k = AesKey.new(unhex(keys[i]))?
+        let block = unhex("00112233445566778899aabbccddeeff")
+        k.encrypt_block(mut block)
+        assert std.enc.hex_str(block) == want[i]
+        k.decrypt_block(mut block)
+        assert std.enc.hex_str(block) == "00112233445566778899aabbccddeeff"
+    }
+}
+
+test "AES: the computed S-box is a bijection with the FIPS 197 values" {
+    assert aes_sub(0x00) & 0xff == 0x63 && aes_sub(0x53) & 0xff == 0xed && aes_sub(0xff) & 0xff == 0x16
+    for i in 0u64..256 { assert aes_inv_sub(aes_sub(i)) & 0xff == i }
+}
+
+test "AES: agrees with std's AES-GCM keystream" {
+    // GCM encrypts its first block under the counter block nonce || 00000002.
+    let nonce: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    for n in [16u64, 32] {
+        let key: Vec<u8> = []
+        for i in 0..n { key.push((i * 37 + 11).to_u8()) }
+        let sealed = std.bytes.Bytes.new()
+        std.crypto.aes_gcm_seal(key, nonce, "", Vec.filled<u8>(16, 0), mut sealed)?
+        let block: Vec<u8> = nonce.clone()
+        block.push_u32_be(2)
+        AesKey.new(key)?.encrypt_block(mut block)
+        assert block.view_of().eq(sealed.view_range(0, 16))
+    }
+}
+
+test "AES: other key sizes are refused" {
+    for n in [0u64, 15, 17, 24, 31, 33] {
+        assert (try { AesKey.new(Vec.filled<u8>(n, 7))? }) is .Err(_)
+    }
+}

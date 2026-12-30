@@ -1,0 +1,44 @@
+/// How requests fail inside the provider, and how that becomes a response.
+namespace serotype.op
+
+/// A store could not do its work. The client is told to try again later and nothing more; `why` is
+/// for the log.
+@derive(Eq)
+pub struct StoreError { pub why: str }
+
+impl Show for StoreError {
+    fn show(x: Self, mut s: str) { s.push("store failed: ${x.why}") }
+}
+
+/// A protocol error whose response needs headers of its own.
+priv struct Refusal { error: serotype.core.OAuthError, status: Option<u16> = .None, headers: Vec<serotype.core.Header> = [] }
+
+priv fn refusal_response(r: Refusal) -> serotype.core.HttpResponse {
+    let out = r.error.to_response()
+    if r.status is .Some(status) { out.status = status }
+    for h in r.headers { out.headers.push(h.clone()) }
+    out
+}
+
+priv fn refuse(move code: serotype.core.ErrorCode, why: str) -> serotype.core.OAuthError { serotype.core.OAuthError.new(move code, why) }
+
+priv fn bad_request(why: str) -> serotype.core.OAuthError { refuse(.InvalidRequest, why) }
+
+priv fn bad_grant(why: str) -> serotype.core.OAuthError { refuse(.InvalidGrant, why) }
+
+/// For the client: the details stay on this side.
+priv fn unavailable() -> serotype.core.OAuthError { refuse(.TemporarilyUnavailable, "try again later") }
+
+priv fn internal() -> serotype.core.OAuthError { refuse(.ServerError, "internal error") }
+
+/// A failure of the provider's own keys or configuration.
+priv fn jose_failure(e: serotype.jose.JoseError) -> serotype.core.OidcError { .Jose(e.clone()) }
+
+priv fn text_eq(a: str, b: str) -> bool { std.crypto.ct_eq(std.bytes.of_str(a), std.bytes.of_str(b)) }
+
+/// The key under which a store keeps a code, token or handle. Only the hash is stored, so a leaked
+/// store holds nothing a client could present.
+priv fn handle_key(handle: str) -> str { serotype.jose.base64url_encode(std.crypto.sha256(handle)) }
+
+/// `at + secs`, with a `secs` no configuration means capped at some 136 years.
+priv fn after(at: i64, secs: u64) -> i64 { std.i64.saturating_add(at, if secs > 0xffff_ffff { 0xffff_ffff } else { secs.to_i64() }) }

@@ -1,0 +1,193 @@
+namespace serotype.jose
+
+test "AES-KW: RFC 3394 §4.1, §4.3, §4.5 and §4.6" {
+    let cases: Vec<(str, str, str)> = [
+        (KW41_KEK, KW41_KEY, KW41_OUT), (KW43_KEK, KW43_KEY, KW43_OUT),
+        (KW45_KEK, KW45_KEY, KW45_OUT), (KW46_KEK, KW46_KEY, KW46_OUT),
+    ]
+    for (kek, key, out) in cases {
+        assert std.enc.hex_str(aes_kw_wrap(unhex(kek), unhex(key))?) == out
+        assert std.enc.hex_str(aes_kw_unwrap(unhex(kek), unhex(out))?) == key
+        // Every single-bit change is caught by the integrity check.
+        let bad = unhex(out)
+        for i in 0..bad.len() {
+            bad[i] = bad[i] ^ 0x10
+            assert (try { aes_kw_unwrap(unhex(kek), bad)? }) is .Err(.DecryptionFailed)
+            bad[i] = bad[i] ^ 0x10
+        }
+    }
+    for n in [0u64, 8, 16, 23, 25] {
+        assert (try { aes_kw_unwrap(unhex(KW41_KEK), Vec.filled<u8>(n, 1))? }) is .Err(.DecryptionFailed)
+    }
+    assert (try { aes_kw_wrap(unhex(KW41_KEK), Vec.filled<u8>(17, 1))? }) is .Err(_)
+}
+
+test "AES-CBC-HMAC-SHA2: RFC 7518 B.1 and B.3" {
+    let cases: Vec<(JweEnc, str, str, str, str, str, str)> = [
+        (JweEnc.A128CBC_HS256, CBC_B1_K, CBC_B1_P, CBC_B1_IV, CBC_B1_A, CBC_B1_E, CBC_B1_T),
+        (JweEnc.A256CBC_HS512, CBC_B3_K, CBC_B3_P, CBC_B3_IV, CBC_B3_A, CBC_B3_E, CBC_B3_T),
+    ]
+    for (enc, k, p, iv, a, e, t) in cases {
+        let sealed = content_encrypt(enc, unhex(k), unhex(iv), unhex(a), unhex(p))?
+        assert std.enc.hex_str(sealed.ciphertext) == e && std.enc.hex_str(sealed.tag) == t
+        assert std.enc.hex_str(content_decrypt(enc, unhex(k), unhex(iv), unhex(a), sealed.ciphertext, sealed.tag)?) == p
+    }
+}
+
+test "content encryption: every length round-trips and every input is authenticated" {
+    for enc in JWE_ENCS {
+        let cek = Vec.filled<u8>(enc.key_len(), 0x42)
+        let iv = Vec.filled<u8>(enc.iv_len(), 0x24)
+        for n in 0u64..34 {
+            let plain = Vec.filled<u8>(n, 0x61)
+            let s = content_encrypt(enc, cek, iv, "aad", plain)?
+            assert content_decrypt(enc, cek, iv, "aad", s.ciphertext, s.tag)? == plain
+        }
+        let s = content_encrypt(enc, cek, iv, "aad", "attack at dawn")?
+        let bad_ct = s.ciphertext.clone()
+        bad_ct[0] = bad_ct[0] ^ 1
+        let bad_tag = s.tag.clone()
+        bad_tag[15] = bad_tag[15] ^ 0x80
+        let bad_iv = iv.clone()
+        bad_iv[3] = 0
+        let bad_key = cek.clone()
+        bad_key[enc.key_len() - 1] = 0
+        assert (try { content_decrypt(enc, cek, iv, "aad", bad_ct, s.tag)? }) is .Err(.DecryptionFailed)
+        assert (try { content_decrypt(enc, cek, iv, "aad", s.ciphertext, bad_tag)? }) is .Err(.DecryptionFailed)
+        assert (try { content_decrypt(enc, cek, bad_iv, "aad", s.ciphertext, s.tag)? }) is .Err(.DecryptionFailed)
+        assert (try { content_decrypt(enc, cek, iv, "aaD", s.ciphertext, s.tag)? }) is .Err(.DecryptionFailed)
+        // The last key byte is the encryption half: the MAC of a CBC token still matches, so only the
+        // padding can object, and it objects with the same error.
+        let wrong = try { content_decrypt(enc, bad_key, iv, "aad", s.ciphertext, s.tag)? }
+        assert wrong is .Err(.DecryptionFailed) || (enc.iv_len() == 16 && wrong is .Ok(_))
+        assert (try { content_decrypt(enc, cek, iv, "aad", s.ciphertext, s.tag.view_of()[..12])? }) is .Err(.DecryptionFailed)
+        assert (try { content_decrypt(enc, cek, iv, "aad", s.ciphertext, "")? }) is .Err(.DecryptionFailed)
+        assert (try { content_decrypt(enc, cek, "", "aad", s.ciphertext, s.tag)? }) is .Err(.DecryptionFailed)
+        assert (try { content_encrypt(enc, "short", iv, "aad", "x")? }) is .Err(_)
+        assert (try { content_encrypt(enc, cek, "short", "aad", "x")? }) is .Err(_)
+    }
+}
+
+test "PKCS#7: only well-formed padding is accepted" {
+    let block = Vec.filled<u8>(32, 16)
+    assert pkcs7_unpadded_len(block) is .Some(16)
+    let one = Vec.filled<u8>(16, 9)
+    one[15] = 1
+    assert pkcs7_unpadded_len(one) is .Some(15)
+    for bad in [0u8, 17, 255] {
+        one[15] = bad
+        assert pkcs7_unpadded_len(one) is .None
+    }
+    one[15] = 3
+    one[14] = 3
+    assert pkcs7_unpadded_len(one) is .None
+    one[13] = 3
+    assert pkcs7_unpadded_len(one) is .Some(13)
+}
+
+test "HMAC: RFC 7518 §3.2 minimum key length for each hash" {
+    let hashes: Vec<tls.HashAlg> = [tls.HashAlg.Sha256, tls.HashAlg.Sha384, tls.HashAlg.Sha512]
+    for h in hashes {
+        let key = Vec.filled<u8>(h.len(), 5)
+        let tag = hmac_sign(h, key, "m")?
+        assert tag.len() == h.len()
+        hmac_verify(h, key, "m", tag)?
+        assert (try { hmac_verify(h, key, "n", tag)? }) is .Err(.BadSignature)
+        assert (try { hmac_verify(h, key, "m", tag.view_of()[1..])? }) is .Err(.BadSignature)
+        assert (try { hmac_verify(h, key, "m", "")? }) is .Err(.BadSignature)
+        assert (try { hmac_sign(h, key.view_of()[1..], "m")? }) is .Err(.WeakKey(_))
+        assert (try { hmac_verify(h, key.view_of()[1..], "m", tag)? }) is .Err(.WeakKey(_))
+    }
+}
+
+test "ECDSA: RFC 6979 A.2.5 and A.2.6 deterministic signatures" {
+    let cases: Vec<(tls.Curve, str, str, str)> = [
+        (tls.Curve.P256, S6979_P256_D, S6979_P256_X, S6979_P256_SIG), (tls.Curve.P384, S6979_P384_D, S6979_P384_X, S6979_P384_SIG),
+    ]
+    for (curve, d, x, want) in cases {
+        let sig = ecdsa_sign(curve, unhex(d), "sample")?
+        assert std.enc.hex_str(sig) == want
+        let point = ec_public_point(curve, unhex(d))
+        assert std.enc.hex_str(point.view_of()[1..1 + curve.len()]) == x
+        ecdsa_verify(curve, point, "sample", sig)?
+        assert (try { ecdsa_verify(curve, point, "Sample", sig)? }) is .Err(.BadSignature)
+    }
+}
+
+test "ECDSA: zero r or s, wrong widths and DER input are refused" {
+    let curves: Vec<tls.Curve> = [tls.Curve.P256, tls.Curve.P384]
+    for curve in curves {
+        let w = curve.len()
+        let d = Vec.filled<u8>(w, 7)
+        let point = ec_public_point(curve, d)
+        let sig = ecdsa_sign(curve, d, "m")?
+        let r0 = sig.clone()
+        let s0 = sig.clone()
+        for i in 0..w {
+            r0[i] = 0
+            s0[w + i] = 0
+        }
+        assert (try { ecdsa_verify(curve, point, "m", r0)? }) is .Err(.BadSignature)
+        assert (try { ecdsa_verify(curve, point, "m", s0)? }) is .Err(.BadSignature)
+        assert (try { ecdsa_verify(curve, point, "m", Vec.filled<u8>(2 * w, 0))? }) is .Err(.BadSignature)
+        assert (try { ecdsa_verify(curve, point, "m", Vec.filled<u8>(2 * w, 0xff))? }) is .Err(.BadSignature)
+        assert (try { ecdsa_verify(curve, point, "m", sig.view_of()[1..])? }) is .Err(.BadSignature)
+        assert (try { ecdsa_verify(curve, point, "m", "")? }) is .Err(.BadSignature)
+        let long = sig.clone()
+        long.push(0)
+        assert (try { ecdsa_verify(curve, point, "m", long)? }) is .Err(.BadSignature)
+        assert (try { ecdsa_verify(curve, point, "m", ecdsa_der_from_raw(sig, w)?)? }) is .Err(.BadSignature)
+        assert ecdsa_raw_from_der(ecdsa_der_from_raw(sig, w)?, w)? == sig
+        assert (try { ecdsa_sign(curve, Vec.filled<u8>(w, 0), "m")? }) is .Err(.InvalidKey(_))
+        assert (try { ecdsa_sign(curve, Vec.filled<u8>(w, 0xff), "m")? }) is .Err(.InvalidKey(_))
+    }
+}
+
+test "ECDSA: DER conversion keeps leading zeros and sign bytes straight" {
+    let raw = Vec.filled<u8>(64, 0)
+    raw[31] = 1
+    raw[32] = 0x80
+    let der = ecdsa_der_from_raw(raw, 32)?
+    assert std.enc.hex_str(der) == "302602010102210080${std.text.repeat("00", 31)}"
+    assert ecdsa_raw_from_der(der, 32)? == raw
+    // Trailing bytes, a negative integer and a non-minimal integer are not DER signatures.
+    for bad in ["300602010102010100", "3006020181020101", "300702020001020101", "3003020101", ""] {
+        assert (try { ecdsa_raw_from_der(unhex(bad), 32)? }) is .Err(.BadSignature)
+    }
+}
+
+test "Concat KDF: RFC 7518 appendix C and RFC 7520 figure 123" {
+    let alice = Jwk.parse(K7518_ALICE)?
+    let bob = Jwk.parse(K7518_BOB)?
+    let z = jwk_agree(alice, bob)?
+    assert std.enc.hex_str(z) == Z7518 && jwk_agree(bob, alice)? == z
+    assert base64url_encode(concat_kdf(z, 16, "A128GCM", "Alice", "Bob")) == "VqqN6vgjbSBcIijNcacQGg"
+    let z2 = jwk_agree(Jwk.parse(K7520_EPK256)?, Jwk.parse(K7520_P256)?)?
+    assert base64url_encode(concat_kdf(z2, 32, "A128CBC-HS256", "", "")) == CEK7520_ES_DIR
+    // A second round of the counter mode extends the first.
+    let long = concat_kdf(z, 64, "A256CBC-HS512", "", "")
+    assert long.len() == 64 && long.view_of()[..32].to_vec() != long.view_of()[32..].to_vec()
+}
+
+test "X25519: RFC 8037 A.6 and low-order peers" {
+    let eph = unhex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+    let peer = unhex("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")
+    assert std.enc.hex_str(ecdh_shared(.X25519, eph, peer)?) == "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"
+    assert (try { ecdh_shared(.X25519, eph, Vec.filled<u8>(32, 0))? }) is .Err(.InvalidKey(_))
+    assert (try { ecdh_shared(.X25519, eph, "short")? }) is .Err(.InvalidKey(_))
+}
+
+test "ECDH: invalid-curve points are refused" {
+    let d = Vec.filled<u8>(32, 7)
+    let point = ec_public_point(.P256, d)
+    point[64] = point[64] ^ 1
+    assert (try { ecdh_shared(.P256, d, point)? }) is .Err(.InvalidKey(_))
+    assert (try { ecdh_shared(.P384, Vec.filled<u8>(48, 7), point)? }) is .Err(.InvalidKey(_))
+}
+
+test "derive_bytes: purposes are independent and entropy has a floor" {
+    let e = Vec.filled<u8>(32, 9)
+    assert derive_bytes(e, "a", 32)? != derive_bytes(e, "b", 32)?
+    assert derive_bytes(e, "a", 1024)?.len() == 1024
+    assert (try { derive_bytes(Vec.filled<u8>(31, 9), "a", 32)? }) is .Err(.WeakEntropy)
+}

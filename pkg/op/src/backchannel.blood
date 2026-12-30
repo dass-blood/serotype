@@ -1,0 +1,177 @@
+/// Requests approved on another device: the device flow (RFC 8628) and CIBA.
+namespace serotype.op
+
+/// How a session's user authenticated, for approving a request from within it.
+pub fn Session.authentication(s: Session) -> Authentication {
+    Authentication { sub: s.sub.clone(), auth_time: s.auth_time, acr: s.acr.clone(), amr: s.amr.clone(), session_id: .Some(s.session_id.clone()) }
+}
+
+// The device flow.
+
+priv fn start_device(server: Server, req: serotype.core.HttpRequest, now: i64, mut rng: serotype.core.Entropy) -> serotype.core.HttpResponse needs { ClientStore, GrantStore } fails { StoreError, serotype.core.OAuthError, serotype.core.OidcError } {
+    let c = server.config
+    let client = authenticate_client(server, req, c.paths.device_authorization, now)?.client
+    if !has_grant(client, .DeviceCode) { fail refuse(.UnauthorizedClient, "the device flow is not registered for this client") }
+    let scopes = client_scopes(client, c, req.form()?.get("scope") ?? "")?
+    let device_code = rng.token()
+    let progress = serotype.core.PendingGrant { expires_at: after(now, c.device_code_ttl_secs) }
+    // Two live codes that read the same would let one user approve another's device.
+    for _attempt in 0..8 {
+        let user_code = serotype.core.new_user_code(rng.bytes())?
+        let record = PendingRecord { kind: .Device, client_id: client.client_id.clone(), scopes: scopes.clone(), user_code: .Some(serotype.core.normalize_user_code(user_code)), progress }
+        if !GrantStore.save_pending(handle_key(device_code), record)? { continue }
+        let uri = c.device_verification_uri.clone() ?? c.url("/device")
+        return serotype.core.HttpResponse.json(200, serotype.core.DeviceAuthorizationResponse {
+            device_code: std.Redacted.new(device_code), user_code, verification_uri: uri, verification_uri_complete: .Some(serotype.core.verification_uri_complete(uri, user_code)),
+            expires_in: c.device_code_ttl_secs, interval: progress.interval,
+        }.to_json())
+    }
+    fail unavailable()
+}
+
+/// The live request behind a user code, however the user typed it. Show what it asks for before
+/// approving, and limit how often one browser may guess (RFC 8628 §5.1).
+pub fn find_device_request(user_code: str, now: i64) -> Option<PendingRecord> needs { GrantStore } fails { StoreError } {
+    let .Some(key) = GrantStore.find_user_code(serotype.core.normalize_user_code(user_code), now)? else { return .None }
+    let found = GrantStore.find_pending(key)?
+    if found is .Some(p) && p.progress.decision is .Pending { found } else { .None }
+}
+
+/// Approves the request in the user's name. Fails with `expired_token` when there is no such request
+/// left to decide.
+pub fn approve_device_code(user_code: str, user: Authentication, now: i64) needs { GrantStore, SessionStore } fails { StoreError, serotype.core.OAuthError } {
+    let gone = refuse(.ExpiredToken, "the code is unknown, expired or already decided")
+    let .Some(key) = GrantStore.find_user_code(serotype.core.normalize_user_code(user_code), now)? else { fail gone }
+    let .Some(record) = GrantStore.find_pending(key)? else { fail gone }
+    if user.session_id is .Some(id) && !SessionStore.join_session(id, record.client_id)? { fail refuse(.LoginRequired, "the session has ended") }
+    if !GrantStore.decide_pending(key, .Some(user.clone()), now)? { fail gone }
+}
+
+pub fn deny_device_code(user_code: str, now: i64) needs { GrantStore } fails { StoreError, serotype.core.OAuthError } {
+    let gone = refuse(.ExpiredToken, "the code is unknown, expired or already decided")
+    let .Some(key) = GrantStore.find_user_code(serotype.core.normalize_user_code(user_code), now)? else { fail gone }
+    if !GrantStore.decide_pending(key, .None, now)? { fail gone }
+}
+
+// CIBA.
+
+/// What to ask the user on their own device.
+pub struct CibaPrompt {
+    /// Names the request in `approve_ciba_request` and `deny_ciba_request`.
+    pub auth_req_id: std.Redacted<str>
+    pub client_id: str
+    pub sub: str
+    pub scopes: Vec<str>
+    pub acr_values: Vec<str>
+    /// Shown on both devices, so the user can tell that they belong together.
+    pub binding_message: Option<str>
+    pub expires_at: i64
+}
+
+priv fn start_ciba(server: Server, req: serotype.core.HttpRequest, now: i64, mut rng: serotype.core.Entropy) -> Outcome needs { Ports } fails { StoreError, serotype.core.OAuthError, serotype.core.OidcError } {
+    let c = server.config
+    let client = authenticate_client(server, req, c.paths.backchannel_authentication, now)?.client
+    if client.is_public() || !has_grant(client, .Ciba) { fail refuse(.UnauthorizedClient, "CIBA is not registered for this client") }
+    let m = client.metadata
+    let mode = serotype.core.CibaDeliveryMode.parse(m.backchannel_token_delivery_mode ?? "poll")?
+    // A pushed token cannot be bound to a key: the client proves none.
+    if mode is .Push && is_sender_constrained(client, c.security_profile) { fail refuse(.UnauthorizedClient, "push mode cannot bind tokens to a key") }
+    let form = req.form()?
+    let params = if form.has("request") || m.backchannel_authentication_request_signing_alg.is_some() { open_ciba_request(server, client, form, now)? } else { form.clone() }
+    let asked = serotype.core.BackchannelAuthRequest.parse(params, mode)?
+    let scopes = client_scopes(client, c, asked.scope)?
+    let user = hinted_user(server, client, asked.hint, now)?
+    let ttl = if asked.requested_expiry is .Some(n) && n < c.ciba_ttl_secs { n } else { c.ciba_ttl_secs }
+    let auth_req_id = rng.token()
+    let progress = serotype.core.PendingGrant { expires_at: after(now, ttl) }
+    let _ = GrantStore.save_pending(handle_key(auth_req_id), PendingRecord {
+        kind: .Ciba, client_id: client.client_id.clone(), scopes: scopes.clone(), sub: .Some(user.sub.clone()), acr_values: asked.acr_values.clone(), binding_message: asked.binding_message.clone(),
+        delivery_mode: mode, notification_token: asked.client_notification_token.clone(), progress,
+    })?
+    let interval: Option<u64> = if mode is .Push { .None } else { .Some(progress.interval) }
+    let answer = serotype.core.BackchannelAuthResponse { auth_req_id: std.Redacted.new(auth_req_id.clone()), expires_in: ttl, interval }
+    let prompt = CibaPrompt {
+        auth_req_id: std.Redacted.new(auth_req_id), client_id: client.client_id.clone(), sub: user.sub.clone(), scopes, acr_values: asked.acr_values.clone(),
+        binding_message: asked.binding_message.clone(), expires_at: progress.expires_at,
+    }
+    .BackchannelStarted { response: serotype.core.HttpResponse.json(200, answer.to_json()), request: prompt }
+}
+
+/// Opens a signed request (CIBA Core §7.1.1), which is good for one use.
+priv fn open_ciba_request(server: Server, client: RegisteredClient, form: serotype.core.Params, now: i64) -> serotype.core.Params needs { GrantStore } fails { StoreError, serotype.core.OAuthError } {
+    let c = server.config
+    let algs = client_algs(c)
+    if client.metadata.backchannel_authentication_request_signing_alg is .Some(only) { algs = algs.filter { a => a.name() == only } }
+    let policy = serotype.core.RequestObjectPolicy { client_id: client.client_id.clone(), issuer: c.issuer.clone(), allowed_algs: algs, now_epoch: now, clock_skew_secs: CLOCK_SKEW_SECS }
+    let opened = serotype.core.open_signed_backchannel_request(form, client.keys, policy)?
+    let until = std.i64.saturating_add(opened.expires_at ?? now, CLOCK_SKEW_SECS + 1)
+    if !GrantStore.consume_jti("ciba_request:${client.client_id}", opened.jti ?? "", until, now)? { fail bad_request("the signed request was used before") }
+    opened.params.clone()
+}
+
+priv fn hinted_user(server: Server, client: RegisteredClient, hint: serotype.core.CibaHint, now: i64) -> UserRecord needs { UserStore } fails { StoreError, serotype.core.OAuthError } {
+    let found = match hint {
+        .LoginHint(login) => UserStore.find_login(login)?
+        .LoginHintToken(token) => UserStore.find_hint_token(token, now)?
+        .IdTokenHint(token) => {
+            let subject = check_hint(server, client, token)?.sub ?? ""
+            let sub = if client.subject_type is .Pairwise { UserStore.find_subject(subject)? ?? "" } else { subject }
+            UserStore.find_user(sub)?
+        }
+    }
+    let .Some(user) = found else { fail refuse(.UnknownUserId, "the hint names no user") }
+    user
+}
+
+/// Approves a CIBA request after `user` authenticated and agreed on their own device. The request
+/// returned, if any, tells the client: a ping, or in push mode the tokens themselves. Send it.
+pub fn approve_ciba_request(server: Server, auth_req_id: std.Redacted<str>, user: Authentication, now: i64, entropy: [u8]) -> Option<serotype.core.HttpRequest> needs { Ports } fails { StoreError, serotype.core.OAuthError, serotype.core.OidcError } {
+    let id = auth_req_id.expose().to_owned()
+    let record = ciba_record(id)?
+    if record.sub != .Some(user.sub.clone()) { fail refuse(.AccessDenied, "another user was asked") }
+    if user.session_id is .Some(session) && !SessionStore.join_session(session, record.client_id)? { fail refuse(.LoginRequired, "the session has ended") }
+    if !GrantStore.decide_pending(handle_key(id), .Some(user.clone()), now)? { fail ciba_gone() }
+    if !(record.delivery_mode is .Push) { return ping(record, id)? }
+    // The tokens go out now, so nothing is left to poll for.
+    let rng = serotype.core.Entropy.new(entropy)?
+    let .Ready(approved) = GrantStore.poll_pending(handle_key(id), now)? else { fail ciba_gone() }
+    let .Some(client) = ClientStore.find_client(record.client_id)? else { fail ciba_gone() }
+    let t = issue_tokens(server, client, pending_grant(approved, mut rng)?, TokenBinding {}, IdTokenParts { auth_req_id: .Some(id.clone()) }, now, mut rng)?
+    let refresh_token: Option<std.Redacted<str>> = match t.refresh_token {
+        .Some(token) => .Some(std.Redacted.new(token))
+        .None => .None
+    }
+    notify(record, .Tokens(serotype.core.PushedTokens {
+        auth_req_id: id, access_token: std.Redacted.new(t.access_token), token_type: token_type(t.binding), refresh_token, expires_in: .Some(t.expires_in), id_token: t.id_token ?? "",
+    }))?
+}
+
+/// Refuses a CIBA request in the user's name. The request returned, if any, tells the client. Send it.
+pub fn deny_ciba_request(auth_req_id: std.Redacted<str>, now: i64) -> Option<serotype.core.HttpRequest> needs { ClientStore, GrantStore } fails { StoreError, serotype.core.OAuthError, serotype.core.OidcError } {
+    let id = auth_req_id.expose().to_owned()
+    let record = ciba_record(id)?
+    if !GrantStore.decide_pending(handle_key(id), .None, now)? { fail ciba_gone() }
+    if !(record.delivery_mode is .Push) { return ping(record, id)? }
+    GrantStore.remove_pending(handle_key(id))?
+    notify(record, .Failed { auth_req_id: id, error: refuse(.AccessDenied, "the user denied the request") })?
+}
+
+priv fn ciba_gone() -> serotype.core.OAuthError { refuse(.ExpiredToken, "the request is unknown, expired or already decided") }
+
+priv fn ciba_record(auth_req_id: str) -> PendingRecord needs { GrantStore } fails { StoreError, serotype.core.OAuthError } {
+    let .Some(record) = GrantStore.find_pending(handle_key(auth_req_id))? else { fail ciba_gone() }
+    if !(record.kind is .Ciba) { fail ciba_gone() }
+    record
+}
+
+priv fn ping(record: PendingRecord, auth_req_id: str) -> Option<serotype.core.HttpRequest> needs { ClientStore } fails { StoreError, serotype.core.OidcError } {
+    if record.delivery_mode is .Ping { notify(record, .Ping(auth_req_id.clone()))? } else { .None }
+}
+
+/// The call to the client's notification endpoint (CIBA Core §10.2, §10.3).
+priv fn notify(record: PendingRecord, note: serotype.core.CibaNotification) -> Option<serotype.core.HttpRequest> needs { ClientStore } fails { StoreError, serotype.core.OidcError } {
+    let .Some(client) = ClientStore.find_client(record.client_id)? else { return .None }
+    let .Some(endpoint) = client.metadata.backchannel_client_notification_endpoint else { return .None }
+    let .Some(token) = record.notification_token else { return .None }
+    .Some(note.to_request(endpoint, token)?)
+}

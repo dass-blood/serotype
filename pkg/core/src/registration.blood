@@ -1,0 +1,661 @@
+/// Dynamic client registration: OpenID Connect Dynamic Client Registration 1.0, RFC 7591, and the
+/// management protocol of RFC 7592.
+namespace serotype.core
+
+/// What a client says about itself. Lists are empty and options none when absent; the methods below
+/// apply the defaults the specifications give to absent members.
+pub struct ClientMetadata {
+    pub redirect_uris: Vec<str> = []
+    pub response_types: Vec<str> = []
+    pub grant_types: Vec<str> = []
+    pub application_type: Option<str> = .None
+    pub contacts: Vec<str> = []
+    pub client_name: Option<str> = .None
+    pub logo_uri: Option<str> = .None
+    pub client_uri: Option<str> = .None
+    pub policy_uri: Option<str> = .None
+    pub tos_uri: Option<str> = .None
+    pub jwks_uri: Option<str> = .None
+    /// The client's public keys, as a JWK Set. Never together with `jwks_uri`.
+    pub jwks: Option<std.json.Value> = .None
+    pub sector_identifier_uri: Option<str> = .None
+    pub subject_type: Option<str> = .None
+    pub id_token_signed_response_alg: Option<str> = .None
+    pub id_token_encrypted_response_alg: Option<str> = .None
+    pub id_token_encrypted_response_enc: Option<str> = .None
+    pub userinfo_signed_response_alg: Option<str> = .None
+    pub userinfo_encrypted_response_alg: Option<str> = .None
+    pub userinfo_encrypted_response_enc: Option<str> = .None
+    pub request_object_signing_alg: Option<str> = .None
+    pub request_object_encryption_alg: Option<str> = .None
+    pub request_object_encryption_enc: Option<str> = .None
+    pub token_endpoint_auth_method: Option<str> = .None
+    pub token_endpoint_auth_signing_alg: Option<str> = .None
+    pub default_max_age: Option<u64> = .None
+    pub require_auth_time: Option<bool> = .None
+    pub default_acr_values: Vec<str> = []
+    pub initiate_login_uri: Option<str> = .None
+    pub request_uris: Vec<str> = []
+    pub scope: Option<str> = .None
+    pub software_id: Option<str> = .None
+    pub software_version: Option<str> = .None
+    /// A JWT with claims about the software (RFC 7591 §2.3). The server decides whom to trust.
+    pub software_statement: Option<str> = .None
+    pub post_logout_redirect_uris: Vec<str> = []
+    pub frontchannel_logout_uri: Option<str> = .None
+    pub frontchannel_logout_session_required: Option<bool> = .None
+    pub backchannel_logout_uri: Option<str> = .None
+    pub backchannel_logout_session_required: Option<bool> = .None
+    pub authorization_signed_response_alg: Option<str> = .None
+    pub authorization_encrypted_response_alg: Option<str> = .None
+    pub authorization_encrypted_response_enc: Option<str> = .None
+    pub require_pushed_authorization_requests: Option<bool> = .None
+    pub require_signed_request_object: Option<bool> = .None
+    pub dpop_bound_access_tokens: Option<bool> = .None
+    pub tls_client_certificate_bound_access_tokens: Option<bool> = .None
+    pub tls_client_auth_subject_dn: Option<str> = .None
+    pub tls_client_auth_san_dns: Option<str> = .None
+    pub tls_client_auth_san_uri: Option<str> = .None
+    pub tls_client_auth_san_ip: Option<str> = .None
+    pub tls_client_auth_san_email: Option<str> = .None
+    pub backchannel_token_delivery_mode: Option<str> = .None
+    pub backchannel_client_notification_endpoint: Option<str> = .None
+    pub backchannel_authentication_request_signing_alg: Option<str> = .None
+    pub backchannel_user_code_parameter: Option<bool> = .None
+    pub authorization_details_types: Vec<str> = []
+    /// Members this package does not know, language-tagged ones such as `client_name#fr` among them.
+    pub extra: Vec<serotype.jose.ExtraParam> = []
+}
+
+/// The members with a field of their own.
+priv const CLIENT_MEMBERS: [str; 56] = [
+    "redirect_uris", "response_types", "grant_types",
+    "application_type", "contacts", "client_name",
+    "logo_uri", "client_uri", "policy_uri",
+    "tos_uri", "jwks_uri", "jwks",
+    "sector_identifier_uri", "subject_type", "id_token_signed_response_alg",
+    "id_token_encrypted_response_alg", "id_token_encrypted_response_enc", "userinfo_signed_response_alg",
+    "userinfo_encrypted_response_alg", "userinfo_encrypted_response_enc", "request_object_signing_alg",
+    "request_object_encryption_alg", "request_object_encryption_enc", "token_endpoint_auth_method",
+    "token_endpoint_auth_signing_alg", "default_max_age", "require_auth_time",
+    "default_acr_values", "initiate_login_uri", "request_uris",
+    "scope", "software_id", "software_version",
+    "software_statement", "post_logout_redirect_uris", "frontchannel_logout_uri",
+    "frontchannel_logout_session_required", "backchannel_logout_uri", "backchannel_logout_session_required",
+    "authorization_signed_response_alg", "authorization_encrypted_response_alg", "authorization_encrypted_response_enc",
+    "require_pushed_authorization_requests", "require_signed_request_object", "dpop_bound_access_tokens",
+    "tls_client_certificate_bound_access_tokens", "tls_client_auth_subject_dn", "tls_client_auth_san_dns",
+    "tls_client_auth_san_uri", "tls_client_auth_san_ip", "tls_client_auth_san_email",
+    "backchannel_token_delivery_mode", "backchannel_client_notification_endpoint", "backchannel_authentication_request_signing_alg",
+    "backchannel_user_code_parameter", "authorization_details_types",
+]
+
+/// What only the server assigns. In a request these are dropped, not kept as extras.
+priv const ISSUED_MEMBERS: [str; 6] = [
+    "client_id", "client_secret", "client_id_issued_at",
+    "client_secret_expires_at", "registration_access_token", "registration_client_uri",
+]
+
+priv fn is_client_member(name: str) -> bool {
+    for k in CLIENT_MEMBERS {
+        if k == name { return true }
+    }
+    for k in ISSUED_MEMBERS {
+        if k == name { return true }
+    }
+    false
+}
+
+priv fn write_client(mut w: serotype.jose.JsonWriter, m: ClientMetadata) {
+    w.some_strs("redirect_uris", m.redirect_uris)
+    w.some_strs("response_types", m.response_types)
+    w.some_strs("grant_types", m.grant_types)
+    w.opt_str("application_type", m.application_type)
+    w.some_strs("contacts", m.contacts)
+    w.opt_str("client_name", m.client_name)
+    w.opt_str("logo_uri", m.logo_uri)
+    w.opt_str("client_uri", m.client_uri)
+    w.opt_str("policy_uri", m.policy_uri)
+    w.opt_str("tos_uri", m.tos_uri)
+    w.opt_str("jwks_uri", m.jwks_uri)
+    if m.jwks is .Some(x) { w.value("jwks", x) }
+    w.opt_str("sector_identifier_uri", m.sector_identifier_uri)
+    w.opt_str("subject_type", m.subject_type)
+    w.opt_str("id_token_signed_response_alg", m.id_token_signed_response_alg)
+    w.opt_str("id_token_encrypted_response_alg", m.id_token_encrypted_response_alg)
+    w.opt_str("id_token_encrypted_response_enc", m.id_token_encrypted_response_enc)
+    w.opt_str("userinfo_signed_response_alg", m.userinfo_signed_response_alg)
+    w.opt_str("userinfo_encrypted_response_alg", m.userinfo_encrypted_response_alg)
+    w.opt_str("userinfo_encrypted_response_enc", m.userinfo_encrypted_response_enc)
+    w.opt_str("request_object_signing_alg", m.request_object_signing_alg)
+    w.opt_str("request_object_encryption_alg", m.request_object_encryption_alg)
+    w.opt_str("request_object_encryption_enc", m.request_object_encryption_enc)
+    w.opt_str("token_endpoint_auth_method", m.token_endpoint_auth_method)
+    w.opt_str("token_endpoint_auth_signing_alg", m.token_endpoint_auth_signing_alg)
+    w.opt_uint("default_max_age", m.default_max_age)
+    w.opt_bool("require_auth_time", m.require_auth_time)
+    w.some_strs("default_acr_values", m.default_acr_values)
+    w.opt_str("initiate_login_uri", m.initiate_login_uri)
+    w.some_strs("request_uris", m.request_uris)
+    w.opt_str("scope", m.scope)
+    w.opt_str("software_id", m.software_id)
+    w.opt_str("software_version", m.software_version)
+    w.opt_str("software_statement", m.software_statement)
+    w.some_strs("post_logout_redirect_uris", m.post_logout_redirect_uris)
+    w.opt_str("frontchannel_logout_uri", m.frontchannel_logout_uri)
+    w.opt_bool("frontchannel_logout_session_required", m.frontchannel_logout_session_required)
+    w.opt_str("backchannel_logout_uri", m.backchannel_logout_uri)
+    w.opt_bool("backchannel_logout_session_required", m.backchannel_logout_session_required)
+    w.opt_str("authorization_signed_response_alg", m.authorization_signed_response_alg)
+    w.opt_str("authorization_encrypted_response_alg", m.authorization_encrypted_response_alg)
+    w.opt_str("authorization_encrypted_response_enc", m.authorization_encrypted_response_enc)
+    w.opt_bool("require_pushed_authorization_requests", m.require_pushed_authorization_requests)
+    w.opt_bool("require_signed_request_object", m.require_signed_request_object)
+    w.opt_bool("dpop_bound_access_tokens", m.dpop_bound_access_tokens)
+    w.opt_bool("tls_client_certificate_bound_access_tokens", m.tls_client_certificate_bound_access_tokens)
+    w.opt_str("tls_client_auth_subject_dn", m.tls_client_auth_subject_dn)
+    w.opt_str("tls_client_auth_san_dns", m.tls_client_auth_san_dns)
+    w.opt_str("tls_client_auth_san_uri", m.tls_client_auth_san_uri)
+    w.opt_str("tls_client_auth_san_ip", m.tls_client_auth_san_ip)
+    w.opt_str("tls_client_auth_san_email", m.tls_client_auth_san_email)
+    w.opt_str("backchannel_token_delivery_mode", m.backchannel_token_delivery_mode)
+    w.opt_str("backchannel_client_notification_endpoint", m.backchannel_client_notification_endpoint)
+    w.opt_str("backchannel_authentication_request_signing_alg", m.backchannel_authentication_request_signing_alg)
+    w.opt_bool("backchannel_user_code_parameter", m.backchannel_user_code_parameter)
+    w.some_strs("authorization_details_types", m.authorization_details_types)
+    for x in m.extra {
+        if !is_client_member(x.name) { w.value(x.name, x.value) }
+    }
+}
+
+/// The body of a registration request.
+pub fn ClientMetadata.to_json(m: ClientMetadata) -> str {
+    let w = serotype.jose.JsonWriter.new()
+    write_client(mut w, m)
+    w.finish()
+}
+
+/// Reads client metadata without judging it; a server calls `ClientMetadata.accept`.
+pub fn ClientMetadata.parse(json: [u8]) -> ClientMetadata fails { OidcError } { read_client(json_doc(json)?)? }
+
+priv fn read_client(v: std.json.Value) -> ClientMetadata fails { OidcError } {
+    let m = ClientMetadata {}
+    m.redirect_uris = list_field(v, "redirect_uris")?
+    m.response_types = list_field(v, "response_types")?
+    m.grant_types = list_field(v, "grant_types")?
+    m.application_type = str_field(v, "application_type")?
+    m.contacts = list_field(v, "contacts")?
+    m.client_name = str_field(v, "client_name")?
+    m.logo_uri = str_field(v, "logo_uri")?
+    m.client_uri = str_field(v, "client_uri")?
+    m.policy_uri = str_field(v, "policy_uri")?
+    m.tos_uri = str_field(v, "tos_uri")?
+    m.jwks_uri = str_field(v, "jwks_uri")?
+    if v.get_view("jwks") is .Some(x) {
+        if !x.is_object() { fail .Invalid("jwks") }
+        m.jwks = .Some(x.to_owned())
+    }
+    m.sector_identifier_uri = str_field(v, "sector_identifier_uri")?
+    m.subject_type = str_field(v, "subject_type")?
+    m.id_token_signed_response_alg = str_field(v, "id_token_signed_response_alg")?
+    m.id_token_encrypted_response_alg = str_field(v, "id_token_encrypted_response_alg")?
+    m.id_token_encrypted_response_enc = str_field(v, "id_token_encrypted_response_enc")?
+    m.userinfo_signed_response_alg = str_field(v, "userinfo_signed_response_alg")?
+    m.userinfo_encrypted_response_alg = str_field(v, "userinfo_encrypted_response_alg")?
+    m.userinfo_encrypted_response_enc = str_field(v, "userinfo_encrypted_response_enc")?
+    m.request_object_signing_alg = str_field(v, "request_object_signing_alg")?
+    m.request_object_encryption_alg = str_field(v, "request_object_encryption_alg")?
+    m.request_object_encryption_enc = str_field(v, "request_object_encryption_enc")?
+    m.token_endpoint_auth_method = str_field(v, "token_endpoint_auth_method")?
+    m.token_endpoint_auth_signing_alg = str_field(v, "token_endpoint_auth_signing_alg")?
+    m.default_max_age = uint_field(v, "default_max_age")?
+    m.require_auth_time = bool_field(v, "require_auth_time")?
+    m.default_acr_values = list_field(v, "default_acr_values")?
+    m.initiate_login_uri = str_field(v, "initiate_login_uri")?
+    m.request_uris = list_field(v, "request_uris")?
+    m.scope = str_field(v, "scope")?
+    m.software_id = str_field(v, "software_id")?
+    m.software_version = str_field(v, "software_version")?
+    m.software_statement = str_field(v, "software_statement")?
+    m.post_logout_redirect_uris = list_field(v, "post_logout_redirect_uris")?
+    m.frontchannel_logout_uri = str_field(v, "frontchannel_logout_uri")?
+    m.frontchannel_logout_session_required = bool_field(v, "frontchannel_logout_session_required")?
+    m.backchannel_logout_uri = str_field(v, "backchannel_logout_uri")?
+    m.backchannel_logout_session_required = bool_field(v, "backchannel_logout_session_required")?
+    m.authorization_signed_response_alg = str_field(v, "authorization_signed_response_alg")?
+    m.authorization_encrypted_response_alg = str_field(v, "authorization_encrypted_response_alg")?
+    m.authorization_encrypted_response_enc = str_field(v, "authorization_encrypted_response_enc")?
+    m.require_pushed_authorization_requests = bool_field(v, "require_pushed_authorization_requests")?
+    m.require_signed_request_object = bool_field(v, "require_signed_request_object")?
+    m.dpop_bound_access_tokens = bool_field(v, "dpop_bound_access_tokens")?
+    m.tls_client_certificate_bound_access_tokens = bool_field(v, "tls_client_certificate_bound_access_tokens")?
+    m.tls_client_auth_subject_dn = str_field(v, "tls_client_auth_subject_dn")?
+    m.tls_client_auth_san_dns = str_field(v, "tls_client_auth_san_dns")?
+    m.tls_client_auth_san_uri = str_field(v, "tls_client_auth_san_uri")?
+    m.tls_client_auth_san_ip = str_field(v, "tls_client_auth_san_ip")?
+    m.tls_client_auth_san_email = str_field(v, "tls_client_auth_san_email")?
+    m.backchannel_token_delivery_mode = str_field(v, "backchannel_token_delivery_mode")?
+    m.backchannel_client_notification_endpoint = str_field(v, "backchannel_client_notification_endpoint")?
+    m.backchannel_authentication_request_signing_alg = str_field(v, "backchannel_authentication_request_signing_alg")?
+    m.backchannel_user_code_parameter = bool_field(v, "backchannel_user_code_parameter")?
+    m.authorization_details_types = list_field(v, "authorization_details_types")?
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !is_client_member(keys[i]) { m.extra.push(serotype.jose.ExtraParam { name: keys[i].clone(), value: values[i].clone() }) }
+        }
+    }
+    m
+}
+
+// Defaults.
+
+/// `["code"]` when absent.
+pub fn ClientMetadata.effective_response_types(m: ClientMetadata) -> Vec<str> { if m.response_types.is_empty() { ["code"] } else { m.response_types.clone() } }
+
+/// `["authorization_code"]` when absent.
+pub fn ClientMetadata.effective_grant_types(m: ClientMetadata) -> Vec<str> { if m.grant_types.is_empty() { ["authorization_code"] } else { m.grant_types.clone() } }
+
+/// `client_secret_basic` when absent.
+pub fn ClientMetadata.auth_method(m: ClientMetadata) -> ClientAuthMethod fails { OidcError } {
+    match m.token_endpoint_auth_method {
+        .Some(name) => ClientAuthMethod.parse(name)?
+        .None => .ClientSecretBasic
+    }
+}
+
+/// RS256 when absent.
+pub fn ClientMetadata.id_token_alg(m: ClientMetadata) -> serotype.jose.JwsAlg fails { OidcError } { known_jws(m.id_token_signed_response_alg ?? "RS256", "id_token_signed_response_alg")? }
+
+pub fn ClientMetadata.is_native(m: ClientMetadata) -> bool { m.application_type == .Some("native") }
+
+/// The keys of `jwks`; empty when the client gave none or uses `jwks_uri`.
+pub fn ClientMetadata.keys(m: ClientMetadata) -> serotype.jose.Jwks fails { OidcError } {
+    let .Some(v) = m.jwks else { return serotype.jose.Jwks.new([]) }
+    try { serotype.jose.Jwks.from_value(v)? } catch { e => fail .Jose(e) }
+}
+
+/// Whether an authorization request may use `uri`: exactly a registered one, except that a native
+/// client's `http` loopback URI may name any port (RFC 8252 §7.3, RFC 9700 §4.1.3).
+pub fn ClientMetadata.allows_redirect(m: ClientMetadata, uri: str) -> bool {
+    if m.redirect_uris.contains(uri) { return true }
+    if !m.is_native() { return false }
+    let .Some(asked) = loopback_parts(uri) else { return false }
+    for r in m.redirect_uris {
+        if loopback_parts(r) is .Some(known) && known == asked { return true }
+    }
+    false
+}
+
+/// An `http` loopback IP URI without its port. `localhost` does not count: it can resolve elsewhere.
+priv fn loopback_parts(uri: str) -> Option<str> {
+    let .Ok(u) = (try { strict_url(uri, "redirect_uri")? }) else { return .None }
+    if u.scheme != "http" || u.host == "localhost" || !is_loopback_host(u.host) || !u.userinfo.is_empty() || u.fragment.is_some() { return .None }
+    let rest = uri["http://".len()..]
+    let end = rest.find("/") ?? rest.len()
+    let query = rest.find("?") ?? rest.len()
+    if query < end { end = query }
+    .Some("${u.host}${rest[end..]}")
+}
+
+// Validation.
+
+@derive(Copy)
+pub struct RegistrationPolicy {
+    pub profile: SecurityProfile = .Standard
+    /// Allows `http://localhost` for web clients. For development only.
+    pub allow_insecure_loopback: bool = false
+}
+
+/// Reads and validates a registration request. The errors are those of RFC 7591 §3.2.2:
+/// `invalid_redirect_uri` for the redirect URIs and `invalid_client_metadata` for the rest.
+pub fn ClientMetadata.accept(json: [u8], p: RegistrationPolicy) -> ClientMetadata fails { OAuthError } {
+    let m = ClientMetadata.parse(json) catch { e => fail e.to_oauth(.InvalidClientMetadata) }
+    m.validate(p)?
+    m
+}
+
+pub fn ClientMetadata.validate(m: ClientMetadata, p: RegistrationPolicy) fails { OAuthError } {
+    let redirects = uses_redirects(m, p.profile) catch { e => fail e.to_oauth(.InvalidClientMetadata) }
+    if redirects && m.redirect_uris.is_empty() { fail OAuthError.new(.InvalidRedirectUri, "redirect_uris is required") }
+    for uri in m.redirect_uris { check_redirect(m, uri, p) catch { e => fail e.to_oauth(.InvalidRedirectUri) } }
+    check_client(m, p) catch { e => fail e.to_oauth(.InvalidClientMetadata) }
+}
+
+/// Checks that response types and grant types name the same flows (RFC 7591 §2.1), and says whether
+/// one of them redirects.
+priv fn uses_redirects(m: ClientMetadata, profile: SecurityProfile) -> bool fails { OidcError } {
+    let grants = m.effective_grant_types()
+    for g in grants {
+        let known = GrantType.parse(g) catch { _ => fail .Unsupported("grant type") }
+        if !profile.allows_grant(known) { fail .Invalid("grant_types") }
+    }
+    let code = grants.contains("authorization_code")
+    let implicit = grants.contains("implicit")
+    // A client of the device flow alone has no response type; the default would contradict it.
+    if m.response_types.is_empty() && !code && !implicit { return false }
+    for name in m.effective_response_types() {
+        let t = ResponseType.parse(name) catch { _ => fail .Unsupported("response type") }
+        if !profile.allows_response_type(t) { fail .Invalid("response_types") }
+        if t.has_code() && !code { fail .Invalid("grant_types") }
+        if (t.has_id_token() || t.has_token()) && !implicit && profile.allows_implicit() { fail .Invalid("grant_types") }
+    }
+    true
+}
+
+/// OpenID Connect DCR §2 `application_type`, with the custom schemes and claimed `https` URIs of
+/// RFC 8252 for native clients.
+priv fn check_redirect(m: ClientMetadata, uri: str, p: RegistrationPolicy) fails { OidcError } {
+    if uri.contains("#") { fail .BadUrl("redirect_uris") }
+    if !m.is_native() {
+        secure_url(uri, "redirect_uris", p.allow_insecure_loopback)?
+        return
+    }
+    if uri.starts_with("https://") || uri.starts_with("http://") {
+        secure_url(uri, "redirect_uris", true)?
+        return
+    }
+    check_private_scheme(uri)?
+}
+
+/// RFC 8252 §7.1: a private-use scheme is a reversed domain name. Its dot also keeps out
+/// `javascript:`, `data:` and every other scheme a browser gives a meaning.
+priv fn check_private_scheme(uri: str) fails { OidcError } {
+    let bytes = std.bytes.of_str(uri)
+    let colon = uri.find(":") ?? 0
+    if colon == 0 { fail .BadUrl("redirect_uris") }
+    let dotted = false
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        if c <= 0x20 || c >= 0x7f || c == '\\' || c == '"' || c == '<' || c == '>' { fail .BadUrl("redirect_uris") }
+        if i >= colon { continue }
+        if c == '.' { dotted = true } else if !(is_alnum(c) || c == '+' || c == '-') { fail .BadUrl("redirect_uris") }
+    }
+    if !dotted || bytes[0] == '.' || (bytes[0] >= '0' && bytes[0] <= '9') { fail .BadUrl("redirect_uris") }
+}
+
+priv fn check_client(m: ClientMetadata, p: RegistrationPolicy) fails { OidcError } {
+    if m.application_type is .Some(t) && t != "web" && t != "native" { fail .Invalid("application_type") }
+    check_client_urls(m, p.allow_insecure_loopback)?
+    check_client_keys(m)?
+    check_client_auth(m, p.profile)?
+    check_client_algs(m, p.profile)?
+    check_client_ciba(m, p)?
+    let subject: SubjectType = match m.subject_type {
+        .Some(s) => SubjectType.parse(s)?
+        .None => .Public
+    }
+    if subject is .Pairwise && !m.redirect_uris.is_empty() { let _ = sector_identifier(m.sector_identifier_uri, m.redirect_uris)? }
+}
+
+priv fn check_client_urls(m: ClientMetadata, loopback: bool) fails { OidcError } {
+    check_endpoint(m.jwks_uri, "jwks_uri", loopback)?
+    check_endpoint(m.sector_identifier_uri, "sector_identifier_uri", false)?
+    check_endpoint(m.initiate_login_uri, "initiate_login_uri", loopback)?
+    check_endpoint(m.backchannel_logout_uri, "backchannel_logout_uri", loopback)?
+    check_endpoint(m.frontchannel_logout_uri, "frontchannel_logout_uri", loopback)?
+    // These end up as links and images on the consent page.
+    for (url, name) in [(m.logo_uri.clone(), "logo_uri"), (m.client_uri.clone(), "client_uri"), (m.policy_uri.clone(), "policy_uri"), (m.tos_uri.clone(), "tos_uri")] {
+        if url is .Some(text) {
+            let u = strict_url(text, name)?
+            if !(u.scheme == "https" || u.scheme == "http") { fail .BadUrl(name.clone()) }
+        }
+    }
+    // A fragment is allowed here: it carries the hash of the request object (OpenID Connect Core §6.2).
+    for uri in m.request_uris { secure_url(uri, "request_uris", loopback)? }
+    for uri in m.post_logout_redirect_uris {
+        if uri.contains("#") { fail .BadUrl("post_logout_redirect_uris") }
+        if m.is_native() && !uri.starts_with("http") { check_private_scheme(uri) catch { _ => fail .BadUrl("post_logout_redirect_uris") } } else { secure_url(uri, "post_logout_redirect_uris", loopback || m.is_native())? }
+    }
+    // Front-Channel Logout §2: scheme, host and port must be those of a redirect URI.
+    if m.frontchannel_logout_uri is .Some(text) {
+        let wanted = strict_url(text, "frontchannel_logout_uri")?.origin()
+        let found = false
+        for r in m.redirect_uris {
+            if (try { strict_url(r, "redirect_uris")? }) is .Ok(u) && u.origin() == wanted { found = true }
+        }
+        if !found { fail .Invalid("frontchannel_logout_uri") }
+    }
+}
+
+/// `jwks` and `jwks_uri` exclude each other, and `jwks` holds public keys only.
+priv fn check_client_keys(m: ClientMetadata) fails { OidcError } {
+    let .Some(jwks) = m.jwks else { return }
+    if m.jwks_uri.is_some() { fail .Invalid("jwks and jwks_uri together") }
+    let .Some(keys) = jwks.get_view("keys") else { fail .Invalid("jwks") }
+    if !keys.is_array() || keys.len() == 0 { fail .Invalid("jwks") }
+    for i in 0..keys.len() {
+        // Read from the JSON itself: a key this package cannot use may still be a leaked secret.
+        if keys.at_view(i) is .Some(k) {
+            if k.get_view("d") is .Some(_) || k.get_view("k") is .Some(_) { fail .Invalid("jwks: private or symmetric key") }
+        }
+    }
+    if m.keys()?.keys.is_empty() { fail .Unsupported("every key of jwks") }
+}
+
+priv fn has_keys(m: ClientMetadata) -> bool { m.jwks.is_some() || m.jwks_uri.is_some() }
+
+priv fn check_client_auth(m: ClientMetadata, profile: SecurityProfile) fails { OidcError } {
+    let method = m.auth_method()?
+    if !profile.allows_client_auth(method) { fail .Invalid("token_endpoint_auth_method") }
+    if (method is .PrivateKeyJwt | .SelfSignedTlsClientAuth) && !has_keys(m) { fail .Missing("jwks or jwks_uri") }
+    if m.token_endpoint_auth_signing_alg is .Some(name) {
+        let alg = signing_alg(name, "token_endpoint_auth_signing_alg", profile)?
+        let ok = match method {
+            .ClientSecretJwt => alg.is_symmetric()
+            .PrivateKeyJwt => alg.is_asymmetric()
+            _ => true
+        }
+        if !ok { fail .Invalid("token_endpoint_auth_signing_alg") }
+    }
+    // RFC 8705 §2.1.2: exactly one way to name the certificate.
+    let names: u64 = 0
+    for n in [m.tls_client_auth_subject_dn.is_some(), m.tls_client_auth_san_dns.is_some(), m.tls_client_auth_san_uri.is_some(), m.tls_client_auth_san_ip.is_some(), m.tls_client_auth_san_email.is_some()] {
+        if n { names += 1 }
+    }
+    if method is .TlsClientAuth && names != 1 { fail .Invalid("tls_client_auth subject") }
+    // RFC 6749 §4.4: only confidential clients act for themselves.
+    if method is .None && m.effective_grant_types().contains("client_credentials") { fail .Invalid("grant_types") }
+}
+
+priv fn known_jws(name: str, member: str) -> serotype.jose.JwsAlg fails { OidcError } {
+    try { serotype.jose.JwsAlg.parse(name)? } catch { _ => fail .Unsupported(member.clone()) }
+}
+
+/// A signature algorithm the profile allows. Never `none`.
+priv fn signing_alg(name: str, member: str, profile: SecurityProfile) -> serotype.jose.JwsAlg fails { OidcError } {
+    let alg = known_jws(name, member)?
+    if alg is .None || !profile.allowed_jws_algs().contains(alg) { fail .Invalid(member.clone()) }
+    alg
+}
+
+priv fn check_client_algs(m: ClientMetadata, profile: SecurityProfile) fails { OidcError } {
+    let shares_secret = m.auth_method()?.uses_shared_secret()
+    for (value, member) in [
+        (m.id_token_signed_response_alg.clone(), "id_token_signed_response_alg"), (m.userinfo_signed_response_alg.clone(), "userinfo_signed_response_alg"),
+        (m.request_object_signing_alg.clone(), "request_object_signing_alg"), (m.authorization_signed_response_alg.clone(), "authorization_signed_response_alg"),
+    ] {
+        let .Some(name) = value else { continue }
+        if name == "none" {
+            // OpenID Connect DCR §2: only where TLS alone already authenticates the sender.
+            if !(profile is .Standard) || member == "authorization_signed_response_alg" { fail .Invalid(member.clone()) }
+            if member == "id_token_signed_response_alg" {
+                for t in m.effective_response_types() {
+                    if t != "code" { fail .Invalid(member.clone()) }
+                }
+            }
+            continue
+        }
+        let alg = signing_alg(name, member, profile)?
+        // An HMAC needs a secret the client has.
+        if alg.is_symmetric() && !shares_secret { fail .Invalid(member.clone()) }
+        if member == "request_object_signing_alg" && alg.is_asymmetric() && !has_keys(m) { fail .Missing("jwks or jwks_uri") }
+    }
+    // The default ID Token algorithm must also be one the profile allows.
+    if m.id_token_signed_response_alg.is_none() && !profile.allowed_jws_algs().contains(.RS256) && m.effective_grant_types().contains("authorization_code") { fail .Missing("id_token_signed_response_alg") }
+    check_encryption(m, m.id_token_encrypted_response_alg, m.id_token_encrypted_response_enc, "id_token_encrypted_response")?
+    check_encryption(m, m.userinfo_encrypted_response_alg, m.userinfo_encrypted_response_enc, "userinfo_encrypted_response")?
+    check_encryption(m, m.authorization_encrypted_response_alg, m.authorization_encrypted_response_enc, "authorization_encrypted_response")?
+    if m.authorization_encrypted_response_alg.is_some() && m.authorization_signed_response_alg == .Some("none") { fail .Invalid("authorization_encrypted_response_alg") }
+    // Request objects are encrypted to the provider, so the client's keys do not matter.
+    if m.request_object_encryption_alg is .Some(alg) { known_jwe(alg, "request_object_encryption_alg")? }
+    if m.request_object_encryption_enc is .Some(enc) {
+        if m.request_object_encryption_alg.is_none() { fail .Missing("request_object_encryption_alg") }
+        known_enc(enc, "request_object_encryption_enc")?
+    }
+}
+
+priv fn known_jwe(name: str, member: str) -> serotype.jose.JweAlg fails { OidcError } {
+    try { serotype.jose.JweAlg.parse(name)? } catch { _ => fail .Unsupported(member.clone()) }
+}
+
+priv fn known_enc(name: str, member: str) fails { OidcError } {
+    let _ = serotype.jose.JweEnc.parse(name) catch { _ => fail .Unsupported(member.clone()) }
+}
+
+/// An `enc` needs an `alg`, and an `alg` needs a key to encrypt to.
+priv fn check_encryption(m: ClientMetadata, alg: Option<str>, enc: Option<str>, member: str) fails { OidcError } {
+    if enc is .Some(e) {
+        if alg.is_none() { fail .Missing("${member}_alg") }
+        known_enc(e, "${member}_enc")?
+    }
+    if alg is .Some(a) {
+        let known = known_jwe(a, "${member}_alg")?
+        if known.is_asymmetric() && !has_keys(m) { fail .Missing("jwks or jwks_uri") }
+        if known.is_symmetric() && !m.auth_method()?.uses_shared_secret() { fail .Invalid("${member}_alg") }
+    }
+}
+
+/// CIBA Core §4.
+priv fn check_client_ciba(m: ClientMetadata, p: RegistrationPolicy) fails { OidcError } {
+    if m.backchannel_authentication_request_signing_alg is .Some(name) {
+        if !signing_alg(name, "backchannel_authentication_request_signing_alg", p.profile)?.is_asymmetric() { fail .Invalid("backchannel_authentication_request_signing_alg") }
+        if !has_keys(m) { fail .Missing("jwks or jwks_uri") }
+    }
+    check_endpoint(m.backchannel_client_notification_endpoint, "backchannel_client_notification_endpoint", p.allow_insecure_loopback)?
+    let ciba = m.effective_grant_types().contains(GrantType.Ciba.name())
+    let .Some(name) = m.backchannel_token_delivery_mode else {
+        if ciba { fail .Missing("backchannel_token_delivery_mode") }
+        return
+    }
+    let mode = CibaDeliveryMode.parse(name)?
+    // Push delivers without a token request, so only the others need the grant.
+    if !(mode is .Push) && !ciba { fail .Invalid("grant_types") }
+    if mode.notifies() && m.backchannel_client_notification_endpoint.is_none() { fail .Missing("backchannel_client_notification_endpoint") }
+    if mode is .Push && p.profile is .Fapi2 { fail .Invalid("backchannel_token_delivery_mode") }
+    if m.auth_method()? is .None { fail .Invalid("token_endpoint_auth_method") }
+}
+
+/// Checks the document fetched from `sector_identifier_uri`: a JSON array holding every redirect URI
+/// (OpenID Connect DCR §5). Without this check a client could join a sector that is not its own.
+pub fn check_sector_document(json: [u8], redirect_uris: Vec<str>) fails { OidcError } {
+    let v = try { std.json.Doc.parse_bytes_with(json, std.json.ParseOptions { max_depth: 4, surrogates: .Reject })?.to_value() } catch { std.json.Bad { .. } => fail .Malformed("sector identifier document") }
+    if !v.is_array() { fail .Malformed("sector identifier document") }
+    let listed: Vec<str> = []
+    for i in 0..v.len() {
+        let text: Option<str> = match v.at_view(i) {
+            .Some(x) => x.as_str()
+            .None => .None
+        }
+        let .Some(uri) = text else { fail .Malformed("sector identifier document") }
+        listed.push(uri)
+    }
+    for uri in redirect_uris {
+        if !listed.contains(uri) { fail .Invalid("redirect_uris: not in the sector identifier document") }
+    }
+}
+
+// The registration response and its management (RFC 7591 §3.2.1, RFC 7592).
+
+/// A registered client, as the server answers and stores it.
+pub struct ClientRegistration {
+    pub client_id: str
+    pub client_secret: Option<std.Redacted<str>> = .None
+    pub client_id_issued_at: Option<i64> = .None
+    /// Zero means never. Required with a secret; `to_json` writes zero when it is none.
+    pub client_secret_expires_at: Option<i64> = .None
+    pub registration_access_token: Option<std.Redacted<str>> = .None
+    pub registration_client_uri: Option<str> = .None
+    pub metadata: ClientMetadata
+}
+
+priv fn exposed(secret: Option<std.Redacted<str>>) -> Option<str> {
+    match secret {
+        .Some(s) => .Some(s.expose().to_owned())
+        .None => .None
+    }
+}
+
+priv fn secret_field(v: std.json.Value, name: str) -> Option<std.Redacted<str>> fails { OidcError } {
+    match str_field(v, name)? {
+        .Some(s) => .Some(std.Redacted.new(s))
+        .None => .None
+    }
+}
+
+/// The response body. It holds the client's credentials.
+pub fn ClientRegistration.to_json(r: ClientRegistration) -> str {
+    let w = serotype.jose.JsonWriter.new()
+    w.str("client_id", r.client_id)
+    if r.client_secret.is_some() {
+        w.opt_str("client_secret", exposed(r.client_secret))
+        w.int("client_secret_expires_at", r.client_secret_expires_at ?? 0)
+    }
+    w.opt_int("client_id_issued_at", r.client_id_issued_at)
+    w.opt_str("registration_access_token", exposed(r.registration_access_token))
+    w.opt_str("registration_client_uri", r.registration_client_uri)
+    write_client(mut w, r.metadata)
+    w.finish()
+}
+
+/// 201 for a new registration, 200 for a read or update. Never stored by caches.
+pub fn ClientRegistration.to_response(r: ClientRegistration, created: bool) -> HttpResponse { HttpResponse.json(if created { 201 } else { 200 }, r.to_json()) }
+
+pub fn ClientRegistration.parse(json: [u8]) -> ClientRegistration fails { OidcError } {
+    let v = json_doc(json)?
+    let .Some(client_id) = str_field(v, "client_id")? else { fail .Missing("client_id") }
+    if client_id.is_empty() { fail .Missing("client_id") }
+    let r = ClientRegistration {
+        client_id, client_secret: secret_field(v, "client_secret")?, client_id_issued_at: date_field(v, "client_id_issued_at")?,
+        client_secret_expires_at: date_field(v, "client_secret_expires_at")?, registration_access_token: secret_field(v, "registration_access_token")?,
+        registration_client_uri: str_field(v, "registration_client_uri")?, metadata: read_client(v)?,
+    }
+    if r.client_secret.is_some() && r.client_secret_expires_at.is_none() { fail .Missing("client_secret_expires_at") }
+    // OpenID Connect DCR §3.2: both or neither.
+    if r.registration_access_token.is_some() != r.registration_client_uri.is_some() { fail .Missing("registration_client_uri or registration_access_token") }
+    check_endpoint(r.registration_client_uri, "registration_client_uri", true)?
+    r
+}
+
+/// Whether the client secret is still good at `now_epoch`.
+pub fn ClientRegistration.is_secret_current(r: ClientRegistration, now_epoch: i64) -> bool {
+    let expires = r.client_secret_expires_at ?? 0
+    expires == 0 || now_epoch < expires
+}
+
+/// The body of an update (RFC 7592 §2.2): the whole metadata with `client_id` and the current
+/// secret, and none of the values only the server assigns.
+pub fn ClientRegistration.update_json(r: ClientRegistration) -> str {
+    let w = serotype.jose.JsonWriter.new()
+    w.str("client_id", r.client_id)
+    w.opt_str("client_secret", exposed(r.client_secret))
+    write_client(mut w, r.metadata)
+    w.finish()
+}
+
+/// Reads an update on the server's side and validates it like a new registration. The client may not
+/// change its identifier or choose its own secret, and must not send the server's values back.
+pub fn ClientRegistration.accept_update(current: ClientRegistration, json: [u8], p: RegistrationPolicy) -> ClientMetadata fails { OAuthError } {
+    let m = ClientMetadata.accept(json, p)?
+    let v = json_doc(json) catch { e => fail e.to_oauth(.InvalidClientMetadata) }
+    for name in ["registration_access_token", "registration_client_uri", "client_secret_expires_at", "client_id_issued_at"] {
+        if v.get_view(name) is .Some(_) { fail bad_request("$name is not allowed in an update") }
+    }
+    let id: Option<str> = str_field(v, "client_id") catch { e => fail e.to_oauth(.InvalidRequest) }
+    if id != .Some(current.client_id.clone()) { fail bad_request("client_id does not match") }
+    let given: Option<std.Redacted<str>> = secret_field(v, "client_secret") catch { e => fail e.to_oauth(.InvalidRequest) }
+    if given is .Some(secret) {
+        let .Some(stored) = current.client_secret else { fail bad_request("client_secret does not match") }
+        verify_client_secret(secret, stored) catch { _ => fail bad_request("client_secret does not match") }
+    }
+    m
+}

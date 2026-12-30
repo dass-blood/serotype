@@ -1,0 +1,113 @@
+/// Who is calling: client authentication at every direct endpoint, and the proofs and certificates
+/// that bind tokens to a key.
+namespace serotype.op
+
+/// An authenticated client.
+priv struct Caller {
+    client: RegisteredClient
+    /// The certificate of the connection, which can bind tokens whatever the method was.
+    x5t_s256: Option<str>
+}
+
+/// How far a client's clock may be off.
+priv const CLOCK_SKEW_SECS: i64 = 60
+
+/// Authenticates the client of a form POST by exactly the method it registered. `path` is the
+/// endpoint's.
+priv fn authenticate_client(server: Server, req: serotype.core.HttpRequest, path: str, now: i64) -> Caller needs { ClientStore, GrantStore } fails { StoreError, serotype.core.OAuthError } {
+    let c = server.config
+    let given = serotype.core.extract_client_auth(req)?
+    let .Some(client) = ClientStore.find_client(given.client_id())? else { fail unknown_client() }
+    if !given.matches(client.auth_method) { fail refuse(.InvalidClient, "the client is registered for another authentication method") }
+    if !c.security_profile.allows_client_auth(client.auth_method) { fail refuse(.InvalidClient, "client authentication method not allowed") }
+    match given {
+        .None(_) => {}
+        .SecretBasic { secret, .. } => check_secret(client, secret, now)?
+        .SecretPost { secret, .. } => check_secret(client, secret, now)?
+        .Assertion { assertion, .. } => check_assertion(server, client, assertion, path, now)?
+        .Tls { .. } => {
+            let .Some(der) = req.client_cert else { fail unknown_client() }
+            let known = if client.auth_method is .SelfSignedTlsClientAuth { serotype.core.is_registered_certificate(client.keys, der) } else { has_registered_name(der, client.metadata) }
+            if !known { fail unknown_client() }
+        }
+    }
+    let x5t_s256: Option<str> = match req.client_cert {
+        .Some(der) => .Some(serotype.core.cert_thumbprint(der))
+        .None => .None
+    }
+    Caller { client: client.clone(), x5t_s256 }
+}
+
+/// The same answer for a client that does not exist and one that failed to prove itself.
+priv fn unknown_client() -> serotype.core.OAuthError { refuse(.InvalidClient, "client authentication failed") }
+
+priv fn check_secret(client: RegisteredClient, presented: std.Redacted<str>, now: i64) fails { serotype.core.OAuthError } {
+    let .Some(stored) = client.client_secret else { fail unknown_client() }
+    serotype.core.verify_client_secret(presented, stored)?
+    if client.client_secret_expires_at is .Some(at) && at != 0 && now >= at { fail refuse(.InvalidClient, "the client secret has expired") }
+}
+
+/// `client_secret_jwt` and `private_key_jwt`, each assertion good for one request.
+priv fn check_assertion(server: Server, client: RegisteredClient, assertion: std.Redacted<str>, path: str, now: i64) needs { GrantStore } fails { StoreError, serotype.core.OAuthError } {
+    let c = server.config
+    let keys = client.keys.clone()
+    if client.auth_method is .ClientSecretJwt {
+        let .Some(secret) = client.client_secret else { fail unknown_client() }
+        check_secret(client, secret, now)?
+        keys = serotype.jose.Jwks.of(serotype.core.client_secret_key(secret) catch { _ => fail unknown_client() })
+    }
+    let algs = client_algs(c)
+    if client.metadata.token_endpoint_auth_signing_alg is .Some(only) { algs = algs.filter { a => a.name() == only } }
+    // The issuer is what FAPI 2.0 wants; the endpoint URLs are what older clients send.
+    let strict = c.security_profile is .Fapi2
+    let audiences: Vec<str> = if strict { [c.issuer.clone()] } else { [c.issuer.clone(), c.url(c.paths.token), c.url(path)] }
+    let policy = serotype.core.AssertionPolicy { client_id: client.client_id.clone(), method: client.auth_method, allowed_algs: algs, audiences, now_epoch: now, clock_skew_secs: CLOCK_SKEW_SECS, require_single_audience: strict }
+    let verified = serotype.core.verify_client_assertion(assertion.expose().to_owned(), keys, policy)?
+    let until = std.i64.saturating_add(verified.expires_at, CLOCK_SKEW_SECS + 1)
+    if !GrantStore.consume_jti("client_assertion:${client.client_id}", verified.jti, until, now)? { fail refuse(.InvalidClient, "client assertion was used before") }
+}
+
+// DPoP.
+
+/// How long one server nonce is handed out. The one before it is still accepted.
+priv const NONCE_PERIOD_SECS: i64 = 300
+
+/// The nonces in force, newest first. They are derived from the time, so every instance of the
+/// server knows them without sharing anything.
+priv fn dpop_nonces(config: Config, now: i64) -> Vec<str> {
+    let period = std.i64.div_floor(now, NONCE_PERIOD_SECS)
+    let key = derived_secret(config, "dpop-nonce")
+    let out: Vec<str> = []
+    for n in [period, period - 1] { out.push(serotype.jose.base64url_encode(std.crypto.hmac_sha256(key, "$n"))) }
+    out
+}
+
+/// Verifies the request's DPoP proof, if it has one, and returns the thumbprint of its key.
+/// `access_token` at a protected resource, where the proof must name the token. The proof is good once.
+priv fn check_dpop(server: Server, req: serotype.core.HttpRequest, path: str, access_token: Option<str>, now: i64) -> Option<str> needs { GrantStore } fails { StoreError, serotype.core.OAuthError, Refusal } {
+    let c = server.config
+    let .Some(proof) = serotype.core.dpop_header(req)? else { return .None }
+    let nonces = if c.require_dpop_nonce { dpop_nonces(c, now) } else { [] }
+    // The URL is this server's own idea of it: a Host header is the client's to choose.
+    let policy = serotype.core.DpopPolicy { method: req.method, url: c.url(path), now_epoch: now, allowed_algs: client_algs(c), access_token: access_token.clone(), nonces: nonces.clone() }
+    let verified = serotype.core.verify_dpop_proof(proof, policy) catch {
+        e => {
+            if e.code is .UseDpopNonce { fail Refusal { error: e.clone(), headers: [serotype.core.Header { name: "DPoP-Nonce", value: nonces[0].clone() }] } }
+            fail e
+        }
+    }
+    let until = std.i64.saturating_add(verified.issued_at, policy.max_age_secs + policy.future_skew_secs + 1)
+    if !GrantStore.consume_jti("dpop:${verified.jkt}", verified.jti, until, now)? { fail refuse(.InvalidDpopProof, "DPoP proof was used before") }
+    .Some(verified.jkt.clone())
+}
+
+/// What to bind this client's new tokens to. A client that has to bind them and brought neither a
+/// proof nor a certificate is refused.
+priv fn token_binding(server: Server, caller: Caller, jkt: Option<str>) -> TokenBinding fails { serotype.core.OAuthError } {
+    let m = caller.client.metadata
+    if m.dpop_bound_access_tokens == .Some(true) && jkt.is_none() { fail refuse(.InvalidDpopProof, "a DPoP proof is required") }
+    let wants_cert = m.tls_client_certificate_bound_access_tokens == .Some(true) || (server.config.security_profile.requires_sender_constrained_tokens() && jkt.is_none())
+    let x5t_s256: Option<str> = if wants_cert && jkt.is_none() { caller.x5t_s256.clone() } else { .None }
+    if jkt.is_none() && x5t_s256.is_none() && is_sender_constrained(caller.client, server.config.security_profile) { fail bad_request("the tokens must be bound to a DPoP key or a client certificate") }
+    TokenBinding { jkt: jkt.clone(), x5t_s256 }
+}

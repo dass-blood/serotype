@@ -1,0 +1,203 @@
+namespace serotype.core
+
+priv const OP: str = "https://op.example"
+
+priv fn auth_params() -> Params {
+    Params { items: [param("client_id", "c1"), param("response_type", "code"), param("redirect_uri", "https://rp.example/cb"), param("scope", "openid"), param("state", "s&1"), param("max_age", "60"), param("claims", "{\"id_token\":{\"acr\":null}}")] }
+}
+
+priv fn request_object(params: Params) -> RequestObject { RequestObject { client_id: "c1", audience: OP, params: params.clone(), now_epoch: NOW } }
+
+priv fn request_policy() -> RequestObjectPolicy { RequestObjectPolicy { client_id: "c1", issuer: OP, allowed_algs: [.ES256], now_epoch: NOW } }
+
+/// Signs arbitrary claims, for tokens the builders refuse to make.
+priv fn forged(claims: str, typ: str, key: serotype.jose.Jwk) -> str fails { serotype.jose.JoseError } {
+    serotype.jose.jwt_sign(serotype.jose.JwsHeader { alg: .ES256, typ: .Some(typ.clone()) }, claims, key)?
+}
+
+priv fn outer(items: Vec<Param>) -> Params { Params { items: items.clone() } }
+
+test "JAR: parameters round-trip in their own JSON types" {
+    let key = ec_key(1)?
+    let params = auth_params()
+    params.add("resource", "https://a.example")
+    params.add("resource", "https://b.example")
+    let token = request_object(params).sign(.ES256, key)?
+    let c = serotype.jose.jwt_verify(token, key, serotype.jose.JwtValidationPolicy { allowed_algs: [.ES256], now_epoch: NOW, required_typ: .Some(REQUEST_OBJECT_TYP) })?.claims
+    assert c.iss == .Some("c1") && c.aud.contains(OP) && c.all.get_view("max_age") is .Some(n) && n.is_number()
+    assert c.all.get_view("claims") is .Some(v) && v.is_object()
+    let got = verify_request_object(token, key, outer([param("client_id", "c1")]), request_policy(), .None)?
+    assert got.get("state") == .Some("s&1") && got.get("max_age") == .Some("60") && got.get("claims") == params.get("claims")
+    assert got.get_all("resource") == ["https://a.example", "https://b.example"] && !got.has("iss") && !got.has("exp")
+}
+
+test "JAR: signed then encrypted" {
+    let key = ec_key(1)?
+    let op_key = ec_key(2)?
+    let signed = request_object(auth_params()).sign(.ES256, key)?
+    let jwe = encrypt_request_object(signed, serotype.jose.JweHeader { alg: .EcdhEs, enc: .A256GCM }, op_key.to_public()?, Vec.filled<u8>(128, 7))?
+    let policy = serotype.jose.JwePolicy { allowed_algs: [.EcdhEs], allowed_encs: [.A256GCM] }
+    let got = verify_request_object(jwe, key, outer([param("client_id", "c1")]), request_policy(), .Some(Decryption { keys: serotype.jose.Jwks.of(op_key), policy: policy.clone() }))?
+    assert got.get("scope") == .Some("openid")
+    assert (try { verify_request_object(jwe, key, outer([param("client_id", "c1")]), request_policy(), .None)? }) is .Err(OAuthError { code: .InvalidRequestObject, .. })
+    let wrong = Decryption { keys: serotype.jose.Jwks.of(ec_key(3)?), policy }
+    assert (try { verify_request_object(jwe, key, outer([param("client_id", "c1")]), request_policy(), .Some(wrong))? }) is .Err(OAuthError { code: .InvalidRequestObject, .. })
+}
+
+test "JAR: outer parameters must agree, and unsigned ones do not count" {
+    let key = ec_key(1)?
+    let token = request_object(auth_params()).sign(.ES256, key)?
+    for bad in [outer([]), outer([param("client_id", "c2")]), outer([param("client_id", "c1"), param("response_type", "id_token")])] {
+        assert (try { verify_request_object(token, key, bad, request_policy(), .None)? }) is .Err(OAuthError { code: .InvalidRequest, .. })
+    }
+    let extra = outer([param("client_id", "c1"), param("response_type", "code"), param("nonce", "unsigned"), param("scope", "openid admin")])
+    let strict = verify_request_object(token, key, extra, request_policy(), .None)?
+    assert !strict.has("nonce") && strict.get("scope") == .Some("openid")
+    let lenient = request_policy()
+    lenient.combine_outer = true
+    let merged = verify_request_object(token, key, extra, lenient, .None)?
+    assert merged.get("nonce") == .Some("unsigned") && merged.get("scope") == .Some("openid")
+}
+
+test "JAR: every bad claim is invalid_request_object" {
+    let key = ec_key(1)?
+    let form = outer([param("client_id", "c1")])
+    let good = "\"iss\":\"c1\",\"aud\":\"$OP\",\"client_id\":\"c1\",\"response_type\":\"code\""
+    let bad = [
+        "{\"iss\":\"c2\",\"aud\":\"$OP\",\"client_id\":\"c1\",\"exp\":${NOW + 60}}",
+        "{\"iss\":\"c1\",\"aud\":\"https://evil.example\",\"client_id\":\"c1\",\"exp\":${NOW + 60}}",
+        "{\"iss\":\"c1\",\"client_id\":\"c1\",\"exp\":${NOW + 60}}",
+        "{$good}",
+        "{$good,\"exp\":${NOW - 61}}",
+        "{$good,\"exp\":${NOW + 600},\"nbf\":${NOW + 61}}",
+        "{\"iss\":\"c1\",\"aud\":\"$OP\",\"exp\":${NOW + 60}}",
+        "{\"iss\":\"c1\",\"aud\":\"$OP\",\"client_id\":\"c2\",\"exp\":${NOW + 60}}",
+        "{$good,\"exp\":${NOW + 60},\"request_uri\":\"https://evil.example/r\"}",
+        "{$good,\"exp\":${NOW + 60},\"request\":\"x.y.z\"}",
+        "{$good,\"exp\":${NOW + 60},\"scope\":[\"openid\",\"x\"]}",
+        "{$good,\"exp\":${NOW + 60},\"state\":null}",
+    ]
+    for claims in bad {
+        let token = forged(claims, REQUEST_OBJECT_TYP, key)?
+        assert (try { verify_request_object(token, key, form, request_policy(), .None)? }) is .Err(OAuthError { code: .InvalidRequestObject, .. })
+    }
+    let ok = forged("{$good,\"exp\":${NOW + 60}}", REQUEST_OBJECT_TYP, key)?
+    let _ = verify_request_object(ok, key, form, request_policy(), .None)?
+    let wrong_key = ec_key(2)?
+    assert (try { verify_request_object(ok, wrong_key, form, request_policy(), .None)? }) is .Err(_)
+}
+
+test "JAR: token types and alg none" {
+    let key = ec_key(1)?
+    let form = outer([param("client_id", "c1")])
+    let claims = "{\"iss\":\"c1\",\"aud\":\"$OP\",\"client_id\":\"c1\",\"exp\":${NOW + 60}}"
+    let _ = verify_request_object(forged(claims, "JWT", key)?, key, form, request_policy(), .None)?
+    for typ in ["logout+jwt", "dpop+jwt", "at+jwt"] {
+        let token = forged(claims, typ, key)?
+        assert (try { verify_request_object(token, key, form, request_policy(), .None)? }) is .Err(OAuthError { code: .InvalidRequestObject, .. })
+    }
+    let strict = request_policy()
+    strict.require_typ = true
+    let untyped = forged(claims, "JWT", key)?
+    assert (try { verify_request_object(untyped, key, form, strict, .None)? }) is .Err(_)
+    let none = serotype.jose.jws_unsigned_compact(serotype.jose.JwsHeader { alg: .None }, std.bytes.of_str(claims))?
+    assert (try { verify_request_object(none, key, form, request_policy(), .None)? }) is .Err(OAuthError { code: .InvalidRequestObject, .. })
+}
+
+test "JAR: FAPI dates and builder refusals" {
+    let key = ec_key(1)?
+    let form = outer([param("client_id", "c1")])
+    let fapi = request_policy()
+    fapi.require_nbf = true
+    let _ = verify_request_object(request_object(auth_params()).sign(.ES256, key)?, key, form, fapi, .None)?
+    for dates in ["\"exp\":${NOW + 60}", "\"nbf\":${NOW - 3700},\"exp\":${NOW + 60}", "\"nbf\":$NOW,\"exp\":${NOW + 3601}"] {
+        let token = forged("{\"iss\":\"c1\",\"aud\":\"$OP\",\"client_id\":\"c1\",$dates}", REQUEST_OBJECT_TYP, key)?
+        assert (try { verify_request_object(token, key, form, fapi, .None)? }) is .Err(OAuthError { code: .InvalidRequestObject, .. })
+    }
+    for (name, value) in [("request", "x"), ("request_uri", "x"), ("client_id", "c2"), ("max_age", "1x"), ("claims", "{"), ("aud", "x")] {
+        let r = request_object(outer([param(name, value)]))
+        assert (try { r.sign(.ES256, key)? }) is .Err(.Invalid(_))
+    }
+    assert (try { request_object(outer([param("scope", "a"), param("scope", "b")])).sign(.ES256, key)? }) is .Err(.Invalid(_))
+}
+
+test "PAR: response, request and authorization URL" {
+    let r = ParResponse.new(Vec.filled<u8>(32, 9), 60)?
+    assert r.request_uri.starts_with("urn:ietf:params:oauth:request_uri:") && ParResponse.parse(std.bytes.of_str(r.to_json()))? == r
+    let http = r.to_response()
+    assert http.status == 201 && http.is_no_store()
+    assert (try { ParResponse.new([1, 2, 3], 60)? }) is .Err(.Invalid(_))
+    for bad in ["{}", "{\"request_uri\":\"u\"}", "{\"request_uri\":\"u\",\"expires_in\":0}", "{\"request_uri\":\"\",\"expires_in\":9}", "{\"request_uri\":\"u\",\"expires_in\":\"9\"}", "[]"] {
+        assert (try { ParResponse.parse(std.bytes.of_str(bad))? }) is .Err(_)
+    }
+    check_pushed_request(auth_params())?
+    assert (try { check_pushed_request(outer([param("client_id", "c1"), param("request_uri", "urn:x")]))? }) is .Err(OAuthError { code: .InvalidRequest, .. })
+    assert pushed_authorization_url("https://op.example/authorize?t=1", "c 1", ParResponse { request_uri: "urn:x:y", expires_in: 5 }) == "https://op.example/authorize?t=1&client_id=c%201&request_uri=urn%3Ax%3Ay"
+}
+
+priv fn jarm_policy() -> JarmPolicy { JarmPolicy { issuer: OP, client_id: "c1", allowed_algs: [.ES256], now_epoch: NOW } }
+
+test "JARM: success and error responses" {
+    let key = ec_key(1)?
+    let token = JarmResponse { issuer: OP, client_id: "c1", params: outer([param("code", "abc"), param("state", "xyz"), param("iss", OP)]), now_epoch: NOW }.sign(.ES256, key)?
+    let got = verify_jarm(token, key, jarm_policy(), .None)?
+    assert got.get("code") == .Some("abc") && got.get("state") == .Some("xyz")
+    let denied = OAuthError.new(.AccessDenied, "user said no")
+    let failed = JarmResponse { issuer: OP, client_id: "c1", params: denied.to_params(.Some("xyz"), .None), now_epoch: NOW }.sign(.ES256, key)?
+    assert (try { verify_jarm(failed, key, jarm_policy(), .None)? }) is .Err(.OAuth(e)) && e == denied
+    assert (try { JarmResponse { issuer: OP, client_id: "c1", params: outer([param("iss", "https://evil.example")]), now_epoch: NOW }.sign(.ES256, key)? }) is .Err(.Invalid(_))
+}
+
+test "JARM: wrong issuer, audience, time, key or algorithm" {
+    let key = ec_key(1)?
+    let r = JarmResponse { issuer: OP, client_id: "c1", params: outer([param("code", "abc")]), now_epoch: NOW }
+    let token = r.sign(.ES256, key)?
+    let (issuer, client, late, alg) = (jarm_policy(), jarm_policy(), jarm_policy(), jarm_policy())
+    issuer.issuer = "https://evil.example"
+    client.client_id = "c2"
+    late.now_epoch = NOW + 181
+    alg.allowed_algs = [.PS256]
+    for p in [issuer, client, late, alg] { assert (try { verify_jarm(token, key, p, .None)? }) is .Err(.Jose(_)) }
+    let wrong_key = ec_key(2)?
+    assert (try { verify_jarm(token, wrong_key, jarm_policy(), .None)? }) is .Err(.Jose(_))
+    let unlimited = forged("{\"iss\":\"$OP\",\"aud\":\"c1\",\"code\":\"abc\"}", "JWT", key)?
+    assert (try { verify_jarm(unlimited, key, jarm_policy(), .None)? }) is .Err(.Jose(_))
+    // An unauthenticated error is not believed.
+    let fake = forged("{\"iss\":\"$OP\",\"aud\":\"c1\",\"exp\":${NOW + 60},\"error\":\"access_denied\"}", "JWT", ec_key(2)?)?
+    assert (try { verify_jarm(fake, key, jarm_policy(), .None)? }) is .Err(.Jose(_))
+}
+
+test "response issuer (RFC 9207): mix-up" {
+    check_response_issuer(outer([param("iss", OP)]), OP, true)?
+    check_response_issuer(outer([]), OP, false)?
+    assert (try { check_response_issuer(outer([]), OP, true)? }) is .Err(.Missing(_))
+    for bad in ["https://evil.example", "https://op.example/"] { assert (try { check_response_issuer(outer([param("iss", bad)]), OP, false)? }) is .Err(.IssuerMismatch) }
+}
+
+test "form_post: hostile values stay text" {
+    let evil = "\"><script>alert('x')</script>&amp;<img src=x onerror=y>"
+    let page = form_post_html("https://rp.example/cb?a=1&b=2", outer([param("state", evil), param(evil, "é")]))?
+    assert page.contains("action=\"https://rp.example/cb?a=1&amp;b=2\"")
+    assert page.contains("value=\"&quot;&gt;&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt;&amp;amp;&lt;img src=x onerror=y&gt;\"")
+    assert page.contains("name=\"&quot;&gt;&lt;script") && !page.contains("alert('") && !page.contains("<img") && page.contains("value=\"é\"")
+    // The page's own script is the only one.
+    assert page.split("<script>").len() == 2
+    for bad in ["javascript:alert(1)", "javascript://x/%0aalert(1)", "data:text/html,x", "https://rp.example/\"onload=x", "https://rp.example/<b>", ""] {
+        assert (try { form_post_html(bad, outer([]))? }) is .Err(.BadUrl(_))
+    }
+}
+
+test "authorization response: each mode" {
+    let p = outer([param("code", "a b"), param("state", "s")])
+    assert authorization_response("https://rp.example/cb?x=1", .Query, p)?.header("Location")? == .Some("https://rp.example/cb?x=1&code=a%20b&state=s")
+    assert authorization_response("https://rp.example/cb", .Fragment, p)?.header("Location")? == .Some("https://rp.example/cb#code=a%20b&state=s")
+    let page = authorization_response("https://rp.example/cb", .FormPost, p)?
+    assert page.status == 200 && page.is_no_store() && page.header("Content-Type")? == .Some("text/html;charset=UTF-8")
+    let hash = std.enc.base64_str(std.crypto.sha256("document.forms[0].submit()"), .Standard)
+    assert page.header("Content-Security-Policy")? is .Some(csp) && csp.contains("script-src 'sha256-$hash'")
+    // Plain parameters must not slip through a mode that promises a signature.
+    for m in [ResponseMode.Jwt, .QueryJwt, .FragmentJwt, .FormPostJwt] {
+        assert (try { authorization_response("https://rp.example/cb", m, p)? }) is .Err(.Invalid(_))
+        let _ = authorization_response("https://rp.example/cb", m, outer([param("response", "x.y.z")]))?
+    }
+}

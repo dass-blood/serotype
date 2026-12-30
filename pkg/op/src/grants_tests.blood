@@ -1,0 +1,275 @@
+/// Refresh tokens, introspection, revocation, the device flow and CIBA.
+namespace serotype.op
+
+priv fn refreshed(p: Pair, tokens: serotype.rp.TokenExchangeResult, scopes: Vec<str>, n: u64) -> serotype.core.HttpResponse needs { Ports } fails { serotype.rp.RpError } {
+    sent(p.server, serotype.rp.build_refresh_token_request(p.client, p.meta, tokens.refresh_token ?? std.Redacted.new(""), scopes, .None, NOW, seed(n))?, n + 1)
+}
+
+priv fn introspected(p: Pair, token: std.Redacted<str>, n: u64) -> serotype.core.IntrospectionResponse needs { Ports } fails { serotype.rp.RpError } {
+    serotype.rp.accept_introspection_response(sent(p.server, serotype.rp.build_introspection_request(p.client, p.meta, serotype.core.TokenReference { token: token.clone() }, NOW, seed(n))?, n + 1))?
+}
+
+priv fn original(done: Login) -> serotype.rp.VerifiedIdToken fails { serotype.rp.RpError } {
+    let .Some(id) = done.tokens.id_token else { fail serotype.rp.RpError.NonceMismatch }
+    id.clone()
+}
+
+test "refresh: rotation, narrowing, and the family dies with a reused token" {
+    provide { Ports.Memory(new_state()) } {
+        let p = pair(op_config(), client_metadata())?
+        let done = login(p, serotype.rp.AuthStartOptions { scopes: ["openid", "email", "phone"] }, 100)?
+        assert error_of(refreshed(p, done.tokens, ["openid", "address"], 1)?) == "invalid_scope"
+        let second = serotype.rp.verify_refresh_token_response(p.client, p.meta, p.jwks, original(done)?, refreshed(p, done.tokens, ["openid", "email"], 3)?, NOW)?
+        assert second.scope == .Some("openid email") && second.id_token is .Some(t) && t.nonce.is_none() && t.auth_time == .Some(NOW - 100)
+        assert user_claims(p, second, 10)?.phone_number.is_none()
+        // Narrowing was for that access token only.
+        let third = serotype.rp.verify_refresh_token_response(p.client, p.meta, p.jwks, original(done)?, refreshed(p, second, [], 12)?, NOW)?
+        assert third.scope == .Some("openid email phone") && user_claims(p, third, 20)?.phone_number.is_some()
+
+        assert error_of(refreshed(p, second, [], 30)?) == "invalid_grant"
+        assert error_of(refreshed(p, third, [], 32)?) == "invalid_grant"
+        for t in [done.tokens.access_token.clone(), second.access_token.clone(), third.access_token.clone()] { assert !introspected(p, t, 40)?.active }
+    }
+}
+
+test "refresh: another client, an expired token, and the absolute end" {
+    provide { Ports.Memory(new_state()) } {
+        let config = op_config()
+        config.refresh_token_ttl_secs = 1000
+        let p = pair(config, client_metadata())?
+        let other = pair_named(config, client_metadata(), "c2")?
+        let done = login(p, serotype.rp.AuthStartOptions {}, 100)?
+        assert error_of(refreshed(other, done.tokens, [], 1)?) == "invalid_grant"
+        let req = serotype.rp.build_refresh_token_request(p.client, p.meta, done.tokens.refresh_token ?? std.Redacted.new(""), [], .None, NOW + 900, seed(3))?
+        let next = serotype.rp.verify_refresh_token_response(p.client, p.meta, p.jwks, original(done)?, answered(p.server.handle(req, .None, NOW + 900, seed(4))), NOW + 900)?
+        let late = serotype.rp.build_refresh_token_request(p.client, p.meta, next.refresh_token ?? std.Redacted.new(""), [], .None, NOW + 1000, seed(5))?
+        assert error_of(answered(p.server.handle(late, .None, NOW + 1000, seed(6)))) == "invalid_grant"
+    }
+}
+
+test "refresh: bound tokens stay bound" {
+    provide { Ports.Memory(new_state()) } {
+        for (method, n) in [("client_secret_basic", 100u64), ("none", 200u64)] {
+            let metadata = client_metadata()
+            metadata.token_endpoint_auth_method = .Some(method.clone())
+            if method == "none" {
+                metadata.grant_types = ["authorization_code", "refresh_token"]
+                metadata.response_types = ["code"]
+                metadata.backchannel_token_delivery_mode = .None
+            }
+            let p = pair(op_config(), metadata)?
+            p.client.dpop_key = .Some(ec_key(40)?)
+            let done = login(p, serotype.rp.AuthStartOptions {}, n)?
+            let bearer = p.clone()
+            bearer.client.dpop_key = .None
+            assert error_of(refreshed(bearer, done.tokens, [], n + 40)?) == "invalid_grant"
+            // Only a client that proved who it is may change its key (RFC 9449 §5).
+            let rekeyed = p.clone()
+            rekeyed.client.dpop_key = .Some(ec_key(41)?)
+            let answer = refreshed(rekeyed, done.tokens, [], n + 42)?
+            if method == "none" {
+                assert error_of(answer) == "invalid_grant"
+                assert refreshed(p, done.tokens, [], n + 44)?.status == 200
+            } else { assert answer.status == 200 }
+        }
+    }
+}
+
+test "introspection tells a client about its own tokens and a resource server about all" {
+    provide { Ports.Memory(new_state()) } {
+        let p = pair(op_config(), client_metadata())?
+        let other = pair_named(op_config(), client_metadata(), "c2")?
+        let done = login(p, serotype.rp.AuthStartOptions {}, 100)?
+        let own = introspected(p, done.tokens.access_token, 1)?
+        assert own.active && own.client_id == .Some("c1") && own.sub == .Some("alice-1") && own.token_type == .Some("Bearer") && own.exp == .Some(NOW + 3600) && own.iss == .Some(ISSUER) && own.is_usable(NOW, "any")
+        assert introspected(p, done.tokens.refresh_token ?? std.Redacted.new(""), 3)?.active && !introspected(p, std.Redacted.new("unknown"), 5)?.active
+        let hidden = sent(p.server, serotype.rp.build_introspection_request(other.client, p.meta, serotype.core.TokenReference { token: done.tokens.access_token.clone() }, NOW, seed(7))?, 8)
+        assert body_text(hidden) == "{\"active\":false}"
+        let .Some(resource_server) = ClientStore.find_client("c2")? else { fail StoreError { why: "lost" } }
+        resource_server.introspects_all = true
+        ClientStore.save_client(resource_server)?
+        assert introspected(other, done.tokens.access_token, 9)?.active
+        ClientStore.remove_client("c1")?
+        assert !introspected(other, done.tokens.access_token, 11)?.active
+    }
+}
+
+test "revocation" {
+    provide { Ports.Memory(new_state()) } {
+        let p = pair(op_config(), client_metadata())?
+        let other = pair_named(op_config(), client_metadata(), "c2")?
+        let first = login(p, serotype.rp.AuthStartOptions {}, 100)?.tokens
+        let second = login(p, serotype.rp.AuthStartOptions {}, 200)?.tokens
+        let refresh_token = second.refresh_token ?? std.Redacted.new("")
+        assert error_of(sent(p.server, serotype.rp.build_revocation_request(other.client, p.meta, serotype.core.TokenReference { token: refresh_token.clone() }, NOW, seed(1))?, 2)) == "unauthorized_client"
+        serotype.rp.accept_revocation_response(sent(p.server, serotype.rp.build_revocation_request(p.client, p.meta, serotype.core.TokenReference { token: std.Redacted.new("unknown") }, NOW, seed(3))?, 4))?
+        // An access token goes alone, a refresh token takes everything with it.
+        serotype.rp.accept_revocation_response(sent(p.server, serotype.rp.build_revocation_request(p.client, p.meta, serotype.core.TokenReference { token: first.access_token.clone(), token_type_hint: .Some("refresh_token") }, NOW, seed(5))?, 6))?
+        assert !introspected(p, first.access_token, 7)?.active && introspected(p, first.refresh_token ?? std.Redacted.new(""), 9)?.active
+        serotype.rp.accept_revocation_response(sent(p.server, serotype.rp.build_revocation_request(p.client, p.meta, serotype.core.TokenReference { token: refresh_token.clone() }, NOW, seed(11))?, 12))?
+        assert !introspected(p, second.access_token, 13)?.active && !introspected(p, refresh_token, 15)?.active
+    }
+}
+
+priv fn polled(p: Pair, req: serotype.core.HttpRequest, at: i64, n: u64) -> serotype.rp.PollOutcome needs { Ports } fails { serotype.rp.RpError } {
+    serotype.rp.verify_device_token_response(p.client, p.meta, p.jwks, answered(p.server.handle(req, .None, at, seed(n))), at)?
+}
+
+test "device flow: pending, too fast, approved, and once only" {
+    provide { Ports.Memory(new_state()) } {
+        let p = pair(op_config(), client_metadata())?
+        let other = pair_named(op_config(), client_metadata(), "c2")?
+        let started = serotype.rp.accept_device_authorization_response(sent(p.server, serotype.rp.build_device_authorization_request(p.client, p.meta, ["openid", "email"], NOW, seed(1))?, 2))?
+        assert started.user_code.len() == 9 && started.user_code[4..5] == "-" && started.verification_uri == "$ISSUER/device" && started.interval == 5
+        let req = serotype.rp.build_device_token_request(p.client, p.meta, started.device_code, .None, NOW, seed(3))?
+        assert polled(p, req, NOW + 5, 4)? is .AuthorizationPending
+        assert polled(p, req, NOW + 6, 5)? is .SlowDown
+        // The interval is ten seconds now.
+        assert polled(p, req, NOW + 13, 6)? is .SlowDown
+        let foreign = serotype.rp.build_device_token_request(other.client, p.meta, started.device_code, .None, NOW, seed(7))?
+        assert error_of(sent(p.server, foreign, 8)) == "invalid_grant"
+
+        let typed = std.text.ascii_lower_str(started.user_code).replace("-", " ")
+        let .Some(shown) = find_device_request(typed, NOW + 20)? else { fail StoreError { why: "lost" } }
+        assert shown.client_id == "c1" && shown.scopes == ["openid", "email"]
+        let .Some(session) = SessionStore.find_session("session-alice")? else { fail StoreError { why: "lost" } }
+        approve_device_code(typed, session.authentication(), NOW + 20)?
+        let again: Option<()> = try { approve_device_code(typed, session.authentication(), NOW + 20)? }
+        assert again.is_none() && find_device_request(typed, NOW + 20)?.is_none()
+        let .Authorized(tokens) = polled(p, req, NOW + 40, 9)? else { fail StoreError { why: "not authorized" } }
+        assert tokens.id_token is .Some(id) && id.sub == "alice-1" && id.nonce.is_none() && user_claims(p, tokens, 10)?.email.is_some()
+        assert error_of(answered(p.server.handle(req, .None, NOW + 60, seed(12)))) == "invalid_grant"
+    }
+}
+
+test "device flow: denied and expired" {
+    provide { Ports.Memory(new_state()) } {
+        let p = pair(op_config(), client_metadata())?
+        let first = serotype.rp.accept_device_authorization_response(sent(p.server, serotype.rp.build_device_authorization_request(p.client, p.meta, [], NOW, seed(1))?, 2))?
+        deny_device_code(first.user_code, NOW)?
+        assert polled(p, serotype.rp.build_device_token_request(p.client, p.meta, first.device_code, .None, NOW, seed(3))?, NOW, 4)? is .AccessDenied
+        let second = serotype.rp.accept_device_authorization_response(sent(p.server, serotype.rp.build_device_authorization_request(p.client, p.meta, [], NOW, seed(5))?, 6))?
+        let late: Option<()> = try { approve_device_code(second.user_code, Authentication { sub: "alice-1", auth_time: NOW }, NOW + 600)? }
+        assert late.is_none()
+        assert polled(p, serotype.rp.build_device_token_request(p.client, p.meta, second.device_code, .None, NOW + 600, seed(7))?, NOW + 600, 8)? is .ExpiredToken
+        let unknown: Option<()> = try { deny_device_code("BBBB-BBBB", NOW)? }
+        assert unknown.is_none()
+    }
+}
+
+priv const NOTIFY: str = "https://rp.example/ciba"
+
+priv fn ciba_pair(mode: str) -> Pair needs { Ports } fails { StoreError, serotype.jose.JoseError, serotype.core.OidcError, serotype.core.OAuthError, serotype.rp.RpError } {
+    let key = ec_key(70)?
+    let metadata = with_client_key(client_metadata(), [key.clone()])?
+    metadata.backchannel_token_delivery_mode = .Some(mode.clone())
+    if mode != "poll" { metadata.backchannel_client_notification_endpoint = .Some(NOTIFY.clone()) }
+    let p = pair(op_config(), metadata)?
+    p.client.client_signing_key = .Some(key)
+    p
+}
+
+priv fn ciba_ask(hint: serotype.core.CibaHint) -> serotype.core.BackchannelAuthRequest {
+    serotype.core.BackchannelAuthRequest { scope: "openid email", hint: hint.clone(), binding_message: .Some("W4SCT"), client_notification_token: .Some(std.Redacted.new("8d67dc78-7faa-4d41-aabd-67707b374255")) }
+}
+
+/// Sends a CIBA request, plain or signed, and returns what the client and the provider got from it.
+priv fn ciba_started(p: Pair, hint: serotype.core.CibaHint, n: u64) -> (serotype.core.BackchannelAuthResponse, CibaPrompt) needs { Ports } fails { StoreError, serotype.rp.RpError } {
+    let out = p.server.handle(serotype.rp.build_ciba_request(p.client, p.meta, ciba_ask(hint), NOW, seed(n))?, .None, NOW, seed(n + 1))
+    let .BackchannelStarted { response, request } = out else { fail StoreError { why: body_text(answered(out)) } };
+    (serotype.rp.accept_ciba_response(response)?, request.clone())
+}
+
+test "CIBA poll: every kind of hint, plain and signed" {
+    provide { Ports.Memory(new_state()) } {
+        let p = ciba_pair("poll")?
+        let id = original(login(p, serotype.rp.AuthStartOptions {}, 100)?)?
+        let hints: Vec<serotype.core.CibaHint> = [.LoginHint("alice@example.com"), .LoginHintToken("hint-for-alice"), .IdTokenHint(id.token)]
+        let n: u64 = 200
+        for signed in [false, true] {
+            p.client.use_jar = signed
+            for hint in hints {
+                n += 100
+                let (started, prompt) = ciba_started(p, hint, n)?
+                assert prompt.sub == "alice-1" && prompt.binding_message == .Some("W4SCT") && prompt.scopes == ["openid", "email"] && started.interval == .Some(5)
+                let req = serotype.rp.build_ciba_token_request(p.client, p.meta, started.auth_req_id, .None, NOW, seed(n + 2))?
+                assert serotype.rp.verify_ciba_token_response(p.client, p.meta, p.jwks, sent(p.server, req, n + 3), NOW)? is .AuthorizationPending
+                let by_bob: Option<Option<serotype.core.HttpRequest>> = try { approve_ciba_request(p.server, started.auth_req_id, Authentication { sub: "bob-1", auth_time: NOW }, NOW, seed(n + 4))? }
+                assert by_bob.is_none()
+                assert approve_ciba_request(p.server, started.auth_req_id, Authentication { sub: "alice-1", auth_time: NOW, amr: ["fpt"] }, NOW, seed(n + 5))?.is_none()
+                let done = serotype.rp.verify_ciba_token_response(p.client, p.meta, p.jwks, answered(p.server.handle(req, .None, NOW + 5, seed(n + 6))), NOW + 5)?
+                assert done is .Authorized(tokens) && tokens.id_token is .Some(t) && t.sub == "alice-1" && t.amr == ["fpt"] && t.sid.is_none()
+            }
+        }
+    }
+}
+
+test "CIBA: a signed request works once, and an unknown user is said to be one" {
+    provide { Ports.Memory(new_state()) } {
+        let p = ciba_pair("poll")?
+        p.client.use_jar = true
+        let req = serotype.rp.build_ciba_request(p.client, p.meta, ciba_ask(.LoginHint("alice")), NOW, seed(1))?
+        assert p.server.handle(req, .None, NOW, seed(2)) is .BackchannelStarted { .. }
+        assert error_of(sent(p.server, req, 3)) == "invalid_request"
+        let nobody = serotype.rp.build_ciba_request(p.client, p.meta, ciba_ask(.LoginHint("mallory")), NOW, seed(4))?
+        assert error_of(sent(p.server, nobody, 5)) == "unknown_user_id"
+        let forged = serotype.rp.build_ciba_request(p.client, p.meta, ciba_ask(.LoginHintToken("hint-for-bob")), NOW, seed(6))?
+        assert error_of(sent(p.server, forged, 7)) == "unknown_user_id"
+    }
+}
+
+test "CIBA ping: the client is told, then fetches" {
+    provide { Ports.Memory(new_state()) } {
+        let p = ciba_pair("ping")?
+        let token = std.Redacted.new("8d67dc78-7faa-4d41-aabd-67707b374255")
+        let (started, _) = ciba_started(p, .LoginHint("alice"), 1)?
+        let .Some(ping) = approve_ciba_request(p.server, started.auth_req_id, Authentication { sub: "alice-1", auth_time: NOW }, NOW, seed(3))? else { fail StoreError { why: "no ping" } }
+        assert ping.url == NOTIFY && serotype.rp.ciba_notification_id(ping) == .Some(started.auth_req_id.expose().to_owned())
+        assert serotype.rp.verify_ciba_notification(p.client, p.meta, p.jwks, ping, started.auth_req_id, token, NOW)? is .Ready
+        assert (try { serotype.rp.verify_ciba_notification(p.client, p.meta, p.jwks, ping, started.auth_req_id, std.Redacted.new("wrong"), NOW)? }) is .Err(_)
+        assert (try { serotype.rp.verify_ciba_notification(p.client, p.meta, p.jwks, ping, std.Redacted.new("other"), token, NOW)? }) is .Err(_)
+        let req = serotype.rp.build_ciba_token_request(p.client, p.meta, started.auth_req_id, .None, NOW, seed(4))?
+        assert serotype.rp.verify_ciba_token_response(p.client, p.meta, p.jwks, sent(p.server, req, 5), NOW)? is .Authorized(_)
+        let (second, _) = ciba_started(p, .LoginHint("alice"), 10)?
+        assert deny_ciba_request(second.auth_req_id, NOW)?.is_some()
+        let after_denial = serotype.rp.build_ciba_token_request(p.client, p.meta, second.auth_req_id, .None, NOW, seed(12))?
+        assert serotype.rp.verify_ciba_token_response(p.client, p.meta, p.jwks, sent(p.server, after_denial, 13), NOW)? is .AccessDenied
+    }
+}
+
+test "CIBA push: the tokens arrive by themselves, and only so" {
+    provide { Ports.Memory(new_state()) } {
+        let p = ciba_pair("push")?
+        let token = std.Redacted.new("8d67dc78-7faa-4d41-aabd-67707b374255")
+        let (started, _) = ciba_started(p, .LoginHint("alice"), 1)?
+        assert started.interval.is_none()
+        let poll = serotype.rp.build_ciba_token_request(p.client, p.meta, started.auth_req_id, .None, NOW, seed(3))?
+        assert error_of(sent(p.server, poll, 4)) == "invalid_grant"
+        let .Some(push) = approve_ciba_request(p.server, started.auth_req_id, Authentication { sub: "alice-1", auth_time: NOW }, NOW, seed(5))? else { fail StoreError { why: "no push" } }
+        let .Authorized(tokens) = serotype.rp.verify_ciba_notification(p.client, p.meta, p.jwks, push, started.auth_req_id, token, NOW)? else { fail StoreError { why: "no tokens" } }
+        assert tokens.refresh_token.is_some() && user_claims(p, tokens, 6)?.email.is_some()
+        // Another access token in the same envelope.
+        let swapped = push.clone()
+        swapped.body = std.bytes.of_str(body_of(push).replace(tokens.access_token.expose(), "swapped"))
+        assert (try { serotype.rp.verify_ciba_notification(p.client, p.meta, p.jwks, swapped, started.auth_req_id, token, NOW)? }) is .Err(.Core(.HashMismatch))
+        let (second, _) = ciba_started(p, .LoginHint("alice"), 10)?
+        let .Some(refusal) = deny_ciba_request(second.auth_req_id, NOW)? else { fail StoreError { why: "no push" } }
+        assert serotype.rp.verify_ciba_notification(p.client, p.meta, p.jwks, refusal, second.auth_req_id, token, NOW)? is .Failed(e) && e.code is .AccessDenied
+    }
+}
+
+priv fn body_of(r: serotype.core.HttpRequest) -> str { std.text.from_utf8_lossy(r.body) }
+
+test "CIBA: an id_token_hint with a pairwise subject finds the user, for its own client only" {
+    provide { Ports.Memory(new_state()) } {
+        let metadata = client_metadata()
+        metadata.subject_type = .Some("pairwise")
+        let p = pair(op_config(), metadata)?
+        let other = pair_named(op_config(), client_metadata(), "c2")?
+        let id = original(login(p, serotype.rp.AuthStartOptions {}, 100)?)?
+        let (_, prompt) = ciba_started(p, .IdTokenHint(id.token.clone()), 200)?
+        assert id.sub != "alice-1" && prompt.sub == "alice-1"
+        let borrowed = serotype.rp.build_ciba_request(other.client, p.meta, ciba_ask(.IdTokenHint(id.token)), NOW, seed(300))?
+        assert error_of(sent(p.server, borrowed, 301)) == "invalid_request"
+    }
+}
