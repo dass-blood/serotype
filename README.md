@@ -183,7 +183,7 @@ What to know before you rely on it:
 
 [Security](docs/security.md) has the threat model. [SECURITY.md](SECURITY.md) says how to report a problem.
 
-484 tests cover the seven packages. 95 of them run client and provider against each other through the plans above, and 18 of those try an attack.
+488 tests cover the seven packages. 99 of them run client and provider against each other through the plans above, and 22 of those try an attack.
 
 ## For coding agents
 

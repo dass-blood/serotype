@@ -35,7 +35,7 @@ blood lint
 blood test
 ```
 
-There are 484 tests, and the unit tests are next to the code in `*_tests.blood`. While working on one:
+There are 488 tests, and the unit tests are next to the code in `*_tests.blood`. While working on one:
 
 ```sh
 blood test -k "PKCE"
