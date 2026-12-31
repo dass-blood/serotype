@@ -220,27 +220,63 @@ priv fn sealed_verdict(token: str, key: serotype.jose.Jwk) -> str {
     }
 }
 
-test "attack: encrypted tokens changed anywhere fail in one way" {
+/// Asserts that a token for `key` opens, and that every change to it fails with the same message.
+priv fn assert_changes_fail_alike(alg: serotype.jose.JweAlg, enc: serotype.jose.JweEnc, key: serotype.jose.Jwk) -> () fails { serotype.jose.Error } {
     let failed = serotype.jose.Error.DecryptionFailed.message()
     let plain = std.bytes.of_str("a secret that takes more than two blocks of AES")
+    let public = if alg.is_symmetric() { key.clone() } else { key.to_public()? }
+    let token = serotype.jose.jwe_encrypt_compact(serotype.jose.JweHeader { alg, enc }, plain, public, seed(1))?
+    assert sealed_verdict(token, key) == "opened"
+    // The wrapped key, the IV, the text, and the tag. A padding error, a bad tag and an OAEP
+    // error look the same, or they would answer an attacker's questions one bit at a time.
+    for part in 1u64..5 {
+        if part == 1 && alg is .Dir { continue }
+        for at in [0u64, 7, 15] { assert sealed_verdict(flipped(token, part, at)?, key) == failed }
+    }
+    // The header is authenticated as well: the same content under another spelling of it.
+    let parts = token.split(".")
+    let head = std.text.from_utf8_lossy(serotype.jose.base64url_decode(std.bytes.of_str(parts[0]))?)
+    let spaced = token.replace(parts[0], b64(std.bytes.of_str(head.replace("{\"alg\"", "{ \"alg\""))))
+    assert spaced != token && sealed_verdict(spaced, key) == failed
+}
+
+test "attack: encrypted tokens changed anywhere fail in one way" {
     for enc in serotype.jose.JWE_ENCS {
         let oct = serotype.jose.Jwk.from_oct(Vec.filled<u8>(enc.key_len(), 7))?
-        for (alg, key) in [(serotype.jose.JweAlg.RsaOaep, rsa_key()?), (.RsaOaep256, rsa_key()?), (.EcdhEsA256KW, serotype.jose.Jwk.generate(.P256, seed(50))?), (.A256KW, serotype.jose.Jwk.from_oct(Vec.filled<u8>(32, 7))?), (.Dir, oct)] {
-            let public = if alg.is_symmetric() { key.clone() } else { key.to_public()? }
-            let token = serotype.jose.jwe_encrypt_compact(serotype.jose.JweHeader { alg, enc }, plain, public, seed(1))?
-            assert sealed_verdict(token, key) == "opened"
-            // The wrapped key, the IV, the text, and the tag. A padding error, a bad tag and an OAEP
-            // error look the same, or they would answer an attacker's questions one bit at a time.
-            for part in 1u64..5 {
-                if part == 1 && alg is .Dir { continue }
-                for at in [0u64, 7, 15] { assert sealed_verdict(flipped(token, part, at)?, key) == failed }
-            }
-            // The header is authenticated as well: the same content under another spelling of it.
-            let parts = token.split(".")
-            let head = std.text.from_utf8_lossy(serotype.jose.base64url_decode(std.bytes.of_str(parts[0]))?)
-            let spaced = token.replace(parts[0], b64(std.bytes.of_str(head.replace("{\"alg\"", "{ \"alg\""))))
-            assert spaced != token && sealed_verdict(spaced, key) == failed
+        for (alg, key) in [(serotype.jose.JweAlg.EcdhEsA256KW, serotype.jose.Jwk.generate(.P256, seed(50))?), (.A256KW, serotype.jose.Jwk.from_oct(Vec.filled<u8>(32, 7))?), (.Dir, oct)] {
+            assert_changes_fail_alike(alg, enc, key)?
         }
+    }
+}
+
+// Every try costs an RSA private key operation. All of them in one test took longer than the 30 seconds
+// Blood gives a test on a slow machine.
+
+test "attack: RSA-OAEP tokens with GCM changed anywhere fail in one way" {
+    for enc in serotype.jose.JWE_ENCS {
+        if !(enc is .A128GCM || enc is .A256GCM) { continue }
+        assert_changes_fail_alike(.RsaOaep, enc, rsa_key()?)?
+    }
+}
+
+test "attack: RSA-OAEP tokens with CBC changed anywhere fail in one way" {
+    for enc in serotype.jose.JWE_ENCS {
+        if enc is .A128GCM || enc is .A256GCM { continue }
+        assert_changes_fail_alike(.RsaOaep, enc, rsa_key()?)?
+    }
+}
+
+test "attack: RSA-OAEP-256 tokens with GCM changed anywhere fail in one way" {
+    for enc in serotype.jose.JWE_ENCS {
+        if !(enc is .A128GCM || enc is .A256GCM) { continue }
+        assert_changes_fail_alike(.RsaOaep256, enc, rsa_key()?)?
+    }
+}
+
+test "attack: RSA-OAEP-256 tokens with CBC changed anywhere fail in one way" {
+    for enc in serotype.jose.JWE_ENCS {
+        if enc is .A128GCM || enc is .A256GCM { continue }
+        assert_changes_fail_alike(.RsaOaep256, enc, rsa_key()?)?
     }
 }
 

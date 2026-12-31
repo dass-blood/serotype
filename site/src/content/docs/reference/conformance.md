@@ -7,7 +7,7 @@ description: How serotype is tested against the OpenID Foundation's plans, which
 serotype is not certified, and nothing has been submitted to the OpenID Foundation for certification. There are two things here: tests written for this project from the Foundation's published plans, and [a run of the Foundation's own suite](#the-foundations-suite) on a machine of our own.
 :::
 
-`tests/conformance` runs the client and the provider against each other through their public API: 95 tests, and no network.
+`tests/conformance` runs the client and the provider against each other through their public API: 99 tests, and no network.
 
 ```sh
 blood test -k "Basic OP"
@@ -81,4 +81,4 @@ Each of these is a test that tries the attack and expects it to fail:
 
 The same people wrote the code and the tests, so a wrong reading of a specification could be in both. The Foundation's suite can find that where it has been run, and other implementations could. Passing tests also say nothing about [timing or the soundness of the cryptography](../security/).
 
-In all there are 484 tests in the seven packages. `blood test` runs them.
+In all there are 488 tests in the seven packages. `blood test` runs them.
